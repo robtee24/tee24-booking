@@ -1,14 +1,10 @@
 // lib/prisma.ts
-import { PrismaClient } from "@prisma/client";
+//
+// Thin alias over lib/db.ts so the whole app shares ONE PrismaClient (and one
+// connection pool) per process. Keeping a second client here used to double the
+// number of Postgres connections each serverless instance held open.
+import { getPrisma } from "@/lib/db";
 
-const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient };
-
-export const prisma =
-  globalForPrisma.prisma ??
-  new PrismaClient({
-    log: process.env.NODE_ENV === "development" ? ["query", "error", "warn"] : ["error"],
-  });
-
-if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = prisma;
+export const prisma = getPrisma();
 
 export default prisma;
