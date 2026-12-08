@@ -87,7 +87,7 @@ export async function installAgent(onProgress: (msg: string) => void): Promise<R
   fs.writeFileSync(tmp, buf);
 
   onProgress('Installing (approve the Windows prompt)…');
-  await runElevated(tmp, ['-fullinstall']);
+  await runElevatedInstall(tmp);
 
   // Service start is async; give it a moment then read the id.
   onProgress('Starting agent…');
@@ -119,6 +119,47 @@ function runElevated(exe: string, args: string[]): Promise<void> {
     '-NonInteractive',
     '-Command',
     `$p = Start-Process -FilePath '${exe.replace(/'/g, "''")}' -ArgumentList '${args.join(' ')}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode`,
+  ];
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', psArgs, { windowsHide: true, stdio: 'ignore' });
+    child.on('error', reject);
+    child.on('exit', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(code === 1223 ? 'Installation was cancelled at the Windows prompt.' : `Installer exited with code ${code}`));
+    });
+  });
+}
+
+/**
+ * Install the agent elevated, and in the SAME admin prompt tell Windows
+ * Defender to leave it alone. Defender classifies every remote-control agent as
+ * a tool (`HackTool:Win32/Meshagent`) and quarantines it within seconds of the
+ * service starting — on a bay that would silently undo the install. Adding the
+ * exclusion needs admin too, so it is folded into the one UAC approval the
+ * installer already needs (an elevated PowerShell that excludes, then installs).
+ *
+ * Smart App Control, if a bay has it on, blocks the agent at a lower level than
+ * Defender and cannot be changed from a script; that case is reported, not
+ * worked around.
+ */
+function runElevatedInstall(installerPath: string): Promise<void> {
+  const q = (s: string) => s.replace(/'/g, "''");
+  const inner = [
+    // Defender may be off or managed; never let the exclusion step fail the install.
+    `try { Add-MpPreference -ExclusionPath '${q(AGENT_DIR)}' -ErrorAction Stop } catch {}`,
+    `try { Add-MpPreference -ExclusionProcess 'MeshAgent.exe' -ErrorAction Stop } catch {}`,
+    `$p = Start-Process -FilePath '${q(installerPath)}' -ArgumentList '-fullinstall' -Wait -PassThru`,
+    `exit $p.ExitCode`,
+  ].join('; ');
+  // UTF-16LE base64 = PowerShell -EncodedCommand: no quoting problems through the
+  // outer RunAs. The outer (non-elevated) PowerShell shows one UAC prompt, waits
+  // for the elevated one, and passes its exit code back.
+  const encoded = Buffer.from(inner, 'utf16le').toString('base64');
+  const psArgs = [
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    `$p = Start-Process powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode`,
   ];
   return new Promise((resolve, reject) => {
     const child = spawn('powershell.exe', psArgs, { windowsHide: true, stdio: 'ignore' });

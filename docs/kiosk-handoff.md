@@ -288,6 +288,26 @@ Three field reports. No bay has the remote-support agent, so there were no bay l
 
 There is no DevTools shortcut in the packaged app.
 
+#### No bay could be remoted into (kiosk 1.4.6, 7 Dec 2026)
+
+Field report: "I can't remote into any bay." Cause: **no bay has ever run the agent.** The MeshCentral device group "Tee24 Bays" held exactly one device — the Clarksville test PC. The server, the login page and the agent download all work; there is simply nothing on any bay to connect to. "Remote in" in the admin Troubleshoot tab stays disabled for a bay until that bay's agent reports a node id.
+
+The agent is not part of the kiosk installer and cannot be installed silently by an update:
+
+- `-fullinstall` registers a **Windows service**, which needs admin (one UAC prompt). The kiosk runs non-elevated (the logon task is RunLevel Limited), so it cannot do this without a person approving the prompt.
+- The agent *can* run in **user/console mode** with no prompt (`MeshAgent.exe run`), and it does connect that way — verified 7 Dec by running the upstream `MeshService64.exe` on the test PC with no elevation; it appeared as a second device within seconds. But user mode degrades remote desktop (KVM) and does not survive the two blockers below, so it was not adopted.
+
+Two blockers that also apply to the bays:
+
+- **Windows Defender quarantines it.** Defender classifies the agent as `HackTool:Win32/Meshagent` (a PUA) and deleted it from the test PC within seconds, both the installed copy and the test copy. **Fix (1.4.6):** `remote.ts` now adds a Defender exclusion for `C:\Program Files\Mesh Agent` and the `MeshAgent.exe` process in the *same* elevated step as `-fullinstall` (one encoded elevated PowerShell behind the single UAC prompt). Adding the exclusion needs admin, which the install already has.
+- **Smart App Control** (on the test PC) blocks the agent at the Code-Integrity level, below Defender, and cannot be changed from a script. A bay with SAC on will still fail; the Settings screen now tells staff to report which bay is affected. Most dedicated bay PCs should have SAC off.
+
+The "Set up remote access" button (Settings → Remote support) is the guided per-bay flow: press it, approve one Windows prompt, done. The device id is reported to the admin console automatically on the next heartbeat.
+
+**Untested end-to-end:** Smart App Control is on on the test PC, so the elevated install + agent run could not be exercised there. What was verified: the agent connects in user mode, Defender quarantines it, the `-EncodedCommand` elevation mechanism round-trips, and `Add-MpPreference` exists. **Before trusting this on all bays, run "Set up remote access" on one real bay** (owner can reach a bay later) and confirm it shows "Remote ready" under Troubleshoot and that "Remote in" connects.
+
+Helper on the test PC: `C:\Users\info\tools\mesh\mc.js` runs `meshctrl` against the server using the admin login in `%USERPROFILE%\tee24-meshcentral-admin.txt` (password never printed): e.g. `node mc.js listdevices --json`, `node mc.js removedevice --id node//<id>`.
+
 ## Still untested on real hardware
 
 - Help (and therefore unlock / warning / export) staying above Golfin’s modal after Golfin is clicked.

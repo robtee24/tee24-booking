@@ -505,7 +505,7 @@ function Remote() {
       <div>
         <div className="card-title">Remote support</div>
         <div className="card-sub">
-          Lets admins remote into this computer from the Troubleshoot tab in the admin console. Uses the open-source MeshCentral agent — it only connects out to Tee24’s own server; nothing is opened on this PC.
+          Lets admins remote into this bay from the Troubleshoot tab in the admin console. Uses the open-source MeshCentral agent — it only connects out to Tee24’s own server; nothing is opened on this PC. Set this up once per bay.
         </div>
       </div>
       {!st ? (
@@ -522,7 +522,7 @@ function Remote() {
       {err && <div className="error">{err}</div>}
       <div className="row">
         {!st?.installed ? (
-          <button className="btn btn-primary" disabled={busy || !st?.serverUrl} onClick={install}>{busy ? <span className="spinner" /> : 'Install remote support agent'}</button>
+          <button className="btn btn-primary" disabled={busy || !st?.serverUrl} onClick={install}>{busy ? <span className="spinner" /> : 'Set up remote access'}</button>
         ) : (
           <>
             <button className="btn" disabled={busy} onClick={install}>Reinstall / repair</button>
@@ -531,7 +531,9 @@ function Remote() {
         )}
         <button className="btn btn-ghost" onClick={refresh}>Refresh</button>
       </div>
-      <div className="hint">Windows will ask for permission (UAC) during install. The device id is reported to the admin console automatically.</div>
+      {st?.installed && st?.nodeId && <div className="hint">Done — this bay now shows under Troubleshoot in the admin console, where “Remote in” will connect to it.</div>}
+      {st?.installed && !st?.nodeId && <div className="hint">Installed, but the bay hasn’t reported to the server yet. Give it a minute and press Refresh. If it stays like this, antivirus or Smart App Control may be removing the agent — tell the Tee24 team which this bay has.</div>}
+      {!st?.installed && <div className="hint">Press the button, then click <b>Yes</b> on the one Windows permission prompt. That approval also tells Windows Defender to keep the agent. Nothing else is needed, and you only do this once on this bay.</div>}
     </div>
   );
 }
