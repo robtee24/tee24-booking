@@ -1,8 +1,9 @@
+import { app } from 'electron';
 import { spawn, execFile, type ChildProcess } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import log from 'electron-log';
-import { getSettings, launchMonitorStartsGspro, migrateSettings } from './store';
+import { getSettings, launchMonitorStartsGspro, migrateSettings, idraCandidates, idraVersionOf, describeIdra } from './store';
 
 export type LauncherState = {
   /** True while a GSPro process exists on this PC (however it was started). */
@@ -17,13 +18,19 @@ export type LauncherState = {
    * outside the kiosk (GolfIn Launcher, a desktop shortcut).
    */
   sessionOwner: 'gspro' | 'launchMonitor' | 'external' | null;
+  /**
+   * The launch monitor is running, GSPro never came, and its windows have been
+   * brought in front of the home screen (it may be asking something). Home
+   * must not grab the foreground back while this is set.
+   */
+  lmNeedsAttention: boolean;
 };
 
 type Listener = (s: LauncherState) => void;
 
 let gspro: ChildProcess | null = null;
 let lm: ChildProcess | null = null;
-let state: LauncherState = { running: false, gsproPid: null, lmPid: null, startedAt: null, lastError: null, sessionOwner: null };
+let state: LauncherState = { running: false, gsproPid: null, lmPid: null, startedAt: null, lastError: null, sessionOwner: null, lmNeedsAttention: false };
 const listeners = new Set<Listener>();
 
 function emit() {
@@ -152,6 +159,148 @@ function waitForGsproWindow(pid: number): Promise<'window' | 'gone' | 'timeout' 
   });
 }
 
+// ---------- When Play does not produce a GSPro ----------
+//
+// Up to 1.4.4 the only trace of this was a line in main.log: the home screen
+// went from "Starting GSPro..." back to "Play" after 45 s with nothing said
+// (the error was stored but never drawn), and pressing Play again started a
+// second IDRAMonitor next to the first.
+
+/** The launch-monitor program Play last started (IDRA only: the one that is supposed to open GSPro). */
+let lmRun: { exe: string; pid: number | null; startedAt: number; exitedAt: number | null; exitCode: number | null } | null = null;
+/**
+ * A launch monitor that is running but has not opened GSPro is left alone this
+ * long (it may be installing its own update; a second copy beside it, or
+ * killing it midway, are both worse than waiting). After that the next Play
+ * closes it and starts a fresh one.
+ */
+const LM_RESTART_AFTER_MS = 3 * 60_000;
+/** IDRA versions that failed to bring GSPro up since the kiosk started (see store.idraCandidates). */
+const idraFailed = new Set<string>();
+
+function lmAlive(): boolean {
+  return !!lmRun && lmRun.exitedAt === null;
+}
+
+/**
+ * The launch monitor that was supposed to open GSPro has been gone for a while
+ * and there is still no GSPro process: it is not coming, so there is no point
+ * making the player watch "Starting GSPro..." for the whole grace period.
+ * (IDRAMonitor starts GSPro before anything else, per its own log, so on a good
+ * start GSPro's process exists well before the monitor could exit.)
+ */
+const LM_GONE_WAIT_MS = 10_000;
+function lmGaveUp(): boolean {
+  return pendingOwner === 'launchMonitor' && !!lmRun && lmRun.exitedAt !== null && Date.now() - lmRun.exitedAt > LM_GONE_WAIT_MS;
+}
+
+function lmLabel(): string {
+  if (!lmRun) return 'the launch monitor software';
+  const v = idraVersionOf(lmRun.exe);
+  return `the launch monitor software (${path.basename(lmRun.exe, path.extname(lmRun.exe))}${v ? ` ${v}` : ''})`;
+}
+
+/** Names, pids and window titles of everything that takes part in a session, for the log. */
+function sessionProcesses(): Promise<string> {
+  const names = ['GSPro', ...SESSION_IMAGES.map((im) => path.basename(im, '.exe')), 'choco', 'msiexec'].join(',');
+  // No double quotes in the script (they do not survive the trip through the
+  // command line), and an explicit exit: Get-Process finding nothing would
+  // otherwise make PowerShell exit 1.
+  const script = `Get-Process ${names} -ErrorAction SilentlyContinue | ForEach-Object { ($_.ProcessName + '[' + $_.Id + '] ' + $_.MainWindowTitle).Trim() }; exit 0`;
+  return new Promise((resolve) => {
+    try {
+      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 10_000 }, (err, stdout) =>
+        resolve(err ? 'process list unavailable' : String(stdout).trim().split(/\r?\n/).filter(Boolean).join(', ') || 'none of them'),
+      );
+    } catch {
+      resolve('process list unavailable');
+    }
+  });
+}
+
+function resourceScript(name: string): string {
+  const packaged = path.join(process.resourcesPath, name);
+  if (app.isPackaged && fs.existsSync(packaged)) return packaged;
+  const dev = path.join(__dirname, '..', '..', 'resources', name);
+  return fs.existsSync(dev) ? dev : packaged;
+}
+
+/**
+ * The home screen is fullscreen and has the foreground while it waits for
+ * GSPro, so an ordinary window opened by the launch-monitor program (an error,
+ * an update prompt) sits behind it, unseen. Bring those windows to the front
+ * and keep home from taking the foreground back until something changes.
+ */
+function revealLaunchMonitorWindows(why: string): void {
+  const names = Array.from(new Set([...SESSION_IMAGES, ...(lmRun ? [path.basename(lmRun.exe)] : [])].map((im) => path.basename(im, path.extname(im))))).join(',');
+  try {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', resourceScript('reveal-windows.ps1'), '-Names', names],
+      { windowsHide: true, timeout: 15_000 },
+      (err, stdout) => {
+        if (err) {
+          log.warn(`[launcher] could not bring the launch monitor's windows forward (${why}): ${err.message.split('\n')[0]}`);
+          return;
+        }
+        const raised = String(stdout ?? '').trim().split(/\r?\n/).filter(Boolean);
+        log.info(`[launcher] ${why}: ${raised.length ? `brought in front of the home screen: ${raised.join('; ')}` : 'the launch monitor software has no window to show'}`);
+        // Only while it is still the same situation: no GSPro, monitor alive.
+        if (raised.length && !state.gsproPid && lmAlive() && !state.lmNeedsAttention) {
+          state = { ...state, lmNeedsAttention: true };
+          emit();
+        }
+      },
+    );
+  } catch (e) {
+    // Could not start PowerShell; the message on home still says what is going on.
+    log.warn(`[launcher] could not bring the launch monitor's windows forward (${why}): ${e instanceof Error ? e.message : e}`);
+  }
+}
+
+function clearLmAttention() {
+  if (!state.lmNeedsAttention) return;
+  state = { ...state, lmNeedsAttention: false };
+  emit();
+}
+
+/**
+ * Record that the version just tried did not work and say what the next Play
+ * will do about it. Returns a sentence for the home screen ('' when there is
+ * no other version to try).
+ */
+function noteIdraFailure(): string {
+  const failed = lmRun ? idraVersionOf(lmRun.exe) : null;
+  if (!failed) return '';
+  idraFailed.add(failed);
+  const candidates = idraCandidates();
+  if (candidates.every((v) => idraFailed.has(v))) idraFailed.clear(); // tried them all: start over
+  const next = candidates.find((v) => !idraFailed.has(v));
+  if (!next || next === failed) return '';
+  log.warn(`[launcher] IDRA ${failed} did not bring GSPro up; the next Play will start IDRA ${next} (${describeIdra()})`);
+  return ` The next try will use IDRA ${next}.`;
+}
+
+/** GSPro did not show up within the grace period: say why, for the log (`detail`) and the home screen (`message`). */
+function describeNoGspro(procs: string): { detail: string; message: string } {
+  if (!lmRun) {
+    return { detail: `running: ${procs}`, message: 'GSPro did not start. Check the paths under Settings → Play button.' };
+  }
+  const age = Math.round((Date.now() - lmRun.startedAt) / 1000);
+  if (lmAlive()) {
+    return {
+      detail: `${path.basename(lmRun.exe)} (pid ${lmRun.pid}) still running after ${age}s without opening GSPro; ${describeIdra()}; running: ${procs}`,
+      message: `GSPro has not opened yet: ${lmLabel()} is running but has not started it. If it is asking for something, its window is now in front of this screen. Otherwise give it a minute (it may be updating), then press Play again.`,
+    };
+  }
+  const lived = Math.max(0, Math.round(((lmRun.exitedAt ?? Date.now()) - lmRun.startedAt) / 1000));
+  const retry = noteIdraFailure();
+  return {
+    detail: `${path.basename(lmRun.exe)} exited (${lmRun.exitCode}) ${lived}s after starting without opening GSPro; ${describeIdra()}; running: ${procs}`,
+    message: `GSPro did not start: ${lmLabel()} closed ${lived < 2 ? 'straight away' : `after ${lived} seconds`} without opening it${lmRun.exitCode ? ` (code ${lmRun.exitCode})` : ''}. Press Play to try again.${retry}`,
+  };
+}
+
 /** Consecutive "not found" polls needed before a seen session is declared over. */
 const EXIT_CONFIRM_POLLS = 2;
 let misses = 0;
@@ -194,8 +343,8 @@ async function tick() {
             // GSPro exited before it ever showed a window: it crashed while
             // starting. Home never stepped aside; say so instead of leaving
             // "starting" up until the grace period runs out.
-            log.warn(`[launcher] GSPro (pid ${pid}) exited ${Date.now() - waitedFrom} ms after starting, before showing a window`);
-            if (state.running) endSession({ lastError: 'GSPro closed while it was starting. Press Play to try again.' });
+            log.warn(`[launcher] GSPro (pid ${pid}) exited ${Date.now() - waitedFrom} ms after starting, before showing a window; ${describeIdra()}`);
+            if (state.running) endSession({ lastError: `GSPro closed while it was starting. Press Play to try again.${noteIdraFailure()}` });
             return;
           }
           if (win === 'unknown') {
@@ -211,6 +360,7 @@ async function tick() {
           gsproPid: pid,
           startedAt: state.running ? state.startedAt : new Date().toISOString(),
           sessionOwner: owner,
+          lmNeedsAttention: false,
         };
         pendingSince = 0;
         pendingOwner = null;
@@ -225,9 +375,14 @@ async function tick() {
       if (++misses < EXIT_CONFIRM_POLLS) return;
       log.info('[launcher] GSPro exited');
       endSession();
-    } else if (state.running && pendingSince && Date.now() - pendingSince > GSPRO_START_GRACE_MS) {
-      log.warn('[launcher] GSPro never appeared after Play');
-      endSession({ lastError: 'GSPro did not start. Check the paths under Settings → Play button.' });
+    } else if (state.running && pendingSince && (Date.now() - pendingSince > GSPRO_START_GRACE_MS || lmGaveUp())) {
+      const procs = await sessionProcesses();
+      // GSPro may have turned up while the process list was being read.
+      if (!state.running || seen || (await findGsproPid())) return;
+      const why = describeNoGspro(procs);
+      log.warn(`[launcher] GSPro never appeared after Play: ${why.detail}`);
+      endSession({ lastError: why.message });
+      if (lmAlive()) revealLaunchMonitorWindows('GSPro has not appeared');
     }
   } finally {
     polling = false;
@@ -251,7 +406,7 @@ function beginSession(owner: NonNullable<LauncherState['sessionOwner']>) {
   pendingOwner = owner;
   seen = false;
   misses = 0;
-  state = { ...state, running: true, startedAt: new Date().toISOString(), sessionOwner: owner, lastError: null };
+  state = { ...state, running: true, startedAt: new Date().toISOString(), sessionOwner: owner, lastError: null, lmNeedsAttention: false };
 }
 
 // ---------- Play ----------
@@ -267,6 +422,8 @@ function beginSession(owner: NonNullable<LauncherState['sessionOwner']>) {
  * - Other launch monitors: start their program (if configured) and GSPro.
  * - If GSPro is already running (pressed twice, or started via GolfIn), do not
  *   start anything; just mark the session running so home hides again.
+ * - If the launch monitor from an earlier Play is still running but GSPro never
+ *   came, wait on it (or, after LM_RESTART_AFTER_MS, replace it); never run two.
  */
 export function launchPlay(): LauncherState {
   state = { ...state, lastError: null };
@@ -277,25 +434,36 @@ export function launchPlay(): LauncherState {
     return state;
   }
 
-  // An IDRA update since the last Play leaves the saved path on the old version.
-  const moved = migrateSettings();
-  if (moved) log.info(`[launcher] ${moved}`);
-  const s = getSettings();
-
-  if (s.launchMonitorPath && launchMonitorStartsGspro(s.launchMonitorPath)) {
-    try {
-      lm = spawnDetached(s.launchMonitorPath);
-      log.info(`[launcher] ${path.basename(s.launchMonitorPath)} started (pid ${lm?.pid}); it starts GSPro itself`);
-      lm?.on('exit', (code) => log.info(`[launcher] ${path.basename(s.launchMonitorPath)} exited (${code})`));
+  // The launch monitor from an earlier Play is still running and GSPro never
+  // came: do not put a second copy beside it. Wait on it for a while (it may
+  // be updating itself); if it has been stuck for minutes, replace it.
+  if (lmRun && lmAlive() && launchMonitorStartsGspro(lmRun.exe)) {
+    const age = Date.now() - lmRun.startedAt;
+    const name = path.basename(lmRun.exe);
+    if (age < LM_RESTART_AFTER_MS) {
+      log.info(`[launcher] Play pressed; ${name} (pid ${lmRun.pid}) from ${Math.round(age / 1000)}s ago is still running without GSPro, waiting for it instead of starting a second copy`);
       beginSession('launchMonitor');
-      state.lmPid = lm?.pid ?? null;
-    } catch (e) {
-      state = { ...state, running: false, lastError: e instanceof Error ? e.message : String(e), sessionOwner: null };
-      log.error('[launcher] launch monitor', state.lastError);
+      state.lmPid = lmRun.pid;
+      emit();
+      revealLaunchMonitorWindows('Play pressed again');
+      return state;
     }
+    log.warn(`[launcher] Play pressed; ${name} (pid ${lmRun.pid}) has run ${Math.round(age / 1000)}s without opening GSPro, closing it and starting again`);
+    noteIdraFailure();
+    beginSession('launchMonitor');
     emit();
+    void taskkill(Array.from(new Set(['IDRA.exe', name])), true)
+      .then(() => new Promise((r) => setTimeout(r, 1500)))
+      .then(() => {
+        // Still the same pending Play? (GSPro may have appeared, or the wait was given up on.)
+        if (state.running && !seen && pendingSince) startLaunchMonitor();
+      });
     return state;
   }
+
+  if (startLaunchMonitor()) return state;
+  const s = getSettings();
+  lmRun = null;
 
   try {
     if (s.launchMonitorPath && (!lm || lm.exitCode !== null)) {
@@ -327,6 +495,49 @@ export function launchPlay(): LauncherState {
 
   emit();
   return state;
+}
+
+/**
+ * Start the launch-monitor program that opens GSPro by itself (IDRAMonitor).
+ * Returns false when this bay's launch monitor is not that kind, in which case
+ * nothing was done and the caller starts the programs separately.
+ */
+function startLaunchMonitor(): boolean {
+  // An IDRA update since the last Play leaves the saved path on the old
+  // version; a version that just failed to open GSPro is stepped past.
+  const moved = migrateSettings(idraFailed);
+  if (moved) log.info(`[launcher] ${moved}`);
+  const s = getSettings();
+  if (!s.launchMonitorPath || !launchMonitorStartsGspro(s.launchMonitorPath)) return false;
+
+  const exe = s.launchMonitorPath;
+  const name = path.basename(exe);
+  try {
+    lm = spawnDetached(exe);
+    const run: NonNullable<typeof lmRun> = { exe, pid: lm?.pid ?? null, startedAt: Date.now(), exitedAt: null, exitCode: null };
+    lmRun = run;
+    log.info(`[launcher] ${name} started (pid ${run.pid}) from ${path.dirname(exe)}; it starts GSPro itself. ${describeIdra()}`);
+    const ended = (code: number | null, what: string) => {
+      if (run.exitedAt !== null) return;
+      run.exitedAt = Date.now();
+      run.exitCode = code;
+      log.info(`[launcher] ${name} ${what} ${Math.round((run.exitedAt - run.startedAt) / 1000)}s after starting`);
+      if (lmRun === run) clearLmAttention(); // its windows went with it; home takes the keyboard back
+    };
+    lm?.on('exit', (code) => ended(code, `exited (${code})`));
+    // Could not be started at all (blocked by Windows, damaged file): 'exit' never fires for that.
+    lm?.on('error', (err) => ended(null, `could not be started (${err.message})`));
+    beginSession('launchMonitor');
+    state.lmPid = run.pid;
+  } catch (e) {
+    lmRun = null;
+    state = { ...state, running: false, lastError: e instanceof Error ? e.message : String(e), sessionOwner: null };
+    pendingSince = 0;
+    pendingOwner = null;
+    log.error(`[launcher] launch monitor: ${state.lastError}. ${describeIdra()}`);
+  }
+  emit();
+  return true;
 }
 
 /** Settings → "Test" next to a path: start just that one program. */

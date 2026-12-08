@@ -16,15 +16,40 @@ const IDRA_EXE = 'IDRAMonitor.exe';
 /** Path the pre-1.2 builds shipped; wrong vendor, never existed on a bay PC. */
 const LEGACY_IDRA_PATH = 'C:\\Program Files\\Uneekor\\Uneekor View\\View.exe';
 
-export function findIdraMonitor(): string | null {
+/**
+ * GolfIn's own record of what is installed. Each product lists its versions and
+ * marks the one in use, e.g.
+ *   <Software name="IDRA"><MainExeFileName>IDRAMonitor.exe</MainExeFileName>
+ *     <Versions><Number active="true">8.2.6</Number></Versions></Software>
+ */
+const GOLFIN_VERSIONS_XML = 'C:\\ProgramData\\Sim Sports Corporation\\SoftwareVersions.xml';
+
+/** The IDRA version GolfIn has marked active, or null if the file is missing / unreadable / says nothing. */
+export function activeIdraVersion(xml?: string): string | null {
+  let text = xml;
+  if (text === undefined) {
+    try {
+      text = fs.readFileSync(GOLFIN_VERSIONS_XML, 'utf8');
+    } catch {
+      return null;
+    }
+  }
+  const software = /<Software\b[^>]*\bname\s*=\s*"IDRA"[^>]*>([\s\S]*?)<\/Software>/i.exec(text);
+  if (!software) return null;
+  const active = /<Number\b[^>]*\bactive\s*=\s*"true"[^>]*>\s*([0-9]+(?:\.[0-9]+)*)\s*<\/Number>/i.exec(software[1]);
+  return active ? active[1] : null;
+}
+
+/** Installed IDRA versions (folders that actually contain IDRAMonitor.exe), newest first. */
+export function installedIdraVersions(): string[] {
   let dirs: string[];
   try {
     dirs = fs.readdirSync(IDRA_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
   } catch {
-    return null;
+    return [];
   }
   const numeric = (v: string) => v.split('.').map((n) => parseInt(n, 10) || 0);
-  const candidates = dirs
+  return dirs
     .filter((d) => /^\d+(\.\d+)*$/.test(d) && fs.existsSync(path.join(IDRA_ROOT, d, IDRA_EXE)))
     .sort((a, b) => {
       const x = numeric(a), y = numeric(b);
@@ -34,7 +59,45 @@ export function findIdraMonitor(): string | null {
       }
       return 0;
     });
-  return candidates.length ? path.join(IDRA_ROOT, candidates[0], IDRA_EXE) : null;
+}
+
+/**
+ * IDRA versions in the order Play should try them: the newest installed one
+ * (what 1.4.4 always started; right after every normal update), then the one
+ * GolfIn marks active if that is a different folder.
+ *
+ * The second entry exists for the case where the folders and GolfIn disagree,
+ * e.g. an update that was downloaded but never finished leaves a
+ * higher-numbered folder behind. It is only used after the first one failed to
+ * bring GSPro up (launcher.ts), never as the first choice: it is not known
+ * that every IDRA update keeps SoftwareVersions.xml current, and starting an
+ * outdated IDRAMonitor is what crashed GSPro on 11-15 Nov 2026.
+ */
+export function idraCandidates(): string[] {
+  const installed = installedIdraVersions();
+  const out = installed.slice(0, 1);
+  const active = activeIdraVersion();
+  if (active && installed.includes(active) && !out.includes(active)) out.push(active);
+  return out;
+}
+
+/** The IDRAMonitor.exe to start: the first candidate that is not in `avoid` (all of them avoided = start over). */
+export function findIdraMonitor(avoid: ReadonlySet<string> = new Set()): string | null {
+  const candidates = idraCandidates();
+  if (!candidates.length) return null;
+  const pick = candidates.find((v) => !avoid.has(v)) ?? candidates[0];
+  return path.join(IDRA_ROOT, pick, IDRA_EXE);
+}
+
+/** "8.3.4" for `<IDRA_ROOT>\8.3.4\IDRAMonitor.exe`; null for any other path. */
+export function idraVersionOf(exe: string): string | null {
+  return isVersionedIdraPath(exe) ? path.win32.relative(IDRA_ROOT, exe).split('\\')[0] : null;
+}
+
+/** One line for the log: what is installed and what GolfIn says is in use. */
+export function describeIdra(): string {
+  const installed = installedIdraVersions();
+  return `IDRA installed: ${installed.join(', ') || 'none found'}; GolfIn active: ${activeIdraVersion() ?? 'unknown'}`;
 }
 
 /** True when this launch-monitor program starts GSPro itself (so Play must not start GSPro too). */
@@ -261,7 +324,9 @@ function isVersionedIdraPath(p: string): boolean {
 /**
  * Keep the IDRA launch path pointing at the newest installed IDRA. Runs at
  * boot and before every Play. Returns a description of what changed (for the
- * log) or null.
+ * log) or null. `avoid` lists versions that just failed to open GSPro (see
+ * idraCandidates); it is empty at boot, so a restart always goes back to the
+ * newest one.
  *
  * An IDRA update installs into a new version folder and leaves the old one in
  * place, so "the saved path still exists" does not mean it is current. The old
@@ -270,13 +335,13 @@ function isVersionedIdraPath(p: string): boolean {
  * 2026: the kiosk kept starting 8.2.6 after the 8.3.4 update). A path outside
  * the versioned IDRA folders was chosen by an admin and is left alone.
  */
-export function migrateSettings(): string | null {
+export function migrateSettings(avoid: ReadonlySet<string> = new Set()): string | null {
   const s = load();
   if (s.launchMonitor !== 'IDRA') return null;
   const current = s.launchMonitorPath;
   const stale = !current || current === LEGACY_IDRA_PATH || !fs.existsSync(current);
   if (!stale && !isVersionedIdraPath(current)) return null;
-  const found = findIdraMonitor();
+  const found = findIdraMonitor(avoid);
   if (!found || found.toLowerCase() === current.toLowerCase()) return null;
   const before = current || '(blank)'; // `s` is the live cache; read before updating
   updateSettings({ launchMonitorPath: found });

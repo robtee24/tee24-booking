@@ -3,7 +3,11 @@
 #   scan            -> capture the primary screen, OCR it, emit { ok, w, h, ms, lines:[{text,x,y,w,h}] }
 #   capture         -> same as scan, plus png (base64 PNG of the screen, downscaled to <= 1600 px wide)
 #                      used for league scorecard submissions
+#   look            -> capture only, no OCR: emit { ok, w, h, ms, thumb } (cheap; play detection)
 #   quit            -> exit
+# scan and look also return `thumb`: the screen shrunk to 96x54, base64 of the raw
+# 24-bit BGR rows. The kiosk compares consecutive thumbs to tell whether anything
+# is happening in GSPro (a shot being played) when nobody touches the mouse.
 # Uses the Windows built-in OCR engine (Windows.Media.Ocr); no install needed.
 
 Add-Type -AssemblyName System.Drawing
@@ -58,6 +62,23 @@ function Png-Base64([System.Drawing.Bitmap]$bmp, [int]$maxW) {
   return $b64
 }
 
+$thumbW = 96; $thumbH = 54   # 96 * 3 bytes is a multiple of 4, so rows carry no padding
+function Thumb-Base64([System.Drawing.Bitmap]$bmp) {
+  $small = New-Object System.Drawing.Bitmap -ArgumentList $thumbW, $thumbH, ([System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+  $g = [System.Drawing.Graphics]::FromImage($small)
+  # HighQualityBilinear averages the source pixels under each cell (plain Bilinear would sample).
+  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear
+  $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+  $g.DrawImage($bmp, (New-Object System.Drawing.Rectangle 0, 0, $thumbW, $thumbH), 0, 0, $bmp.Width, $bmp.Height, [System.Drawing.GraphicsUnit]::Pixel)
+  $g.Dispose()
+  $d = $small.LockBits((New-Object System.Drawing.Rectangle 0, 0, $thumbW, $thumbH), [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+  $bytes = New-Object byte[] ($thumbW * $thumbH * 3)
+  [System.Runtime.InteropServices.Marshal]::Copy($d.Scan0, $bytes, 0, $bytes.Length)
+  $small.UnlockBits($d)
+  $small.Dispose()
+  return [Convert]::ToBase64String($bytes)
+}
+
 function Ocr-Bitmap([System.Drawing.Bitmap]$bmp) {
   # Downscale if larger than the engine allows (rare: >  ~10k px).
   $scale = 1.0
@@ -96,17 +117,29 @@ Write-Output '{"ok":true,"ready":true}'
 while ($true) {
   $cmd = [Console]::In.ReadLine()
   if ($null -eq $cmd -or $cmd -eq 'quit') { break }
-  if ($cmd -ne 'scan' -and $cmd -ne 'capture') { continue }
+  if ($cmd -ne 'scan' -and $cmd -ne 'capture' -and $cmd -ne 'look') { continue }
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   try {
     $bmp = Capture-Screen
     $w = $bmp.Width; $h = $bmp.Height
+    # A failed thumb must never cost the scan; the kiosk treats a missing one as "no reading".
+    $thumb = $null
+    try { $thumb = Thumb-Base64 $bmp } catch { $thumb = $null }
+    if ($cmd -eq 'look') {
+      $bmp.Dispose()
+      $out = [ordered]@{ ok = $true; w = $w; h = $h; ms = $sw.ElapsedMilliseconds }
+      if ($null -ne $thumb) { $out.thumb = $thumb }
+      Write-Output (ConvertTo-Json $out -Compress -Depth 4)
+      [Console]::Out.Flush()
+      continue
+    }
     $png = $null
     if ($cmd -eq 'capture') { $png = Png-Base64 $bmp 1600 }
-    # Ocr-Bitmap may dispose/replace $bmp when downscaling, so the PNG is taken first.
+    # Ocr-Bitmap may dispose/replace $bmp when downscaling, so the PNG and thumb are taken first.
     $lines = Ocr-Bitmap $bmp
     $bmp.Dispose()
     $out = [ordered]@{ ok = $true; w = $w; h = $h; ms = $sw.ElapsedMilliseconds; lines = $lines }
+    if ($null -ne $thumb) { $out.thumb = $thumb }
     if ($null -ne $png) { $out.png = $png }
     Write-Output (ConvertTo-Json $out -Compress -Depth 4)
   } catch {

@@ -53,6 +53,8 @@ export interface KioskState {
   maintenance: Maintenance;
   /** Sign Out was pressed: home is up and GSPro / the launch monitor are being closed */
   signingOut: boolean;
+  /** The player tucked the in-game strip away against the screen edge (resets every session) */
+  toolbarCollapsed: boolean;
 }
 
 const POLL_IDLE_MS = 15_000;
@@ -74,6 +76,7 @@ let state: KioskState = {
   players: players.getPlayersState(null),
   maintenance: null,
   signingOut: false,
+  toolbarCollapsed: false,
 };
 
 const acceptedUpcoming = new Set<string>();
@@ -85,9 +88,15 @@ let userMode: UserMode = 'none';
 // ---------- Idle timeout ----------
 //
 // GSPro has no API that tells us whether anyone is playing, so "activity" is
-// system-wide mouse/keyboard input (powerMonitor.getSystemIdleTime). Players
-// mid-round may not touch the PC for a while, so a countdown modal appears
-// before anything closes; any tap or click resets the idle clock and clears it.
+// whichever happened last:
+//  - system-wide mouse/keyboard/touch input (powerMonitor.getSystemIdleTime);
+//  - play seen on GSPro's screen (screen.ts: the view changing as a shot is
+//    played, or new numbers on the range). Input alone is not enough: a group
+//    can play a whole round without touching the PC, and up to 1.4.4 the kiosk
+//    closed GSPro on them every `idleCloseMinutes`;
+//  - the session starting, or a reservation prompt going away.
+// A countdown modal always appears before anything closes; any tap or click
+// resets the idle clock and clears it.
 
 /** Seconds of warning before the close; shorter limits get a shorter warning. */
 function idleWarnSeconds(limitSec: number) {
@@ -103,6 +112,15 @@ let idleClosing = false;
  * the moment the prompt went away.
  */
 let promptBlockedAt = 0;
+/**
+ * When the kiosk first saw the current session. The idle clock never starts
+ * before this: Windows may already have been idle for longer than the limit
+ * when a session appears (GSPro started from the GolfIn Launcher, or the kiosk
+ * restarting beside a running GSPro), and 1.4.4 then closed GSPro on the spot
+ * with no warning at all (seen 7 Dec 2026).
+ */
+let sessionSince = 0;
+let playKeptOpenLoggedAt = 0;
 
 /** Returns an 'idle' overlay if the session is about to be closed for inactivity, else null. */
 function evaluateIdle(promptShowing: boolean): KioskState['overlay'] | null {
@@ -111,29 +129,42 @@ function evaluateIdle(promptShowing: boolean): KioskState['overlay'] | null {
   if (!launcher.running || !launcher.gsproPid) {
     // Session is over (or never started); arm the idle close for the next one.
     idleClosing = false;
+    sessionSince = 0;
     return null;
   }
+  const now = Date.now();
+  if (!sessionSince) sessionSince = now;
   if (promptShowing) {
-    promptBlockedAt = Date.now();
+    promptBlockedAt = now;
     return null;
   }
   if (!idleCloseMinutes || idleCloseMinutes <= 0 || idleClosing) return null;
 
   const limit = idleCloseMinutes * 60;
-  const sincePrompt = promptBlockedAt ? Math.floor((Date.now() - promptBlockedAt) / 1000) : Number.POSITIVE_INFINITY;
-  const idle = Math.min(powerMonitor.getSystemIdleTime(), sincePrompt);
+  const secondsSince = (t: number) => (t ? Math.floor((now - t) / 1000) : Number.POSITIVE_INFINITY);
+  const inputIdle = powerMonitor.getSystemIdleTime();
+  const playIdle = secondsSince(screenWatch.getLastPlayAt());
+  const idle = Math.min(inputIdle, playIdle, secondsSince(promptBlockedAt), secondsSince(sessionSince));
   if (idle >= limit) {
     // Stays set until the watcher reports the session gone, so a slow force-kill
     // doesn't trigger a second close.
     idleClosing = true;
-    log.info(`[idle] no input for ${idle}s (limit ${limit}s); closing the session`);
+    log.info(
+      `[idle] nothing for ${idle}s (limit ${limit}s; last input ${inputIdle}s ago, last play on screen ${Number.isFinite(playIdle) ? `${playIdle}s ago` : 'never'}, screen ${screenWatch.getScreen().kind}); closing the session`,
+    );
     void closeSession(`idle ${idleCloseMinutes} min`).then(() => afterIdleClose());
     return null;
   }
   const warn = idleWarnSeconds(limit);
   if (idle >= limit - warn) {
-    const deadline = new Date(Math.round((Date.now() + (limit - idle) * 1000) / 1000) * 1000).toISOString();
+    const deadline = new Date(Math.round((now + (limit - idle) * 1000) / 1000) * 1000).toISOString();
     return { mode: 'idle', booking: null, deadline };
+  }
+  // Nobody has touched the PC for a full idle period, yet people are playing:
+  // exactly the case that used to end their round. Leave a trace of it.
+  if (inputIdle >= limit && playIdle < limit && now - playKeptOpenLoggedAt >= 10 * 60_000) {
+    playKeptOpenLoggedAt = now;
+    log.info(`[idle] no input for ${inputIdle}s, but play was seen on screen ${playIdle}s ago; keeping the session open`);
   }
   return null;
 }
@@ -226,15 +257,24 @@ function publish() {
     log.info('[tools] GSPro started; leaving maintenance mode');
     maintenance = null;
   }
-  state = { ...state, registered: isRegistered(), settings: getSettings(), launcher, screen: screenWatch.getScreen(), maintenance, signingOut };
+  // The strip opens expanded for every new group; collapsing it is one player's choice.
+  if (!launcher.running || !launcher.gsproPid) toolbarCollapsed = false;
+  state = { ...state, registered: isRegistered(), settings: getSettings(), launcher, screen: screenWatch.getScreen(), maintenance, signingOut, toolbarCollapsed };
   windows.broadcast('kiosk:state', state);
   applyWindows();
 }
 
+let overlayWasUp = false;
+
 function applyWindows() {
   const { overlay, launcher } = state;
-  if (overlay.mode !== 'none') windows.showOverlay();
+  const overlayUp = overlay.mode !== 'none';
+  if (overlayUp) windows.showOverlay();
   else windows.hideOverlay();
+  // A modal just closed. Windows leaves the keyboard with our hidden window
+  // rather than giving it back to GSPro, so do that explicitly below.
+  const modalClosed = overlayWasUp && !overlayUp;
+  overlayWasUp = overlayUp;
 
   // Read GSPro's screen only while it is actually up. Scans pause while one of
   // our own modals covers the screen (we would OCR ourselves).
@@ -257,24 +297,40 @@ function applyWindows() {
   // GolfIn Launcher is usable, and widen the strip into a "Back to kiosk" card.
   const inMaintenance = !!maintenance && !inSession && !homeForced;
   windows.setToolbarWide(inMaintenance);
+  windows.setToolbarCollapsed(inSession && toolbarCollapsed);
+  windows.setToolbarCountdown(inSession && !!state.countdown);
   if (inSession) {
     // Home stays visible *under* GSPro (see windows.parkHomeBehind), so GSPro
-    // closing reveals the kiosk, never the desktop.
-    windows.parkHomeBehind(launcher.gsproPid!, !wasInSession, () => {
-      const l = getLauncherState();
-      return l.running && !!l.gsproPid && !homeForced;
-    });
+    // closing reveals the kiosk, never the desktop. Parking also hands GSPro
+    // the keyboard, which is why it runs again whenever a modal closes.
+    windows.parkHomeBehind(launcher.gsproPid!, !wasInSession || modalClosed, sessionStillWanted);
     windows.showToolbar();
   } else if (inMaintenance) {
     windows.hideHome();
     windows.showToolbar();
   } else {
     windows.hideToolbar();
-    windows.showHome();
+    windows.showHome(!launcher.lmNeedsAttention);
   }
   wasInSession = inSession;
 }
 let wasInSession = false;
+
+function sessionStillWanted(): boolean {
+  const l = getLauncherState();
+  return l.running && !!l.gsproPid && !homeForced;
+}
+
+// ---------- In-game strip: collapse / expand ----------
+
+let toolbarCollapsed = false;
+
+/** The collapse handle on the strip, or the tab it collapses to. */
+export function setToolbarCollapsed(collapsed: boolean) {
+  toolbarCollapsed = !!collapsed;
+  publish();
+  return { ok: true as const, collapsed: toolbarCollapsed };
+}
 
 /** Staff shortcut (Ctrl+Shift+T) brings the home screen over GSPro; Play parks it again. */
 let homeForced = false;
@@ -508,11 +564,17 @@ function evaluate() {
     countdown?.label !== state.countdown?.label ||
     JSON.stringify(playersState) !== JSON.stringify(state.players);
 
-  if (changed || !state.lastPollAt) {
+  // Only on a real change. This used to publish every second until the first
+  // successful server poll (`|| !state.lastPollAt`), i.e. for as long as a bay
+  // was offline; each publish re-applies the windows, which made it the fastest
+  // way the in-game strip got walked across the screen (see windows.toolbarTarget).
+  if (changed || !evaluatedOnce) {
+    evaluatedOnce = true;
     state = { ...state, overlay, countdown, players: playersState };
     publish();
   }
 }
+let evaluatedOnce = false;
 
 // ---------- Too-many-players actions ----------
 

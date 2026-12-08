@@ -27,6 +27,18 @@ export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; on
     if (!running) setNote(null);
   }, [running]);
 
+  // A start that fails after Play has returned (GSPro never appeared, or closed
+  // while starting) only arrives through the state stream. It used to be dropped,
+  // so the tile went from "Starting GSPro…" back to "Play" with no explanation.
+  const launchErr = state.launcher.lastError;
+  useEffect(() => {
+    if (!launchErr || running) return;
+    setErr(launchErr);
+    // Nobody is helped by last night's failure still being on screen in the morning.
+    const t = setTimeout(() => setErr((e) => (e === launchErr ? null : e)), 10 * 60_000);
+    return () => clearTimeout(t);
+  }, [launchErr, running]);
+
   /** Ask the server what Play should do. Anything but "ask the player" means launch. */
   async function check(): Promise<AskPlan | null> {
     const r: unknown = await kiosk.playCheck();

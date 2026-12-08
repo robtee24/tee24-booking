@@ -149,6 +149,7 @@ function registerIpc() {
   });
   handle('kiosk:signOut', () => poller.signOut());
   handle('kiosk:overlay', (mode: 'help' | 'schedule' | 'export' | 'league' | 'signout' | 'none') => poller.setUserMode(mode));
+  handle('kiosk:toolbarCollapsed', (collapsed: boolean) => poller.setToolbarCollapsed(!!collapsed));
   handle('kiosk:acceptUpcoming', (id: string) => poller.acceptUpcoming(id));
   handle('kiosk:checkIn', async (bookingId: string, phone: string) => {
     const r = await api.checkIn(bookingId, phone);

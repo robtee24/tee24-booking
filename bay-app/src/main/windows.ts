@@ -70,22 +70,64 @@ export function createHome(): BrowserWindow {
 }
 
 /**
- * Toolbar sizes: the narrow strip (five 76 px buttons plus the countdown chip),
- * and the wider "Back to kiosk" card used while an admin is in an IDRA tool.
+ * Toolbar layouts (width × height in DIP):
+ *  - strip: the collapse handle, five 76 px buttons and the countdown chip;
+ *  - tab:   the strip collapsed to a single "expand" handle on the screen edge;
+ *  - wide:  the "Back to kiosk" card used while an admin is in an IDRA tool.
  */
-const TOOLBAR_NARROW: [number, number] = [92, 540];
-const TOOLBAR_WIDE: [number, number] = [280, 320];
+const TOOLBAR_STRIP = { width: 92, height: 490 };
+/** Extra height while the reservation countdown chip is showing under the buttons. */
+const TOOLBAR_COUNTDOWN = 96;
+const TOOLBAR_TAB = { width: 46, height: 104 };
+const TOOLBAR_WIDE = { width: 280, height: 320 };
+/** Gap between the strip and the right edge of the screen. The tab sits flush. */
+const TOOLBAR_MARGIN = 6;
 let toolbarWide = false;
+let toolbarCollapsed = false;
+let toolbarCountdown = false;
 
-/** Narrow always-on-top strip hugging the right edge: Help / Schedule / League / Export / Sign Out / countdown. */
+/**
+ * Where the toolbar belongs right now. Derived only from the layout constants
+ * and the display's work area, NEVER from the window's current size.
+ *
+ * Up to 1.4.4 this read `win.getSize()` and fed it back through
+ * `setPosition()` on every state publish. On a display with fractional scaling
+ * (the bays run at 125-150 %) Electron reports a frameless window a little
+ * larger than it was asked to be, so each call grew the window by a pixel or
+ * so: after a few hundred publishes the strip was hundreds of pixels wide and,
+ * because its buttons were centred in it, they crept toward the middle of the
+ * screen (reproduced 7 Dec 2026: 95 px -> 628 px in 400 calls at 125 %).
+ */
+function toolbarTarget(): Electron.Rectangle {
+  const { workArea } = screen.getPrimaryDisplay();
+  const fit = (s: { width: number; height: number }) => ({ width: Math.min(s.width, workArea.width), height: Math.min(s.height, workArea.height) });
+  const right = workArea.x + workArea.width;
+  const centred = (h: number) => Math.round(workArea.y + (workArea.height - h) / 2);
+  if (toolbarWide) {
+    const s = fit(TOOLBAR_WIDE);
+    return { x: right - s.width - TOOLBAR_MARGIN, y: centred(s.height), ...s };
+  }
+  // The window is only as tall as what it shows (the transparent part of it
+  // would still swallow clicks meant for GSPro). Its top edge never moves: the
+  // countdown chip extends it downward, and the tab opens where the strip's
+  // collapse handle was, so the same spot toggles both ways.
+  const tall = fit({ width: TOOLBAR_STRIP.width, height: TOOLBAR_STRIP.height + TOOLBAR_COUNTDOWN });
+  const top = Math.max(workArea.y, Math.min(centred(Math.min(TOOLBAR_STRIP.height, workArea.height)), workArea.y + workArea.height - tall.height));
+  if (toolbarCollapsed) {
+    const s = fit(TOOLBAR_TAB);
+    return { x: right - s.width, y: top, ...s };
+  }
+  const strip = toolbarCountdown ? tall : fit(TOOLBAR_STRIP);
+  return { x: right - strip.width - TOOLBAR_MARGIN, y: top, ...strip };
+}
+
+/** Narrow always-on-top strip hugging the right edge: collapse / Help / Schedule / League / Export / Sign Out / countdown. */
 export function createToolbar(): BrowserWindow {
   const existing = get('toolbar');
   if (existing) return existing;
-  const [width, height] = toolbarWide ? TOOLBAR_WIDE : TOOLBAR_NARROW;
   const win = new BrowserWindow(
     common({
-      width,
-      height,
+      ...toolbarTarget(),
       frame: false,
       transparent: true,
       resizable: false,
@@ -93,7 +135,10 @@ export function createToolbar(): BrowserWindow {
       minimizable: false,
       maximizable: false,
       skipTaskbar: true,
-      focusable: true,
+      // Never takes the keyboard: tapping a button must not pull the foreground
+      // away from GSPro (its keyboard shortcuts stopped until the player clicked
+      // back into the game).
+      focusable: false,
       alwaysOnTop: true,
       hasShadow: false,
       title: 'Tee24 Help',
@@ -101,29 +146,71 @@ export function createToolbar(): BrowserWindow {
   );
   win.setAlwaysOnTop(true, 'screen-saver');
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  positionToolbar(win);
   loadPage(win, 'toolbar');
-  win.on('closed', () => delete wins.toolbar);
+  win.on('closed', () => {
+    delete wins.toolbar;
+    toolbarApplied = '';
+  });
   wins.toolbar = win;
+  positionToolbar(win, true);
+  watchDisplays();
   return win;
 }
 
-export function positionToolbar(win = get('toolbar')) {
+/** The bounds last handed to Windows, so repeated calls do nothing at all. */
+let toolbarApplied = '';
+/** Electron rounds DIP <-> pixels at fractional scaling; anything beyond this is real drift. */
+const TOOLBAR_DRIFT_TOLERANCE = 8;
+
+/**
+ * Put the toolbar where `toolbarTarget()` says. Safe to call on every publish:
+ * it only touches the window when the target changed, or when the window is
+ * found somewhere else (Windows moved it after a resolution / scaling change).
+ */
+export function positionToolbar(win = get('toolbar'), force = false) {
   if (!win) return;
-  const { workArea } = screen.getPrimaryDisplay();
-  const [w, h] = win.getSize();
-  win.setPosition(workArea.x + workArea.width - w - 6, Math.round(workArea.y + workArea.height / 2 - h / 2));
+  const t = toolbarTarget();
+  const key = `${t.x},${t.y},${t.width},${t.height}`;
+  if (!force && key === toolbarApplied) {
+    const b = win.getBounds();
+    const off = Math.max(Math.abs(b.x + b.width - (t.x + t.width)), Math.abs(b.y - t.y), Math.abs(b.width - t.width), Math.abs(b.height - t.height));
+    if (off <= TOOLBAR_DRIFT_TOLERANCE) return;
+    log.warn(`[windows] toolbar found at ${b.width}x${b.height}@${b.x},${b.y}, expected ${t.width}x${t.height}@${t.x},${t.y}; putting it back`);
+  }
+  toolbarApplied = key;
+  win.setBounds(t);
+}
+
+let watchingDisplays = false;
+/** Resolution, scaling or taskbar changes move the right edge; follow it. */
+function watchDisplays() {
+  if (watchingDisplays) return;
+  watchingDisplays = true;
+  const again = () => positionToolbar(undefined, true);
+  screen.on('display-metrics-changed', again);
+  screen.on('display-added', again);
+  screen.on('display-removed', again);
 }
 
 /** Switch the strip between its narrow and wide (IDRA tools) layouts. Idempotent. */
 export function setToolbarWide(wide: boolean) {
   if (toolbarWide === wide) return;
   toolbarWide = wide;
-  const win = get('toolbar');
-  if (!win) return;
-  const [w, h] = wide ? TOOLBAR_WIDE : TOOLBAR_NARROW;
-  win.setSize(w, h);
-  positionToolbar(win);
+  positionToolbar();
+}
+
+/** Make room under the buttons for the reservation countdown chip. Idempotent. */
+export function setToolbarCountdown(showing: boolean) {
+  if (toolbarCountdown === showing) return;
+  toolbarCountdown = showing;
+  positionToolbar();
+}
+
+/** Collapse the strip to its edge tab, or bring it back. Idempotent. */
+export function setToolbarCollapsed(collapsed: boolean) {
+  if (toolbarCollapsed === collapsed) return;
+  toolbarCollapsed = collapsed;
+  positionToolbar();
 }
 
 /** Transparent fullscreen overlay for the unlock / upcoming / help / schedule modals. */
@@ -181,10 +268,18 @@ export function isToolbarVisible() {
   return !!get('toolbar')?.isVisible();
 }
 
-export function showHome() {
+/**
+ * `focus: false` leaves the foreground where it is: the launch-monitor
+ * software has a window up that the kiosk just brought in front of home
+ * (launcher.lmNeedsAttention), and focusing home would bury it again.
+ */
+export function showHome(focus = true) {
   const w = createHome();
-  if (!w.isVisible()) w.show();
-  w.focus();
+  if (!w.isVisible()) {
+    if (focus) w.show();
+    else w.showInactive();
+  }
+  if (focus) w.focus();
 }
 
 export function hideHome() {
@@ -218,9 +313,17 @@ function parkScript(): string {
  */
 let parking = false;
 let parkedForPid: number | null = null;
+/** A forced park asked for while one was running; run again when it finishes. */
+let parkQueued: { pid: number; stillWanted: () => boolean } | null = null;
 export function parkHomeBehind(gsproPid: number, force = false, stillWanted: () => boolean = () => true) {
   const home = get('home');
-  if (!home || parking) return;
+  if (!home) return;
+  if (parking) {
+    // The running helper may already be past the point where it looked at the
+    // foreground (a modal closed meanwhile), so a forced request must not be lost.
+    if (force) parkQueued = { pid: gsproPid, stillWanted };
+    return;
+  }
   if (!force && parkedForPid === gsproPid && !home.isFocused()) return; // already parked
   parking = true;
   parkedForPid = gsproPid;
@@ -242,14 +345,17 @@ export function parkHomeBehind(gsproPid: number, force = false, stillWanted: () 
         if (code === 0) log.info(`[windows] home parked behind GSPro in ${Date.now() - started} ms (${String(stdout).trim()})`);
         else if (code === 2) log.info('[windows] GSPro closed before home could be parked behind it');
         else giveWay(`exit ${String(code)}${err?.message ? `: ${err.message.split('\n')[0]}` : ''}`);
+        const q = parkQueued;
+        parkQueued = null;
+        if (q && q.stillWanted()) parkHomeBehind(q.pid, true, q.stillWanted);
       },
     );
   } catch (e) {
     parking = false;
+    parkQueued = null;
     giveWay(e instanceof Error ? e.message : String(e)); // could not start PowerShell (PC out of memory)
   }
 }
-
 export function broadcast(channel: string, payload: unknown) {
   for (const name of ['home', 'toolbar', 'overlay'] as WinName[]) {
     const w = get(name);

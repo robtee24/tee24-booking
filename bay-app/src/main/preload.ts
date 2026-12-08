@@ -31,6 +31,8 @@ const api = {
   /** Close GSPro and the launch-monitor software and return to the kiosk home screen. */
   signOut: () => ipcRenderer.invoke('kiosk:signOut'),
   openOverlay: (mode: 'help' | 'schedule' | 'export' | 'league' | 'signout' | 'none') => ipcRenderer.invoke('kiosk:overlay', mode),
+  /** Tuck the in-game strip against the screen edge (true) or bring its buttons back (false). */
+  setToolbarCollapsed: (collapsed: boolean) => ipcRenderer.invoke('kiosk:toolbarCollapsed', !!collapsed),
   acceptUpcoming: (bookingId: string) => ipcRenderer.invoke('kiosk:acceptUpcoming', bookingId),
   checkIn: (bookingId: string, phone: string) => ipcRenderer.invoke('kiosk:checkIn', bookingId, phone),
   getSchedule: (dateISO?: string) => ipcRenderer.invoke('kiosk:schedule', dateISO),

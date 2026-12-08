@@ -1,7 +1,11 @@
 import { kiosk, useKioskState, useServerNow, formatCountdown } from '../shared/bridge';
-import { HelpIcon, CalendarIcon, UploadIcon, TrophyIcon, SignOutIcon } from '../shared/Icons';
+import { HelpIcon, CalendarIcon, UploadIcon, TrophyIcon, SignOutIcon, ChevronIcon } from '../shared/Icons';
 
-/** Floating Help / Schedule / League / Export / Sign Out strip shown on the right edge while GSPro runs. */
+/**
+ * Floating Help / Schedule / League / Export / Sign Out strip shown on the right edge while GSPro runs.
+ * The handle at the top tucks it away against the edge (it sits over GSPro's
+ * game menu and minimap otherwise); the tab left behind brings it back.
+ */
 export function App() {
   const state = useKioskState();
   const now = useServerNow(state?.serverOffsetMs ?? 0);
@@ -32,8 +36,26 @@ export function App() {
     );
   }
 
+  const showCountdown = !!cd && left !== null && left > 0;
+
+  // Collapsed: only a tab on the screen edge, so nothing covers GSPro's own menus.
+  if (state?.toolbarCollapsed) {
+    return (
+      <div className="toolbar toolbar-collapsed">
+        <button className="fab-tab" onClick={() => kiosk.setToolbarCollapsed(false)} title="Show the Tee24 buttons" aria-label="Show the Tee24 buttons">
+          <ChevronIcon size={22} className="flip" />
+          {showCountdown ? <b>{formatCountdown(left!)}</b> : <span>Menu</span>}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="toolbar">
+      <button className="fab-handle" onClick={() => kiosk.setToolbarCollapsed(true)} title="Hide these buttons" aria-label="Hide these buttons">
+        Hide
+        <ChevronIcon size={18} />
+      </button>
       <button className="fab fab-help" onClick={() => kiosk.openOverlay('help')} title="Help">
         <HelpIcon size={28} />
         Help
@@ -59,10 +81,10 @@ export function App() {
         <SignOutIcon size={26} />
         Sign Out
       </button>
-      {cd && left !== null && left > 0 && (
-        <div className="fab fab-countdown" title={cd.label}>
-          {cd.label}
-          <b>{formatCountdown(left)}</b>
+      {showCountdown && (
+        <div className="fab fab-countdown" title={cd!.label}>
+          {cd!.label}
+          <b>{formatCountdown(left!)}</b>
         </div>
       )}
     </div>
