@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getPrisma } from '@/lib/db';
+import { kioskHeartbeatDue, recordKioskHeartbeat } from '@/lib/kiosk-heartbeat';
 import { remoteInfoForKiosk, normalizeNodeId } from '@/lib/remote/meshcentral';
 import { getPlayerAllowance } from '@/services/bay-players.service';
 
@@ -60,13 +61,16 @@ export async function GET(req: Request) {
     const { location, bayNumber, locationId } = registration;
     const now = new Date();
 
-    // Heartbeat (fire-and-forget; never block the poll on it)
-    prisma.bayAppRegistration
-      .update({
-        where: { deviceId },
-        data: { lastSeenAt: now, ...(appVersion ? { appVersion } : {}), ...(remoteNodeId ? { remoteNodeId } : {}) },
-      })
-      .catch(() => {});
+    // Heartbeat. Waited for (below) so it is finished before the response goes out — a write
+    // left running after the response can be paused mid-way and hold the row. It cannot
+    // slow the poll down: it never waits on a lock, and a failure is only logged.
+    const seen = { now, appVersion, remoteNodeId };
+    const heartbeat = kioskHeartbeatDue(registration, seen)
+      ? recordKioskHeartbeat(deviceId, seen).catch((e) => {
+          console.warn('[bay-app/status] heartbeat failed', e);
+          return false;
+        })
+      : Promise.resolve(false);
 
     const warningEnd = new Date(now.getTime() + location.bayAppWarningMinutes * 60 * 1000);
 
@@ -85,6 +89,7 @@ export async function GET(req: Request) {
         where: { locationId_number: { locationId, number: bayNumber } },
         select: { id: true, number: true, name: true, launchMonitor: true, setupNotes: true, disabled: true },
       }),
+      heartbeat,
     ]);
 
     // Player allowance (member + guests) so the kiosk can compare against the
