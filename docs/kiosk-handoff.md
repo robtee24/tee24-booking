@@ -273,6 +273,36 @@ Three field reports. No bay has the remote-support agent, so there were no bay l
 - If the newest IDRA folder fails to bring GSPro up and GolfIn's active version is a different installed folder, the next Play tries that one (`idraCandidates()`; in memory only, a kiosk restart goes back to newest-first). Newest stays the first choice on purpose: it is not known that every IDRA update keeps `SoftwareVersions.xml` current, and starting an outdated IDRAMonitor is what broke GSPro in November.
 - Things seen on the test PC that may matter on that bay: IDRAMonitor and IDRA.exe are killed when the kiosk process exits (Node puts children it starts in a kill-on-close job; GSPro, started by IDRAMonitor, survives), and IDRAMonitor contacts `updates.simsportscorporation.com` before it launches the game.
 
+### In-game strip stops taking clicks (kiosk 1.4.7, 10 Dec 2026 — broken in 1.4.5 and 1.4.6; tested on the Clarksville test PC only, no bay was reachable)
+
+Field report: on a number of bays nobody can click the buttons once GSPro is up. Reproduced on the test PC with the installed 1.4.6, real GSPro 3.1.6.20 and IDRA 8.2.6. No bay log was available.
+
+**What happens.** The strip's buttons light up under the mouse and show their tooltips, but a click does nothing, and the strip's rectangle also swallows clicks meant for whatever GSPro draws under it. The rest of GSPro's screen is not covered by any kiosk window (Windows names GSPro as the window under the middle of the screen; GSPro's own buttons were not clicked in the test). The Ctrl+Shift+T staff shortcut does not go through the strip, so it should still bring the home screen back; that was not tried in this state.
+
+**Cause.** The 1.4.5 change that made the strip `focusable: false`. A Chromium window has an inner input window (`Chrome_RenderWidgetHostHWND`). Chromium hides it when the window is hidden or when it decides the window is covered by another one, and for these windows it does not show it again afterwards. With the inner window hidden, clicks land on the outer window; a window that cannot be activated throws them away (a focusable one, like the modal window or the 1.4.4 strip, does not, which is why this never showed before). Two things put the strip in that state:
+
+1. **The session ending.** `hideToolbar()` hid the strip and the next session showed the same window again. So the strip worked in the first session after the kiosk started and in none after it. (`captureScorecard()` in `league.ts` hides and re-shows it too.)
+2. **Any modal.** The fullscreen modal window covers the strip. So the strip was dead from the first Help / Schedule / League / Export / Sign Out, until the kiosk restarted. The modals the kiosk puts up by itself ("Still playing?", the reservation prompts) use the same window, so they should do the same; only Help was tried.
+
+The z-order was checked and is not the cause: IDRAMonitor's fullscreen always-on-top window does end up above the strip, but raising the strip above it changed nothing.
+
+**Fix.**
+
+- `windows.hideToolbar()` destroys the strip's window; `showToolbar()` builds a new one, exactly as it did for the first session. The collapsed / countdown state lives in the main process, so nothing is lost.
+- `index.ts` starts Chromium with `disable-features=CalculateNativeWinOcclusion`, so it never treats a kiosk window as covered. Kiosk CPU during a session was the same with and without it (about 1 % of one core, 30 s samples on GSPro's main menu).
+
+**Checks** (test PC, both drive the real `dist/main/windows.js` and press the strip's Hide handle with real mouse input; `tools\repro\click-at.ps1` is their helper):
+
+- `electron tools\repro\toolbar-clicks.js --user-data-dir=<scratch>`: strip up, click, strip down, several times. 1.4.6: first click arrives, the rest do not (`inner=hidden`). 1.4.7: all arrive.
+- `electron tools\repro\strip-modal.js --user-data-dir=<scratch>`: strip up, modal window up and away, click. It turns occlusion tracking off only if `dist/main/index.js` does, so it fails if that line is lost; `--with-occlusion` shows the fault.
+- `tools\repro\clicktest.ps1 -Sessions 3 -Modal [-KioskProc electron]`: the same against real GSPro started through IDRAMonitor, beside a running kiosk. 1.4.7 run from source: 3 sessions, 6 strip clicks each (2 on arrival, 2 after each of two Help modals), all worked.
+
+**Not verified:** a touch screen or a real bay; the league scorecard capture (it now rebuilds the strip mid-session; same code path as a new session, not run); the admin "Back to kiosk" card.
+
+**Seen while testing, not changed:** closing a modal in the first seconds after GSPro's window appears (it is still loading) makes Windows mark GSPro "Not Responding" for a few seconds, because the kiosk hands it the keyboard at that moment. Windows drops scripted input while that lasts, so the test scripts cannot say whether the strip works during those seconds; `clicktest.ps1` reports such clicks as `NO RESULT` rather than as failures. GSPro recovered by itself each time.
+
+**Bays still on 1.4.5 / 1.4.6:** restarting the kiosk gives a working strip until the first modal or the end of the first session, whichever comes first.
+
 ### Remote-support server (deployed 27 Oct 2026)
 
 - MeshCentral runs on Fly.io: app `tee24-remote`, region `ord`, one machine, volume `meshcentral_data` (config and DB live on the volume, so the Dockerfile’s `config.json` is only used on first boot). Public URL **https://remote.tee24.golf** (Fly cert issued; CNAME at Bluehost → `tee24-remote.fly.dev`). The site is served by Fly, not Vercel — Vercel is serverless and cannot hold the agents’ persistent WebSockets.

@@ -148,6 +148,8 @@ export function createToolbar(): BrowserWindow {
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   loadPage(win, 'toolbar');
   win.on('closed', () => {
+    // hideToolbar() may already have put a new strip in this slot.
+    if (wins.toolbar !== win) return;
     delete wins.toolbar;
     toolbarApplied = '';
   });
@@ -256,8 +258,29 @@ export function showToolbar() {
   if (!w.isVisible()) w.showInactive();
 }
 
+/**
+ * Takes the strip off screen by closing its window; showToolbar() makes a new
+ * one. It must never be hidden and shown again.
+ *
+ * The strip is `focusable: false` (1.4.5). Chromium hides a window's inner
+ * input window (Chrome_RenderWidgetHostHWND) when the window is hidden and, the
+ * way these windows are set up, leaves it hidden when the window comes back.
+ * Clicks then land on the outer window, and a window that cannot be activated
+ * throws them away. So the strip worked in the first GSPro session after the
+ * kiosk started and was dead in every one after it: the buttons still lit up
+ * under the mouse, nothing happened on a click, and whatever GSPro draws
+ * underneath could not be reached either (1.4.5 and 1.4.6, reported from the
+ * bays 10 Dec 2026). Check: tools\repro\toolbar-clicks.js on the test PC.
+ *
+ * Being covered by a modal did the same thing to it within a session; that
+ * half is dealt with in index.ts (CalculateNativeWinOcclusion).
+ */
 export function hideToolbar() {
-  get('toolbar')?.hide();
+  const w = get('toolbar');
+  if (!w) return;
+  delete wins.toolbar;
+  toolbarApplied = '';
+  w.destroy();
 }
 
 export function isOverlayVisible() {

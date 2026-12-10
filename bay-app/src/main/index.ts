@@ -33,6 +33,12 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
+// Chromium must not decide that one of our windows is "covered". A modal covers
+// the in-game strip; Chromium then hid the strip's inner input window and did
+// not show it again when the modal closed, so the strip took no more clicks
+// for the rest of the session (1.4.5 and 1.4.6). See windows.hideToolbar().
+// Check: tools\repro\strip-modal.js on the test PC.
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 app.disableHardwareAcceleration(); // transparent overlays behave better on bay PCs with mixed GPUs
 
 let autostartBusy: Promise<void> | null = null;
