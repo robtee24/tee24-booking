@@ -38,9 +38,13 @@ export function MergeDuplicates({ slug }: { slug: string }) {
     const loserIds = g.members.filter((m) => m.id !== survivorId).map((m) => m.id);
     setBusy(true);
     try {
-      const r = await api<{ moved: Record<string, number> }>(`/api/admin/members/merge`, { method: "POST", json: { locationSlug: slug, survivorId, loserIds } });
+      const r = await api<{ moved: Record<string, number>; discountsNotCarried?: string[] }>(`/api/admin/members/merge`, { method: "POST", json: { locationSlug: slug, survivorId, loserIds } });
       const movedCount = Object.values(r.moved ?? {}).reduce((a, b) => a + b, 0);
       toast({ tone: "success", title: `Merged ${loserIds.length} record${loserIds.length === 1 ? "" : "s"}`, description: movedCount ? `${movedCount} linked items moved` : undefined });
+      const left = r.discountsNotCarried ?? [];
+      if (left.length) {
+        toast({ tone: "info", title: `Discount${left.length === 1 ? "" : "s"} not carried over: ${left.join(", ")}`, description: "The kept record already has a discount, so nothing was added on top of it." });
+      }
       setConfirm(null);
       load();
       router.refresh();
@@ -135,7 +139,7 @@ export function MergeDuplicates({ slug }: { slug: string }) {
               </li>
             ))}
           </ul>
-          <p className="mt-3 text-apple-xs text-apple-text-tertiary">Visits, invoices, charges, subscriptions, documents, notes, messages, credits, family links and tags all move to the kept record. Blank fields on the kept record are filled from the merged ones; extra emails/phones become secondary contacts.</p>
+          <p className="mt-3 text-apple-xs text-apple-text-tertiary">Visits, invoices, charges, subscriptions, discounts, documents, notes, messages, credits, family links and tags all move to the kept record. If both records have a discount, the kept record keeps its own. Blank fields on the kept record are filled from the merged ones; extra emails/phones become secondary contacts.</p>
         </Modal>
       )}
     </div>

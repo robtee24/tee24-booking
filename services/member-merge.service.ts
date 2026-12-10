@@ -84,6 +84,31 @@ export async function findDuplicateGroups(locationId: string): Promise<Duplicate
   return groups;
 }
 
+/** A standing discount on a member: a discount mark with no invoice attached. */
+export type StandingDiscountMark = { id: string; discountId: string; discount: { code: string; active: boolean; scope: string; endsAt: Date | null } };
+
+/**
+ * Which of the merged-away record's standing discounts move to the kept record.
+ *
+ * A standing discount follows its member, so the membership that moves across
+ * keeps billing at the same rate. A merge must never leave the kept record
+ * with more discount than either record had on its own, so when the kept
+ * record already holds a discount that is still in force, the merged-away
+ * record's stay behind (nothing bills on a retired record) and the ones the
+ * kept record does not already have are named for staff to decide on.
+ * Discounts that are over (inactive, one-time, ended) take nothing off and
+ * move as history.
+ */
+export function planStandingDiscountMove(kept: StandingDiscountMark[], merged: StandingDiscountMark[], now: Date = new Date()): { moveIds: string[]; notCarried: string[] } {
+  const inForce = (m: StandingDiscountMark) => m.discount.active && m.discount.scope !== "ONE_TIME" && !(m.discount.endsAt && m.discount.endsAt < now);
+  const keptInForce = new Set(kept.filter(inForce).map((m) => m.discountId));
+  if (keptInForce.size === 0) return { moveIds: merged.map((m) => m.id), notCarried: [] };
+  return {
+    moveIds: merged.filter((m) => !inForce(m)).map((m) => m.id),
+    notCarried: [...new Set(merged.filter((m) => inForce(m) && !keptInForce.has(m.discountId)).map((m) => m.discount.code))],
+  };
+}
+
 export async function mergeMembers(opts: {
   survivorId: string;
   loserIds: string[];
@@ -100,6 +125,8 @@ export async function mergeMembers(opts: {
 
   const moved: Record<string, number> = {};
   const bump = (k: string, n: number) => { moved[k] = (moved[k] ?? 0) + n; };
+  /** Codes of standing discounts left on a merged-away record because the kept record already had one. */
+  const discountsNotCarried: string[] = [];
 
   for (const loserId of losers) {
     const loser = await prisma.member.findUnique({ where: { id: loserId }, include: { memberTags: true, customFieldValues: true, family: true, paypalAccount: true } });
@@ -107,7 +134,7 @@ export async function mergeMembers(opts: {
     if (loser.locationId !== survivor.locationId && !opts.allowCrossLocation) throw new Error("Members must belong to the same location");
     if (loser.status === "MERGED") continue;
 
-    await prisma.$transaction(async (tx) => {
+    const notCarried = await prisma.$transaction(async (tx) => {
       // Simple re-points
       bump("invoices", (await tx.invoice.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } })).count);
       bump("charges", (await tx.charge.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } })).count);
@@ -128,6 +155,17 @@ export async function mergeMembers(opts: {
       await tx.churnRiskScore.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } });
       await tx.member.updateMany({ where: { referredById: loserId }, data: { referredById: survivor.id } });
       await tx.booking.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } });
+
+      // Discounts. What was taken off past invoices follows those invoices; standing
+      // discounts follow the member unless that would stack on one the survivor holds.
+      await tx.discountApplication.updateMany({ where: { memberId: loserId, invoiceId: { not: null } }, data: { memberId: survivor.id } });
+      const standing = { id: true, discountId: true, discount: { select: { code: true, active: true, scope: true, endsAt: true } } } as const;
+      const [keptMarks, mergedMarks] = await Promise.all([
+        tx.discountApplication.findMany({ where: { memberId: survivor.id, invoiceId: null }, select: standing }),
+        tx.discountApplication.findMany({ where: { memberId: loserId, invoiceId: null }, select: standing }),
+      ]);
+      const plan = planStandingDiscountMove(keptMarks, mergedMarks);
+      if (plan.moveIds.length) bump("discounts", (await tx.discountApplication.updateMany({ where: { id: { in: plan.moveIds } }, data: { memberId: survivor.id } })).count);
 
       // Tags (unique memberId+tagId)
       const survivorTagIds = new Set((await tx.memberTag.findMany({ where: { memberId: survivor.id }, select: { tagId: true } })).map((t) => t.tagId));
@@ -196,7 +234,9 @@ export async function mergeMembers(opts: {
         where: { id: loserId },
         data: { status: "MERGED", mergedIntoId: survivor.id, familyAccountId: null, kisiAccessEnabled: false, kisiAccessReason: `Merged into ${survivor.id}` },
       });
+      return plan.notCarried;
     }, { maxWait: 15_000, timeout: 120_000 }); // members with years of visits/messages exceed the 5s default
+    for (const code of notCarried) if (!discountsNotCarried.includes(code)) discountsNotCarried.push(code);
 
     void audit({
       organizationId: survivor.organizationId,
@@ -204,7 +244,7 @@ export async function mergeMembers(opts: {
       action: "member.update",
       entityType: "Member",
       entityId: survivor.id,
-      metadata: { event: "member.merged", loserId, moved },
+      metadata: { event: "member.merged", loserId, moved, ...(notCarried.length ? { discountsNotCarried: notCarried } : {}) },
     });
     void audit({
       organizationId: survivor.organizationId,
@@ -217,5 +257,5 @@ export async function mergeMembers(opts: {
     });
   }
 
-  return { survivorId: survivor.id, merged: losers, moved };
+  return { survivorId: survivor.id, merged: losers, moved, discountsNotCarried };
 }
