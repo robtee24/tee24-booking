@@ -63,3 +63,20 @@ describe("bucketByMonth", () => {
     expect(out.every((m) => m.netCents === 0)).toBe(true);
   });
 });
+
+describe("dashboard revenue (a refund comes off the payment it reverses)", () => {
+  it("dates a refund on its payment, so last year's payment refunded this year lowers last year", async () => {
+    const { refundsOnPaymentDate, REVERSING_REFUND_STATUSES } = await import("@/services/revenue.service");
+    const paidDec = new Date(2025, 11, 20, 12);
+    const payments = [
+      { locationId: "lou", amountCents: 12500, createdAt: paidDec, refunds: [{ amountCents: 12500 }] },
+      { locationId: "lou", amountCents: 9500, createdAt: new Date(2026, 0, 5, 12), refunds: [] },
+    ];
+    const refunds = refundsOnPaymentDate(payments);
+    expect(refunds).toEqual([{ amountCents: 12500, createdAt: paidDec, charge: { locationId: "lou" } }]);
+    expect(sumRevenue(payments, refunds).total.netCents).toBe(9500);
+    // Refunds to account balance count here (they do not on the accounting screens).
+    expect(REVERSING_REFUND_STATUSES).toContain("ACCOUNT_CREDIT");
+    expect(REVERSING_REFUND_STATUSES).not.toContain("PENDING");
+  });
+});

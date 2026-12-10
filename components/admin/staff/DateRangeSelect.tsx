@@ -28,8 +28,16 @@ export function rangeBounds(key: RangeKey, now = new Date()): { start: Date; end
     case "ytd":
       return { start: new Date(now.getFullYear(), 0, 1), end, label: `${now.getFullYear()} to date` };
     case "12m":
-      return { start: new Date(now.getFullYear() - 1, now.getMonth(), 1), end, label: "Last 12 months" };
+      // Same day last year through today, the range GymDesk's Franchise dashboard uses for a year.
+      return { start: new Date(now.getFullYear() - 1, now.getMonth(), now.getDate()), end, label: "Last 12 months" };
   }
+}
+
+/** The dates a range covers, e.g. "Dec 10, 2025 – Dec 10, 2026", for comparing against another system. */
+export function rangeDates(bounds: { start: Date; end: Date }): string {
+  const fmt = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  const last = new Date(bounds.end.getTime() - 1);
+  return fmt(bounds.start) === fmt(last) ? fmt(last) : `${fmt(bounds.start)} – ${fmt(last)}`;
 }
 
 /** Server-friendly pill selector that rewrites `?range=` on the current path. */

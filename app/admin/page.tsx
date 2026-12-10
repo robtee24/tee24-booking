@@ -7,8 +7,8 @@ import { adminRoutes } from "@/lib/admin/routes";
 import { lastNDays, lastNMonths } from "@/lib/chart-data";
 import { Building2, Users, Settings, BarChart3 } from "lucide-react";
 import { LocationRowActions } from "@/components/admin/staff/LocationRowActions";
-import { DateRangeSelect, parseRange, rangeBounds } from "@/components/admin/staff/DateRangeSelect";
-import { getRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.service";
+import { DateRangeSelect, parseRange, rangeBounds, rangeDates } from "@/components/admin/staff/DateRangeSelect";
+import { getDashboardRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.service";
 
 export const dynamic = "force-dynamic";
 
@@ -29,8 +29,8 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
   const [activeMembers, locationCount, revenue, visitsToday, visits7d, signupsByMonth, newLeads30d, locations, membersByLoc] = await Promise.all([
     safe(() => prisma.member.count({ where: { locationId: { in: locationIds }, status: "ACTIVE" } }), 0),
     safe(() => prisma.location.count({ where: { id: { in: locationIds } } }), locationIds.length),
-    // Payments taken minus refunds sent back, the same way GymDesk's Accounting page totals a period.
-    safe(() => getRevenue({ locationIds, start: bounds.start, end: bounds.end }), { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() }),
+    // Payments taken in the period, less any refund of them: the way GymDesk's Franchise dashboard totals a period.
+    safe(() => getDashboardRevenue({ locationIds, start: bounds.start, end: bounds.end }), { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() }),
     safe(() => prisma.visit.count({ where: { locationId: { in: locationIds }, enteredAt: { gte: todayStart } } }), 0),
     safe(
       () =>
@@ -90,8 +90,8 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
         <KpiCard label="Active members" value={activeMembers.toLocaleString()} href={adminRoutes.franchise()} />
         <KpiCard
           label={`Revenue · ${range === "mtd" ? "MTD" : bounds.label}`}
-          value={`${(revenue.total.netCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`}
-          hint={revenue.total.refundedCents > 0 ? `After ${(revenue.total.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} in refunds` : "Payments collected"}
+          value={`$${(revenue.total.netCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`}
+          hint={`${rangeDates(bounds)}${revenue.total.refundedCents > 0 ? ` · after $${(revenue.total.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} refunded` : ""}`}
         />
         <KpiCard label="New leads (30d)" value={newLeads30d.toLocaleString()} hint="Visitors captured" />
         <KpiCard label="Visits today" value={visitsToday.toLocaleString()} trend={dailySpark} />

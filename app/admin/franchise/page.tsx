@@ -7,8 +7,8 @@ import { getActorContext } from "@/lib/actor";
 import { can } from "@/lib/permissions";
 import { adminRoutes } from "@/lib/admin/routes";
 import { LocationRowActions } from "@/components/admin/staff/LocationRowActions";
-import { DateRangeSelect, parseRange, rangeBounds } from "@/components/admin/staff/DateRangeSelect";
-import { getRevenue } from "@/services/revenue.service";
+import { DateRangeSelect, parseRange, rangeBounds, rangeDates } from "@/components/admin/staff/DateRangeSelect";
+import { getDashboardRevenue } from "@/services/revenue.service";
 
 export const dynamic = "force-dynamic";
 
@@ -43,8 +43,8 @@ export default async function FranchisePage({ searchParams }: { searchParams: Pr
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const thirtyDaysAgo = new Date(now.getTime() - 30 * 86_400_000);
 
-  // Payments taken minus refunds sent back, the same way GymDesk's Accounting page totals a period.
-  const revenue = await getRevenue({ locationIds: locations.map((l) => l.id), start: bounds.start, end: bounds.end });
+  // Payments taken in the period, less any refund of them: the way GymDesk's Franchise dashboard totals a period.
+  const revenue = await getDashboardRevenue({ locationIds: locations.map((l) => l.id), start: bounds.start, end: bounds.end });
 
   const perLocation = await Promise.all(
     locations.map(async (loc) => {
@@ -116,7 +116,7 @@ export default async function FranchisePage({ searchParams }: { searchParams: Pr
         <KpiCard
           label={range === "mtd" ? "Revenue MTD" : `Revenue · ${bounds.label}`}
           value={`$${(totals.revenue / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`}
-          hint={revenue.total.refundedCents > 0 ? `After ${(revenue.total.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} in refunds` : "Payments collected"}
+          hint={`${rangeDates(bounds)}${revenue.total.refundedCents > 0 ? ` · after $${(revenue.total.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} refunded` : ""}`}
         />
         <KpiCard label="New leads (30d)" value={totals.leads30d.toLocaleString()} hint={unassignedLeads ? `${unassignedLeads} not yet assigned to a location` : "Visitors captured"} />
         <KpiCard label="Visits today" value={totals.visits.toLocaleString()} />

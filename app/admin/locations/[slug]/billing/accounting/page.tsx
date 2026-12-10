@@ -111,8 +111,8 @@ async function Overview({ locationId, slug }: { locationId: string; currency: st
   return (
     <>
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <KpiCard label="Revenue MTD" value={`${(mtd.netCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} trend={revenue12mo.slice(-6).map((m) => ({ y: m.revenue }))} hint={`${(mtd.grossCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} in payments, less refunds`} />
-        <KpiCard label="Refunds MTD" value={`${(mtd.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} hint={mtd.refunds ? `${mtd.refunds} refund${mtd.refunds === 1 ? "" : "s"}` : undefined} />
+        <KpiCard label="Revenue MTD" value={`$${(mtd.netCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} trend={revenue12mo.slice(-6).map((m) => ({ y: m.revenue }))} hint={`$${(mtd.grossCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} in payments, less refunds`} />
+        <KpiCard label="Refunds MTD" value={`$${(mtd.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} hint={mtd.refunds ? `${mtd.refunds} refund${mtd.refunds === 1 ? "" : "s"}` : undefined} />
         <KpiCard label="Chargebacks MTD" value={`$${((chargebacks._sum.amountCents ?? 0) / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} />
         <KpiCard label="Outstanding AR" value={`$${totalAR.toLocaleString(undefined, { maximumFractionDigits: 0 })}`} hint={`${pastDueInvoices.length} past due`} href={`${adminRoutes.loc.billing.payments(slug)}?tab=OVERDUE`} />
       </div>

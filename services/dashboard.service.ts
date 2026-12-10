@@ -18,11 +18,12 @@ export async function getPaymentsThisMonth(locationId: string, now = new Date())
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
   const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1);
   const inMonth = { gte: monthStart, lt: monthEnd };
-  const bucket = (r: { _sum: { totalCents: number | null }; _count: number }): MoneyBucket => ({ cents: r._sum.totalCents ?? 0, count: r._count });
+  const bucket = (r: { _sum: { totalCents: number | null; refundedCents?: number | null }; _count: number }): MoneyBucket => ({ cents: (r._sum.totalCents ?? 0) - (r._sum.refundedCents ?? 0), count: r._count });
 
   const [scheduled, paid, overdue] = await Promise.all([
     prisma.invoice.aggregate({ _sum: { totalCents: true }, _count: true, where: { locationId, status: "SCHEDULED", dueDate: inMonth } }),
-    prisma.invoice.aggregate({ _sum: { totalCents: true }, _count: true, where: { locationId, status: { in: ["PAID", "PARTIALLY_REFUNDED"] }, paidAt: inMonth } }),
+    // Paid = collected this month less anything refunded from those payments (GymDesk's "Collected").
+    prisma.invoice.aggregate({ _sum: { totalCents: true, refundedCents: true }, _count: true, where: { locationId, status: { in: ["PAID", "PARTIALLY_REFUNDED"] }, paidAt: inMonth } }),
     // Overdue is "right now", regardless of month — anything past due or failed and not resolved.
     prisma.invoice.aggregate({ _sum: { totalCents: true }, _count: true, where: { locationId, status: { in: ["PAST_DUE", "FAILED"] } } }),
   ]);
