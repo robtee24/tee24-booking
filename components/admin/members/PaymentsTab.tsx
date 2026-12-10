@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { ChevronDown, ChevronUp, CreditCard, Plus, Receipt, Trash2, Undo2, Wallet } from "lucide-react";
 import { CardForm } from "@/components/payments/CardForm";
 import type { SquarePublicConfig } from "@/lib/square";
+import type { CardAccountInfo } from "@/lib/card-account";
 import { adminRoutes } from "@/lib/admin/routes";
 import { Badge, Button, Card, CardHeader, EmptyState, Input, Modal, Money, Select, StatusBadge, Textarea, useToast } from "@/components/ui";
 import { Checkbox, ErrorBanner, LoadingRows, api, errMsg, fmtDate, fmtDateTime, todayInput } from "./shared";
@@ -18,7 +19,7 @@ type Invoice = {
   subtotalCents: number; discountCents: number; taxCents: number; refundedCents: number; totalCents: number; adminNotes: string | null; lastFailureReason: string | null; payToken: string | null;
   lineItems: Line[]; charges: Charge[]; subscription: { id: string; plan: { name: string } } | null;
 };
-type PM = { id: string; brand: string | null; last4: string | null; expMonth: number | null; expYear: number | null; isDefault: boolean; status: string; source: string; squareCardId?: string | null };
+type PM = { id: string; brand: string | null; last4: string | null; expMonth: number | null; expYear: number | null; isDefault: boolean; status: string; source: string; squareCardId?: string | null; account?: CardAccountInfo };
 type Credit = { id: string; type: string; amountCents: number; reason: string | null; createdAt: string };
 type Data = { invoices: Invoice[]; creditBalanceCents: number; credits: Credit[]; paymentMethods: PM[]; summary: { outstandingCents: number; overdueCents: number; counts: Record<string, number> }; taxRateBps: number };
 
@@ -122,6 +123,7 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
                       Record only · can&apos;t be charged here
                     </span>
                   )}
+                  {pm.squareCardId != null && pm.account && <CardAccountNote account={pm.account} />}
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
                   {pm.isDefault ? <Badge tone="info" size="sm">Default</Badge> : <Button size="sm" variant="ghost" onClick={() => void setDefaultPm(pm.id)} disabled={busy}>Make default</Button>}
@@ -289,6 +291,29 @@ function Footer({ onClose, onSubmit, busy, label, danger, disabled }: { onClose:
  * Staff key in a card for the member. It is stored with Square (never here) and,
  * by default, becomes the card the member is billed on.
  */
+/** Which Square account holds a card. Quiet when it is the member's own location's, loud when it is not. */
+function CardAccountNote({ account }: { account: CardAccountInfo }) {
+  const squareName = account.squareName ? ` Named "${account.squareName}" in Square.` : "";
+  if (account.kind === "HOME") {
+    return <span className="text-apple-xs text-apple-text-tertiary" title={`This card is stored in this location's own Square account, and charges to it land there.${squareName}`}>{account.label}</span>;
+  }
+  if (account.kind === "OTHER") {
+    return (
+      <span title={`This card is stored in ${account.locationName}'s Square account, not this location's. It can still be charged, but the money lands in ${account.locationName}'s account. To move it, add the card again here and remove this one.${squareName}`}>
+        <Badge tone="warn" size="sm">{account.locationName} Square account · another location</Badge>
+      </span>
+    );
+  }
+  if (account.kind === "DISCONNECTED") {
+    return (
+      <span title="This card is stored in a Square account that is not connected to any location, so it cannot be charged. Add the card again to charge it.">
+        <Badge tone="danger" size="sm">Square account no longer connected</Badge>
+      </span>
+    );
+  }
+  return <span className="text-apple-xs text-apple-text-tertiary" title="Which Square account holds this card has not been recorded. It is looked up, and recorded, the first time the card is charged.">{account.label}</span>;
+}
+
 function AddCardModal({ memberId, hasOtherCards, overdueCents, onClose, onAdded }: { memberId: string; hasOtherCards: boolean; overdueCents: number; onClose: () => void; onAdded: (collecting: boolean) => void }) {
   const [square, setSquare] = React.useState<SquarePublicConfig | null>(null);
   const [loadError, setLoadError] = React.useState<string | null>(null);

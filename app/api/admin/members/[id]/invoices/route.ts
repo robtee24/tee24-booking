@@ -4,11 +4,12 @@ import { getPrisma } from "@/lib/db";
 import { assertCan } from "@/lib/permissions";
 import { emitMemberEvent } from "@/lib/events";
 import { createInvoice, runCharge, listPaymentMethods, getCreditBalanceCents } from "@/services/billing.service";
+import { withCardAccounts } from "@/services/card-accounts.service";
 import { apiError, readJson, requireMemberApi, toCents } from "../../_shared";
 
 export const dynamic = "force-dynamic";
 
-/** GET /api/admin/members/[id]/invoices?status= — invoices (with lines + charges), credit balance, payment methods */
+/** GET /api/admin/members/[id]/invoices?status= — invoices (with lines + charges), credit balance, payment methods (each with the Square account that holds it) */
 export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
   const g = await requireMemberApi(id);
@@ -35,7 +36,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       }),
       getCreditBalanceCents(id),
       prisma.memberCredit.findMany({ where: { memberId: id }, orderBy: { createdAt: "desc" }, take: 50 }),
-      listPaymentMethods(id),
+      listPaymentMethods(id).then((cards) => withCardAccounts(cards, g.member.locationId)),
       prisma.invoice.groupBy({ by: ["status"], where: { memberId: id }, _sum: { totalCents: true, refundedCents: true }, _count: { _all: true } }),
     ]);
     const outstanding = summary
