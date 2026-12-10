@@ -50,17 +50,30 @@ export const SYSTEM_MERGE_FIELDS: { key: string; label: string }[] = [
 
 const portal = "{portal_url}";
 
+/** Where members download the Tee24 app (the app is their door key). */
+export const TEE24_APP_STORE_URL = "https://apps.apple.com/us/app/tee24/id6828536967";
+export const TEE24_GOOGLE_PLAY_URL = "https://play.google.com/store/apps/details?id=golf.tee24.members";
+
+const appDownloadLinks = `iPhone: <a href="${TEE24_APP_STORE_URL}"><strong>Download on the App Store</strong></a><br>Android: <a href="${TEE24_GOOGLE_PLAY_URL}"><strong>Get it on Google Play</strong></a>`;
+
+// Signup emails send new members to the app first. Exported because templates are
+// copied into the database the first time they are used: the migration
+// 20261210000000_signup_emails_download_app rewrites those copies with exactly
+// this wording (lib/signup-email-templates.test.ts keeps the two in step).
+export const MEMBER_WELCOME_EMAIL_BODY = `Hi {first_name},<br><br>Welcome to {location_name}! <strong>{plan_name}</strong> is all set and your account is ready.<br><br><strong>Next step: download the Tee24 app.</strong> It is your door key. Sign in with your mobile number (no password) and unlock the door from your phone, 24/7.<br><br>${appDownloadLinks}<br><br><strong>Your account:</strong> <a href="${portal}">${portal}</a> — book bays, manage your membership and card on file, and find your signed waiver.<br><br>Your referral code is <strong>{referral_code}</strong> — share it with friends.<br><br>See you on the sim!`;
+export const MEMBER_SIGNUP_EMAIL_BODY = `Hi {first_name},<br><br>Thanks for signing up at {location_name}. <strong>Next step: download the Tee24 app.</strong> It is your door key. Sign in with your mobile number (no password) to unlock the door from your phone.<br><br>${appDownloadLinks}<br><br>We'll send your welcome details shortly.<br><br>Portal: <a href="${portal}">${portal}</a>`;
+
 export const SYSTEM_TEMPLATES: SystemTemplateDef[] = [
   // ── Members ──────────────────────────────────────────────────────────────
   {
     eventKey: "member.welcome",
     group: "Members",
     label: "Welcome / account access",
-    description: "The one informational email after signup: account ready, how door access works, portal link, referral code.",
+    description: "The one informational email after signup: account ready, download the Tee24 app (App Store and Google Play links), portal link, referral code.",
     email: {
       defaultOn: true,
       subject: "Welcome to {location_name}, {first_name}!",
-      body: `Hi {first_name},<br><br>Welcome to {location_name}! <strong>{plan_name}</strong> is all set and your account is ready.<br><br><strong>Getting in:</strong> the Tee24 members app is your door key — sign in with your mobile number (no password) and unlock the door from your phone, 24/7.<br><br><strong>Your account:</strong> <a href="${portal}">${portal}</a> — book bays, manage your membership and card on file, and find your signed waiver.<br><br>Your referral code is <strong>{referral_code}</strong> — share it with friends.<br><br>See you on the sim!`,
+      body: MEMBER_WELCOME_EMAIL_BODY,
     },
     sms: { defaultOn: true, body: `Welcome to {location_name}, {first_name}! The Tee24 app is your door key — sign in with this number. Manage your account: ${portal}` },
   },
@@ -72,7 +85,7 @@ export const SYSTEM_TEMPLATES: SystemTemplateDef[] = [
     email: {
       defaultOn: false,
       subject: "We got your signup, {first_name}",
-      body: `Hi {first_name},<br><br>Thanks for signing up at {location_name}. We'll send your welcome details shortly.<br><br>Portal: <a href="${portal}">${portal}</a>`,
+      body: MEMBER_SIGNUP_EMAIL_BODY,
     },
     sms: { defaultOn: false, body: `Thanks for signing up at {location_name}, {first_name}! Welcome details are on the way.` },
   },
