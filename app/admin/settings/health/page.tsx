@@ -1,7 +1,11 @@
 import { getPrisma } from "@/lib/db";
 import { Card, CardHeader, EmptyState, PageHeader, StatusBadge } from "@/components/ui";
 import { Activity } from "lucide-react";
+import Link from "next/link";
 import { requireFullAccessPage } from "../_full-only";
+import { adminRoutes } from "@/lib/admin/routes";
+import { formatMoney } from "@/components/ui";
+import { findDoubleDiscountRisks, type DoubleDiscountRisk } from "@/services/discount-audit.service";
 
 export const dynamic = "force-dynamic";
 
@@ -31,7 +35,7 @@ export default async function HealthPage() {
   if (denied) return denied;
   const prisma = getPrisma();
 
-  const [recent, drift, dbSecurity] = await Promise.all([
+  const [recent, drift, dbSecurity, doubleDiscounts] = await Promise.all([
     prisma.webhookDelivery.findMany({
       orderBy: { createdAt: "desc" },
       take: 100,
@@ -41,6 +45,7 @@ export default async function HealthPage() {
       _count: { _all: true },
     }).catch(() => [] as any[]),
     databaseSecurityCheck(prisma),
+    findDoubleDiscountRisks().catch(() => null as DoubleDiscountRisk[] | null),
   ]);
 
   const providers = ["SQUARE", "KISI", "QUO", "RESEND", "PAYPAL"] as const;
@@ -80,6 +85,37 @@ export default async function HealthPage() {
           <p className="mt-3 text-apple-xs text-apple-text-tertiary">
             Add to the migration that created each table: <code className="rounded bg-apple-fill-secondary px-1 py-0.5 font-mono">ALTER TABLE &quot;X&quot; ENABLE ROW LEVEL SECURITY; CREATE POLICY tee24_app_all ON &quot;X&quot; FOR ALL TO tee24_app USING (true) WITH CHECK (true);</code>
           </p>
+        )}
+      </Card>
+
+      <Card>
+        <CardHeader
+          title="Discounts applied twice"
+          subtitle="A membership should be stored at its full price, with the member's standing discount taken off each bill. One stored at an already-reduced price would be discounted a second time."
+          action={<StatusBadge status={doubleDiscounts && doubleDiscounts.length === 0 ? "OK" : "ATTENTION"} size="sm" />}
+        />
+        {doubleDiscounts == null ? (
+          <p className="mt-3 text-apple-sm text-apple-red">This check could not run.</p>
+        ) : doubleDiscounts.length === 0 ? (
+          <p className="mt-3 text-apple-sm text-apple-text-tertiary">None. Every discounted membership is stored at full price.</p>
+        ) : (
+          <ul className="mt-3 divide-y divide-apple-divider text-apple-sm">
+            {doubleDiscounts.map((r) => (
+              <li key={r.subscriptionId} className="flex flex-col gap-0.5 py-2 sm:flex-row sm:items-center sm:justify-between">
+                <span>
+                  {r.locationSlug ? (
+                    <Link className="font-medium text-apple-blue" href={adminRoutes.loc.members.detailTab(r.locationSlug, r.memberId, "memberships")}>{r.memberName}</Link>
+                  ) : (
+                    <span className="font-medium">{r.memberName}</span>
+                  )}
+                  <span className="text-apple-text-tertiary"> · {r.planName} · {r.discountCodes.join(" + ")}</span>
+                </span>
+                <span className="tabular-nums text-apple-text-secondary">
+                  stored {formatMoney(r.storedCents)} (full price {formatMoney(r.listCents)}) → would bill {formatMoney(r.netCents)}
+                </span>
+              </li>
+            ))}
+          </ul>
         )}
       </Card>
 
