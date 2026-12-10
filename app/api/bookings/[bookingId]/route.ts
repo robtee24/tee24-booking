@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getPrisma } from "@/lib/db";
 import { managementTokenMatches } from "@/lib/management-token";
 import { cancelBooking } from "@/services/booking.service";
+import { writeOffInvoice } from "@/services/billing.service";
 
 export const dynamic = "force-dynamic";
 
@@ -59,7 +60,7 @@ export async function DELETE(
 
     const booking = await getPrisma().booking.findUnique({
       where: { id: bookingId },
-      select: { id: true, managementToken: true, canceledAt: true },
+      select: { id: true, managementToken: true, canceledAt: true, start: true, guestInvoiceId: true },
     });
 
     if (!booking || !managementTokenMatches(booking.managementToken, token)) {
@@ -72,6 +73,14 @@ export async function DELETE(
 
     // Use shared service → soft delete + future hooks
     await cancelBooking(bookingId);
+
+    // Same rule as the member app: cancel before the start time and an unpaid guest fee is waived.
+    if (booking.guestInvoiceId && booking.start > new Date()) {
+      const inv = await getPrisma().invoice.findUnique({ where: { id: booking.guestInvoiceId }, select: { status: true } });
+      if (inv && ["SCHEDULED", "PAST_DUE", "FAILED"].includes(inv.status)) {
+        await writeOffInvoice(booking.guestInvoiceId, { reason: "Reservation cancelled by guest" }).catch(() => null);
+      }
+    }
 
     return NextResponse.json({ ok: true });
   } catch (err: unknown) {

@@ -32,7 +32,7 @@ type Plan = {
 type CustomField = { id: string; name: string; type: string; required: boolean; options: string[] | null };
 type SignupDocument = { id: string; name: string; description: string | null; bodyHtml: string; version: number };
 
-type FormProps = {
+export type SignupFormProps = {
   form: {
     id: string;
     slug: string;
@@ -55,6 +55,26 @@ type FormProps = {
   square: SquarePublicConfig;
   /** Served from /signup-staging: allow unpublished forms on the API as well. */
   staging?: boolean;
+  /** Shown inside the reservation flow: a new guest fills this in, pays, and the bay is reserved. */
+  booking?: SignupBookingContext;
+};
+type FormProps = SignupFormProps;
+
+export type SignupBooking = { id: string; locationName: string; bayNumber: number; start: string; end: string; firstName: string; manageUrl: string; guestCount: number; guestFeeCents: number };
+
+export type SignupBookingContext = {
+  /** Mobile number already verified by text in the reservation flow, with its signup token. */
+  phone: string;
+  phoneToken: string;
+  /** Playing guests picked for the reservation (pre-fills the day-pass guest count). */
+  guests: number;
+  /** The reservation to make once the payment clears. */
+  reservation: { locationSlug: string; startLocal: string; endLocal: string; partyKind: "SINGLE" | "GROUP"; handedness: "RH" | "LH"; memberHandedness: "RH" | "LH" | null; bayNumber: number | null; additionalMembers: number };
+  /** One-line summary shown above the form, e.g. "Sat, Dec 12 · 6:00 – 7:00 PM · Bay 4". */
+  summary: string;
+  onChangeTime: () => void;
+  /** Called instead of redirecting. `booking` is set when the bay was reserved. */
+  onComplete: (result: { paid: boolean; booking?: SignupBooking; bookingError?: string }) => void;
 };
 
 type Step = 1 | 2 | 3;
@@ -68,6 +88,8 @@ type SignupResponse = {
   payUrl?: string;
   paid?: boolean;
   redirectUrl?: string;
+  booking?: SignupBooking;
+  bookingError?: string;
 };
 
 type PhoneState =
@@ -86,11 +108,16 @@ function cadenceLabel(p: Plan) {
   if (p.billingCadence === "ONE_OFF") return p.durationDays ? `${p.durationDays} days` : "one-time";
   return `/ ${p.billingCadence.toLowerCase()}`;
 }
-export function SignupClient({ form, plans, promos, customFields, documents, utm, referralCode: refFromUrl, square, staging = false }: FormProps) {
+export function SignupClient({ form, plans, promos, customFields, documents, utm, referralCode: refFromUrl, square, staging = false, booking }: FormProps) {
   const stagingQs = staging ? "&staging=1" : "";
-  const [step, setStep] = useState<Step>(1);
-  const [selectedPlanId, setSelectedPlanId] = useState(form.defaultPlanId ?? plans[0]?.id ?? "");
-  const [guestCount, setGuestCount] = useState(0);
+  // Reserving a bay: the day pass is already picked, so start on "Your info".
+  const [step, setStep] = useState<Step>(booking ? 2 : 1);
+  const [selectedPlanId, setSelectedPlanId] = useState(() => (booking ? plans.find((p) => p.productType === "DAY_PASS")?.id : null) ?? form.defaultPlanId ?? plans[0]?.id ?? "");
+  const [guestCount, setGuestCount] = useState(() => {
+    if (!booking) return 0;
+    const pass = plans.find((p) => p.productType === "DAY_PASS");
+    return pass ? Math.min(booking.guests, maxGuestsFor(pass)) : 0;
+  });
   // Signup promotions — any number can be combined, with each other and with discount codes
   const [promoIds, setPromoIds] = useState<string[]>([]);
   const [promoPreviews, setPromoPreviews] = useState<Record<string, { ok: boolean; text: string; amountCents: number; scope: string }>>({});
@@ -107,7 +134,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
     firstName: "",
     lastName: "",
     email: "",
-    phone: "",
+    phone: booking ? formatPhone(booking.phone.replace(/^\+1/, "")) : "",
     dob: "",
     gender: "",
     addressLine1: "",
@@ -129,7 +156,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   const [declined, setDeclined] = useState<SignupResponse | null>(null);
 
   // Phone verification
-  const [phoneState, setPhoneState] = useState<PhoneState>({ status: "idle" });
+  const [phoneState, setPhoneState] = useState<PhoneState>(() => (booking ? { status: "verified", phone: booking.phone, token: booking.phoneToken } : { status: "idle" }));
   const [otpCode, setOtpCode] = useState("");
   const [phoneError, setPhoneError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -470,6 +497,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
           referralCode,
           sourceId: card?.sourceId ?? null,
           verificationToken: card?.verificationToken ?? null,
+          // A day pass carries its own guests; on a membership the party's guests ride on the reservation.
+          booking: booking ? { ...booking.reservation, guests: isDayPass ? guestCount : booking.guests } : undefined,
         }),
       });
       const json: SignupResponse = await res.json().catch(() => ({}));
@@ -479,6 +508,10 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
       }
       if (!res.ok) throw new Error(json.error ?? "Something went wrong");
       try { window.localStorage.removeItem(STORAGE_REF_KEY); } catch { /* noop */ }
+      if (booking) {
+        booking.onComplete({ paid: json.paid !== false, booking: json.booking, bookingError: json.bookingError });
+        return;
+      }
       window.location.href = json.redirectUrl ?? `/portal?welcome=1`;
     } catch (e) {
       setError(e instanceof Error ? e.message : "Something went wrong");
@@ -499,6 +532,11 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(json.error ?? "Payment failed");
+    if (booking) {
+      // The account is paid now; the reservation flow books the bay on the new pass.
+      booking.onComplete({ paid: true });
+      return;
+    }
     window.location.href = declined.redirectUrl ?? `/portal?welcome=1`;
   }
 
@@ -538,15 +576,26 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   const resendIn = phoneState.status === "sent" || phoneState.status === "verifying" ? Math.max(0, 30 - Math.floor((now - phoneState.sentAt) / 1000)) : 0;
 
   return (
-    <div className="min-h-screen bg-apple-bg py-8 sm:py-10">
-      <div className="mx-auto max-w-3xl px-4">
-        <header className="mb-6">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/tee24-logo.png" alt="Tee24 Indoor Golf Center" className="mb-4 h-16 w-auto" />
-          <h1 className="text-apple-3xl font-semibold tracking-tight text-apple-text">{form.name}</h1>
-          {form.description && <p className="mt-2 text-apple-base text-apple-text-secondary">{form.description}</p>}
-          {form.location && <p className="mt-1 text-apple-sm text-apple-text-tertiary">{form.location.name}</p>}
-        </header>
+    <div className={booking ? "" : "min-h-screen bg-apple-bg py-8 sm:py-10"}>
+      <div className={booking ? "" : "mx-auto max-w-3xl px-4"}>
+        {booking ? (
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-apple border border-brand-200 bg-brand-50 px-4 py-3">
+            <div>
+              <p className="text-apple-xs font-medium uppercase tracking-wide text-brand-700">Your reservation</p>
+              <p className="text-apple-base font-semibold text-apple-text">{booking.summary}</p>
+              <p className="mt-0.5 text-apple-xs text-apple-text-secondary">Held once you finish below. Nothing is charged until checkout.</p>
+            </div>
+            <Button variant="secondary" size="sm" onClick={booking.onChangeTime} disabled={submitting}>Change time</Button>
+          </div>
+        ) : (
+          <header className="mb-6">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/tee24-logo.png" alt="Tee24 Indoor Golf Center" className="mb-4 h-16 w-auto" />
+            <h1 className="text-apple-3xl font-semibold tracking-tight text-apple-text">{form.name}</h1>
+            {form.description && <p className="mt-2 text-apple-base text-apple-text-secondary">{form.description}</p>}
+            {form.location && <p className="mt-1 text-apple-sm text-apple-text-tertiary">{form.location.name}</p>}
+          </header>
+        )}
 
         {/* Stepper */}
         <ol className="mb-6 flex items-center gap-2 text-apple-xs">
@@ -834,7 +883,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                       placeholder="(555) 123-4567"
                       value={profile.phone}
                       onChange={(e) => onPhoneChange(e.target.value)}
-                      disabled={phoneState.status === "sending" || phoneState.status === "verifying"}
+                      disabled={!!booking || phoneState.status === "sending" || phoneState.status === "verifying"}
                     />
                   </div>
                   {phoneState.status === "verified" ? (
@@ -1104,9 +1153,9 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
               {declined?.payToken ? (
                 <div className="mt-4 space-y-3">
                   <p className="rounded-apple-sm border border-apple-red/30 bg-apple-red/5 p-3 text-apple-sm text-apple-red">{error ?? declined.error}</p>
-                  <p className="text-apple-sm text-apple-text-secondary">Your account was created. Try another card to activate it, or pay later using the link we emailed you.</p>
+                  <p className="text-apple-sm text-apple-text-secondary">{booking ? "Your account was created, but the bay isn't reserved yet. Try another card to finish your reservation." : "Your account was created. Try another card to activate it, or pay later using the link we emailed you."}</p>
                   <CardForm square={square} intent="CHARGE" amountCents={totals.total} currency={currency} billingContact={billingContact} onToken={retryPayment} buttonLabel={<>Pay <Money cents={totals.total} currency={currency} /></>} />
-                  <Button variant="link" onClick={() => (window.location.href = declined.redirectUrl ?? "/portal")}>Skip for now</Button>
+                  {!booking && <Button variant="link" onClick={() => (window.location.href = declined.redirectUrl ?? "/portal")}>Skip for now</Button>}
                 </div>
               ) : totals.total > 0 && square.configured ? (
                 <div className="mt-4">
@@ -1118,7 +1167,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                     billingContact={billingContact}
                     submitting={submitting}
                     onToken={(card) => submit(card)}
-                    buttonLabel={<>Pay <Money cents={totals.total} currency={currency} /> &amp; join</>}
+                    buttonLabel={<>Pay <Money cents={totals.total} currency={currency} /> &amp; {booking ? "reserve" : "join"}</>}
                   >
                     {plan.productType === "RECURRING" && (
                       <p className="text-apple-xs text-apple-text-tertiary">
@@ -1137,7 +1186,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                   )}
                   {error && <p className="mt-3 text-apple-sm text-apple-red">{error}</p>}
                   <div className="mt-6 flex justify-end">
-                    <Button onClick={() => submit().catch(() => {})} loading={submitting}>Complete signup</Button>
+                    <Button onClick={() => submit().catch(() => {})} loading={submitting}>{booking && totals.total <= 0 ? "Confirm reservation" : "Complete signup"}</Button>
                   </div>
                 </>
               )}
@@ -1155,7 +1204,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
           </div>
         )}
 
-        <p className="mt-6 text-center text-apple-xs text-apple-text-tertiary">{form.location?.name}</p>
+        {!booking && <p className="mt-6 text-center text-apple-xs text-apple-text-tertiary">{form.location?.name}</p>}
       </div>
     </div>
   );

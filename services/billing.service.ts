@@ -576,6 +576,13 @@ export type RunChargeInput = {
   amountCents?: number;
   note?: string;
   actorId?: string;
+  /**
+   * The payer is at a checkout and sees a decline on screen (website reservation).
+   * A failed attempt is still recorded, but it doesn't start dunning, mark the
+   * invoice past due or send "payment failed" notices — the caller voids the
+   * invoice or asks for another card.
+   */
+  interactive?: boolean;
 };
 
 /**
@@ -659,12 +666,15 @@ export async function runCharge(input: RunChargeInput) {
     if (succeeded) {
       if (pm.status === "FAILING") await prisma.paymentMethod.update({ where: { id: pm.id }, data: { status: "ACTIVE" } });
       await onInvoicePaid(inv.id, { paidCents: amountCents, method: "CARD", chargeId: charge.id, actorId: input.actorId });
+    } else if (input.interactive) {
+      throw new InteractiveChargeDeclined(`The card was not approved (${result.status}).`);
     } else {
       await onInvoiceChargeFailed(inv.id, { reason: `Square status ${result.status}`, chargeId: charge.id, actorId: input.actorId });
     }
 
     return updated;
   } catch (err: unknown) {
+    if (err instanceof InteractiveChargeDeclined) throw err;
     const reason = squareFailureReason(err);
     await prisma.charge.update({
       where: { id: charge.id },
@@ -679,8 +689,17 @@ export async function runCharge(input: RunChargeInput) {
       entityId: charge.id,
       metadata: { failed: true, error: reason },
     });
+    if (input.interactive) throw new InteractiveChargeDeclined(reason);
     await onInvoiceChargeFailed(inv.id, { reason, chargeId: charge.id, actorId: input.actorId });
     throw err instanceof Error ? err : new Error(reason);
+  }
+}
+
+/** A decline the payer sees at the checkout (see RunChargeInput.interactive). The message is safe to show. */
+export class InteractiveChargeDeclined extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InteractiveChargeDeclined";
   }
 }
 
@@ -708,6 +727,8 @@ export async function chargeInvoiceWithSource(input: {
   buyerEmail?: string | null;
   actorId?: string | null;
   note?: string;
+  /** See RunChargeInput.interactive. */
+  interactive?: boolean;
 }) {
   const prisma = getPrisma();
   const inv = await loadInvoiceWithMember(input.invoiceId);
@@ -752,13 +773,17 @@ export async function chargeInvoiceWithSource(input: {
     void audit({ organizationId: inv.organizationId, actorId: input.actorId ?? undefined, action: "billing.charge", entityType: "Charge", entityId: charge.id, after: updated, metadata: { source: "nonce" } });
     if (succeeded) {
       await onInvoicePaid(inv.id, { paidCents: amountCents, method: "CARD", chargeId: charge.id, actorId: input.actorId });
+    } else if (input.interactive) {
+      throw new InteractiveChargeDeclined(`The card was not approved (${result.status}).`);
     } else {
       await onInvoiceChargeFailed(inv.id, { reason: `Square status ${result.status}`, chargeId: charge.id, actorId: input.actorId });
     }
     return { charge: updated, succeeded, receiptUrl: result.receiptUrl ?? null };
   } catch (err: unknown) {
+    if (err instanceof InteractiveChargeDeclined) throw err;
     const reason = squareFailureReason(err);
     await prisma.charge.update({ where: { id: charge.id }, data: { status: "FAILED", failureReason: reason.slice(0, 500) } });
+    if (input.interactive) throw new InteractiveChargeDeclined(reason);
     await onInvoiceChargeFailed(inv.id, { reason, chargeId: charge.id, actorId: input.actorId });
     throw err instanceof Error ? err : new Error(reason);
   }

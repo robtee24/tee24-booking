@@ -22,6 +22,7 @@
  * for outbound retries with provider="KISI_OUTBOUND").
  */
 import { getPrisma } from "@/lib/db";
+import { passNotStartedYet } from "@/lib/membership-pricing";
 import { Prisma } from "@prisma/client";
 import {
   kisiAddUserToGroup,
@@ -321,6 +322,9 @@ async function computeDesiredAccessStateNow(memberId: string): Promise<DesiredSt
   });
 
   if (!member) return { enabled: false, reason: "membership_cancelled", desiredGroupIds: [] };
+
+  // A day pass bought ahead for a later reservation opens the door from its start date.
+  member.membershipSubscriptions = member.membershipSubscriptions.filter((s) => !passNotStartedYet(s));
 
   // Disabled if no active subscription (frozen members read as frozen, not cancelled)
   if (member.membershipSubscriptions.length === 0) {

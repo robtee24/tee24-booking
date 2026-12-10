@@ -16,6 +16,9 @@ import { isRecurringCadence } from "@/services/recurring-billing.service";
 import { addPeriods, familyAddonFor, guestCentsFor, guestLineLabel, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
 import { assertFamilyMemberUnique, assertFamilyPhoneVerified, createFamilyMemberRecord, FamilyAddonError, parseFamilyMemberInput, type FamilyMemberInput } from "@/services/family-addon.service";
 import { parseUploadDataUrl, saveMemberUpload, UploadError } from "@/services/member-upload.service";
+import { fromZonedTime, formatInTimeZone } from "date-fns-tz";
+import { previewBooking } from "@/services/booking.service";
+import { BAY_PARTY_LIMIT, MEMBER_DURATIONS, createMemberBooking } from "@/services/mobile-booking.service";
 import { keepAlive } from "@/lib/background";
 
 const GENDERS = new Set(["MALE", "FEMALE", "OTHER", "UNSPECIFIED"]);
@@ -48,6 +51,14 @@ export const dynamic = "force-dynamic";
  *
  * When Square is NOT configured the member/subscription stay PENDING (today's
  * behaviour) and the invoice is SCHEDULED for the front desk to collect.
+ *
+ * Signing up while reserving a bay (website booking, new guest): the body carries
+ * `booking: { locationSlug, startLocal, endLocal, partyKind, handedness,
+ * memberHandedness?, bayNumber?, guests, additionalMembers }`. The bay is checked
+ * before the account is created, a day pass is dated for the day of the
+ * reservation, and once the payment clears the reservation is made and returned
+ * as `booking`. If the bay was taken in the meantime the response carries
+ * `bookingError` instead and the pass stays valid for that day.
  *
  * GET /api/signup?formSlug=&planId=&guestCount=&code=     → discount code preview
  * GET /api/signup?formSlug=&planId=&guestCount=&promoId=  → signup promotion preview
@@ -99,7 +110,7 @@ export async function POST(req: NextRequest) {
       discountCode, sourceId, verificationToken, customFields,
       guestCount: guestCountRaw, promoDiscountId, promoIdDataUrl, promoAcknowledged,
       promoDiscountIds, discountCodes, familyMembers,
-      staging,
+      staging, booking: bookingRaw,
     } = body;
 
     if (!formSlug || !planId || !firstName || !lastName || !email || !phone) {
@@ -282,6 +293,55 @@ export async function POST(req: NextRequest) {
       throw e;
     }
 
+    // Reserving a bay as part of signup: make sure the bay is there before anything is created or charged.
+    const hand = (v: unknown) => (v === "LH" ? ("LH" as const) : v === "RH" ? ("RH" as const) : null);
+    let bookingReq: {
+      args: Parameters<typeof createMemberBooking>[1];
+      startUTC: Date;
+      dayStart: Date;
+    } | null = null;
+    if (bookingRaw && typeof bookingRaw === "object") {
+      const b = bookingRaw as Record<string, unknown>;
+      const tz = location.timezone || "America/New_York";
+      const clean = (v: unknown) => String(v ?? "").replace(/Z$/i, "").replace(/\.\d+$/, "");
+      const startUTC = fromZonedTime(clean(b.startLocal), tz);
+      if (String(b.locationSlug ?? "") !== location.slug || Number.isNaN(startUTC.getTime())) {
+        return NextResponse.json({ error: "That reservation isn't valid. Go back and pick a time again." }, { status: 400 });
+      }
+      const bay = b.bayNumber == null || b.bayNumber === "" ? null : Number(b.bayNumber);
+      const partyGuests = plan.productType === "DAY_PASS" ? guestCount : Math.max(0, Math.round(Number(b.guests ?? 0)) || 0);
+      const additionalMembers = Math.max(0, Math.round(Number(b.additionalMembers ?? 0)) || 0);
+      if (1 + additionalMembers + partyGuests > BAY_PARTY_LIMIT) return NextResponse.json({ error: `A bay holds ${BAY_PARTY_LIMIT} people, including you.` }, { status: 400 });
+      const args = {
+        locationSlug: location.slug!,
+        startLocal: clean(b.startLocal),
+        endLocal: clean(b.endLocal),
+        partyKind: b.partyKind === "SINGLE" ? ("SINGLE" as const) : ("GROUP" as const),
+        handedness: hand(b.handedness) ?? ("RH" as const),
+        memberHandedness: hand(b.memberHandedness),
+        bayNumber: bay != null && Number.isFinite(bay) ? bay : null,
+        guests: partyGuests,
+        additionalMembers,
+      };
+      try {
+        await previewBooking({ ...args, firstName, lastName, email: normalizedEmail, phone: verifiedPhone, source: "PUBLIC", durationBounds: { min: MEMBER_DURATIONS[0], max: MEMBER_DURATIONS[MEMBER_DURATIONS.length - 1] } });
+      } catch (e) {
+        return NextResponse.json({ error: e instanceof Error ? e.message : "That time is no longer available.", code: "BOOKING_UNAVAILABLE" }, { status: 409 });
+      }
+      bookingReq = { args, startUTC, dayStart: fromZonedTime(`${formatInTimeZone(startUTC, tz, "yyyy-MM-dd")}T00:00:00`, tz) };
+    }
+    /** Make the reservation once the member has paid. Never throws: a paid signup must still succeed. */
+    const reserve = async (memberId: string) => {
+      if (!bookingReq) return {};
+      try {
+        const made = await createMemberBooking(memberId, bookingReq.args);
+        return { booking: { id: made.id, locationName: made.locationName, bayNumber: made.bayNumber, start: made.start.toISOString(), end: made.end.toISOString(), firstName: made.firstName, manageUrl: made.manageUrl, guestCount: made.guestCount, guestFeeCents: made.guestFeeCents } };
+      } catch (e) {
+        console.error("[signup] reservation after payment failed", e);
+        return { bookingError: e instanceof Error ? e.message : "We couldn't hold that bay." };
+      }
+    };
+
     // Optional referrer lookup
     const referrer = referralCode
       ? await prisma.member.findUnique({ where: { referralCode: String(referralCode) } })
@@ -370,8 +430,11 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Subscription (PENDING until the first invoice is paid)
-    const startDate = new Date();
+    // Subscription (PENDING until the first invoice is paid). A day pass bought while
+    // reserving starts on the day of the reservation and runs 24 hours from the tee time.
+    const passForBooking = bookingReq && plan.productType === "DAY_PASS" ? bookingReq : null;
+    const startDate = passForBooking ? passForBooking.dayStart : new Date();
+    const periodStart = passForBooking ? passForBooking.startUTC : startDate;
     const sub = await prisma.membershipSubscription.create({
       data: {
         memberId: member.id,
@@ -413,7 +476,7 @@ export async function POST(req: NextRequest) {
     }
     // One-off plans (passes, prepaid blocks) are good for plan.durationDays, not a billing period.
     const oneOffPaidThrough = !isRecurringCadence(plan.billingCadence) || plan.productType !== "RECURRING"
-      ? new Date(startDate.getTime() + Math.max(1, plan.durationDays ?? 30) * 86_400_000)
+      ? new Date(periodStart.getTime() + Math.max(1, plan.durationDays ?? 30) * 86_400_000)
       : null;
     const fixOneOffDates = async () => {
       if (!oneOffPaidThrough) return;
@@ -433,8 +496,8 @@ export async function POST(req: NextRequest) {
       memberId: member.id,
       subscriptionId: sub.id,
       description: `${displayName}${familyCreated.length ? ` + ${familyCreated.length} family` : ""} — signup`,
-      dueDate: startDate,
-      scheduledFor: startDate,
+      dueDate: periodStart,
+      scheduledFor: periodStart,
       discountCents,
       taxRateBps: form.collectTax ? location.taxRateBps : 0,
       surchargeBps: location.cardSurchargeBps,
@@ -543,7 +606,7 @@ export async function POST(req: NextRequest) {
           { status: 402 },
         );
       }
-      return NextResponse.json({ ok: true, memberId: member.id, subscriptionId: sub.id, invoiceId: invoice.id, paid: true, payUrl, redirectUrl, familyMemberIds: familyCreated.map((f) => f.member.id) });
+      return NextResponse.json({ ok: true, memberId: member.id, subscriptionId: sub.id, invoiceId: invoice.id, paid: true, payUrl, redirectUrl, familyMemberIds: familyCreated.map((f) => f.member.id), ...(await reserve(member.id)) });
     }
 
     // Nothing to pay (free pass / 100% discount): activate right away.
@@ -551,7 +614,7 @@ export async function POST(req: NextRequest) {
       const { onInvoicePaid } = await import("@/services/billing.service");
       await onInvoicePaid(invoice.id, { paidCents: 0, method: "COMP", receipt: false });
       await fixOneOffDates();
-      return NextResponse.json({ ok: true, memberId: member.id, subscriptionId: sub.id, invoiceId: invoice.id, paid: true, payUrl, redirectUrl, familyMemberIds: familyCreated.map((f) => f.member.id) });
+      return NextResponse.json({ ok: true, memberId: member.id, subscriptionId: sub.id, invoiceId: invoice.id, paid: true, payUrl, redirectUrl, familyMemberIds: familyCreated.map((f) => f.member.id), ...(await reserve(member.id)) });
     }
 
     // Not paying online: PENDING, access computed (disabled until payment + docs)

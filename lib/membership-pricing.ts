@@ -21,6 +21,15 @@ export function isRecurringMembership(billingCadence: string | null | undefined,
   return String(billingCadence ?? "MONTHLY").toUpperCase() !== "ONE_OFF" && (productType ?? "RECURRING") === "RECURRING";
 }
 
+/**
+ * A day pass bought ahead of time (website checkout for a reservation later in
+ * the week) starts on the day of the reservation. Until then it neither opens
+ * the door nor covers a booking.
+ */
+export function passNotStartedYet(sub: { startDate: Date | null; plan: { productType: string } }, at: Date = new Date()): boolean {
+  return sub.plan.productType === "DAY_PASS" && !!sub.startDate && sub.startDate.getTime() > at.getTime();
+}
+
 /** When a one-time purchase runs out: the plan's length from the day it starts (30 days if the plan does not say). */
 export function oneTimeEndDate(start: Date, durationDays: number | null | undefined): Date {
   return new Date(start.getTime() + Math.max(1, durationDays ?? 30) * 86_400_000);

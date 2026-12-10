@@ -8,6 +8,7 @@ import { cancelBooking, createBooking } from "@/services/booking.service";
 import { createInvoice, writeOffInvoice } from "@/services/billing.service";
 import { getBookingAccess, GUEST_PLAY_FEE_CENTS, MAX_EXTRA_GUESTS } from "@/services/mobile-booking-access.service";
 import { MobileError } from "@/services/mobile-auth.service";
+import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 
 export type MobileBookingView = {
   id: string;
@@ -71,23 +72,70 @@ export const MEMBER_DURATIONS = [30, 60, 90, 120, 150, 180] as const;
 
 export async function getMobileAvailability(input: { locationSlug: string; date: string; kind: "SINGLE" | "GROUP"; hand?: "RH" | "LH" }) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) throw new MobileError("Invalid date", 400, "BAD_REQUEST");
-  const result = await getAvailability({ ...input, includeSlots: true, durations: [...MEMBER_DURATIONS] });
+  // Free bays come back in assignment order so the app can show "Bay 4" and offer a different one.
+  const result = await getAvailability({ ...input, includeSlots: true, includeFreeBays: true, durations: [...MEMBER_DURATIONS] });
   const location = await getPrisma().location.findUnique({ where: { slug: input.locationSlug }, select: { timezone: true } });
-  return { ...result, timezone: location?.timezone ?? "America/New_York", minBookingMinutes: MEMBER_DURATIONS[0], maxBookingMinutes: MEMBER_DURATIONS[MEMBER_DURATIONS.length - 1] };
+  const timezone = location?.timezone ?? "America/New_York";
+  return { ...result, freeBaysByTime: freeBaysByTime(result.freeBaysBySlot ?? {}, timezone), timezone, minBookingMinutes: MEMBER_DURATIONS[0], maxBookingMinutes: MEMBER_DURATIONS[MEMBER_DURATIONS.length - 1] };
+}
+
+/**
+ * Free bays by session length and club start time ("60" → "18:00" → [4, 5, 6]),
+ * so a client can look up a time it shows without converting time zones.
+ */
+export function freeBaysByTime(bySlot: Record<string, number[]>, timezone: string): Record<string, Record<string, number[]>> {
+  const out: Record<string, Record<string, number[]>> = {};
+  for (const [key, bays] of Object.entries(bySlot)) {
+    const [iso, minutes] = key.split("|");
+    const at = new Date(iso);
+    if (!minutes || Number.isNaN(at.getTime())) continue;
+    (out[minutes] ??= {})[formatInTimeZone(at, timezone, "HH:mm")] = bays;
+  }
+  return out;
 }
 
 /** Booker plus additional members plus non-member guests. */
 export const BAY_PARTY_LIMIT = 5;
 
-export type CreateMemberBookingInput = { locationSlug: string; startLocal: string; endLocal: string; partyKind: "SINGLE" | "GROUP"; handedness?: "RH" | "LH"; guests?: number; additionalMembers?: number };
+export type CreateMemberBookingInput = {
+  locationSlug: string;
+  startLocal: string;
+  endLocal: string;
+  partyKind: "SINGLE" | "GROUP";
+  /** Which way the bay should be set up (the party's hand when a group takes a single bay). */
+  handedness?: "RH" | "LH";
+  /** The member's own hand. Saved to their profile the first time they book. */
+  memberHandedness?: "RH" | "LH" | null;
+  /** A bay the member picked instead of the one assigned. Must be free and one their party may use. */
+  bayNumber?: number | null;
+  guests?: number;
+  additionalMembers?: number;
+};
+
+/** The hand saved on the member's profile, if they've told us. */
+export async function getMemberHandedness(memberId: string): Promise<"RH" | "LH" | null> {
+  const profile = await getPrisma().practiceProfile.findUnique({ where: { memberId }, select: { handedness: true } });
+  return profile?.handedness === "LH" ? "LH" : profile?.handedness === "RH" ? "RH" : null;
+}
+
+/** First booking: remember which way the member plays so later bookings default to it. Never overwrites. */
+export async function rememberHandednessOnce(memberId: string, hand: "RH" | "LH" | null | undefined): Promise<void> {
+  if (hand !== "RH" && hand !== "LH") return;
+  const prisma = getPrisma();
+  const existing = await prisma.practiceProfile.findUnique({ where: { memberId }, select: { handedness: true } });
+  if (existing?.handedness) return;
+  if (existing) await prisma.practiceProfile.update({ where: { memberId }, data: { handedness: hand } });
+  else await prisma.practiceProfile.create({ data: { memberId, handedness: hand, goals: [], issues: [], weakClubs: [], misses: [] } });
+}
 
 export async function createMemberBooking(memberId: string, input: CreateMemberBookingInput) {
   const prisma = getPrisma();
   const member = await prisma.member.findUnique({ where: { id: memberId }, select: { firstName: true, lastName: true, email: true, phone: true, organizationId: true } });
   if (!member) throw new MobileError("Member not found", 404, "MEMBER_NOT_FOUND");
 
-  // Only active members / pass holders may reserve.
-  const startAt = new Date(input.startLocal);
+  // Only active members / pass holders may reserve. The start is a wall-clock time at the club.
+  const where = await prisma.location.findUnique({ where: { slug: input.locationSlug }, select: { timezone: true } });
+  const startAt = fromZonedTime(input.startLocal.replace(/Z$/i, "").replace(/\.\d+$/, ""), where?.timezone || "America/New_York");
   const access = await getBookingAccess(memberId, Number.isNaN(startAt.getTime()) ? new Date() : startAt);
   if (!access.eligible) throw new MobileError(access.message, 402, "MEMBERSHIP_INACTIVE", { access });
 
@@ -115,13 +163,14 @@ export async function createMemberBooking(memberId: string, input: CreateMemberB
       phone: member.phone,
       partyKind: kind,
       handedness: input.handedness ?? "RH",
+      bayNumber: input.bayNumber ?? null,
       source: "PUBLIC",
       memberId,
       durationBounds: { min: MEMBER_DURATIONS[0], max: MEMBER_DURATIONS[MEMBER_DURATIONS.length - 1] },
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Couldn't create the reservation";
-    const code = /No bay available|not available/i.test(msg) ? "NO_BAY_AVAILABLE" : /limit|maximum|consecutive|active booking/i.test(msg) ? "BOOKING_LIMIT" : "BOOKING_FAILED";
+    const code = /Pick another bay/i.test(msg) ? "BAY_TAKEN" : /No bay available|not available/i.test(msg) ? "NO_BAY_AVAILABLE" : /limit|maximum|consecutive|active booking/i.test(msg) ? "BOOKING_LIMIT" : "BOOKING_FAILED";
     throw new MobileError(msg, 400, code);
   }
 
@@ -147,6 +196,10 @@ export async function createMemberBooking(memberId: string, input: CreateMemberB
     }
   }
   await prisma.booking.update({ where: { id: booking.id }, data: { guestCount: guests, paidGuestCount: paidGuests, guestFeeCents, guestInvoiceId } });
+
+  // First booking: keep the member's hand on their profile so the next one defaults to it.
+  const ownHand = input.memberHandedness ?? (kind === "SINGLE" && additionalMembers + guests === 0 ? input.handedness : null);
+  await rememberHandednessOnce(memberId, ownHand).catch((err) => console.error("[bookings] saving handedness failed", err));
 
   return { ...booking, guestCount: guests, paidGuestCount: paidGuests, guestFeeCents, guestInvoiceId };
 }

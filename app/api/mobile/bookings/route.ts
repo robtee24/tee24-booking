@@ -1,5 +1,7 @@
 // GET  /api/mobile/bookings                → { upcoming, past }
-// POST /api/mobile/bookings { locationSlug, startLocal, endLocal, partyKind, handedness, guests }
+// POST /api/mobile/bookings { locationSlug, startLocal, endLocal, partyKind, handedness, memberHandedness?, bayNumber?, guests }
+//      handedness = how the bay is set up; memberHandedness = the member's own hand (saved on their first booking);
+//      bayNumber = a bay picked instead of the assigned one → 400 BAY_TAKEN when it is no longer free
 //      → 402 MEMBERSHIP_INACTIVE { access } when the member has no active membership/pass
 import { createMemberBooking, listMemberBookings } from "@/services/mobile-booking.service";
 import { fail, ok, readJson, withMobileAuth } from "../_shared";
@@ -21,6 +23,8 @@ export const POST = withMobileAuth("bookings", async (req, auth) => {
     endLocal,
     partyKind: body.partyKind === "SINGLE" ? "SINGLE" : "GROUP",
     handedness: body.handedness === "LH" ? "LH" : "RH",
+    memberHandedness: body.memberHandedness === "LH" ? "LH" : body.memberHandedness === "RH" ? "RH" : null,
+    bayNumber: body.bayNumber == null || body.bayNumber === "" || !Number.isFinite(Number(body.bayNumber)) ? null : Number(body.bayNumber),
     guests: typeof body.guests === "number" ? body.guests : Number(body.guests ?? 0),
     additionalMembers: typeof body.additionalMembers === "number" ? body.additionalMembers : Number(body.additionalMembers ?? 0),
   });

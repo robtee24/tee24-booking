@@ -203,6 +203,32 @@ export async function expireLapsedOneOffSubscriptions(now = new Date()): Promise
   return { expired };
 }
 
+/**
+ * Day passes bought ahead for a later reservation start on the day of the
+ * reservation. This recomputes door access for the ones that have just started
+ * (the pass itself is already paid and ACTIVE). Safe to run as often as you like.
+ */
+export async function openStartedPasses(now = new Date(), lookbackMinutes = 120): Promise<{ opened: string[] }> {
+  const prisma = getPrisma();
+  const subs = await prisma.membershipSubscription.findMany({
+    where: {
+      status: "ACTIVE",
+      plan: { productType: "DAY_PASS" },
+      startDate: { gt: new Date(now.getTime() - lookbackMinutes * 60_000), lte: now },
+      // Passes bought on the spot start the moment they're created; only ones bought ahead need this.
+      createdAt: { lt: new Date(now.getTime() - lookbackMinutes * 60_000) },
+    },
+    select: { id: true, memberId: true },
+    take: 200,
+  });
+  const { applyAccessState, computeDesiredAccessState } = await import("@/lib/access-sync");
+  for (const sub of subs) {
+    const desired = await computeDesiredAccessState(sub.memberId);
+    void applyAccessState(sub.memberId, desired);
+  }
+  return { opened: subs.map((s) => s.id) };
+}
+
 /** Generate + attempt to collect every invoice that is due as of `now`. */
 export async function generateDueInvoices(now = new Date(), opts?: { subscriptionId?: string; actorId?: string }): Promise<GenerateResult> {
   const prisma = getPrisma();

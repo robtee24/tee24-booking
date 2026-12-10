@@ -13,7 +13,8 @@
  *  - build-referral-batch        : build monthly referral payout batch
  *  - reconcile-access            : nightly Kisi access state reconciliation
  *  - sync-kisi-events            : poll Kisi unlock history → check-ins (Visit rows), then visit-quota pass
- *  - enforce-visit-quota         : limited plans — "last visit used" notice; in enforce mode also Kisi group on/off
+ *  - enforce-visit-quota         : limited plans — "last visit used" notice; in enforce mode also Kisi group on/off;
+ *                                  also opens the door for day passes bought ahead whose day has started
  *  - sync-kisi-doors             : refresh door status/placement from Kisi
  *  - generate-invoices           : daily 09:00 UTC — recurring invoices + auto-charge default cards
  *  - retry-failed-payments       : hourly — dunning retries, late fees, mark overdue
@@ -25,7 +26,7 @@
  */
 import { NextRequest, NextResponse } from "next/server";
 import { applyScheduledCancellations, applyScheduledFreezeTransitions } from "@/services/membership.service";
-import { expireLapsedOneOffSubscriptions, generateDueInvoices } from "@/services/recurring-billing.service";
+import { expireLapsedOneOffSubscriptions, generateDueInvoices, openStartedPasses } from "@/services/recurring-billing.service";
 import { retryFailedPayments, sendUpcomingPaymentReminders } from "@/services/dunning.service";
 import { computeUsageTierSnapshots } from "@/services/usage-tier.service";
 import { scoreAllMembers } from "@/services/churn-risk.service";
@@ -114,7 +115,9 @@ async function run(req: NextRequest) {
       }
       case "enforce-visit-quota": {
         const r = await enforceVisitQuotas();
-        return NextResponse.json({ ok: true, ...r });
+        // Same half-hourly tick: day passes bought ahead for a reservation open the door once their day starts.
+        const passes = await openStartedPasses().catch((e) => ({ error: e instanceof Error ? e.message : String(e) }));
+        return NextResponse.json({ ok: true, ...r, startedPasses: passes });
       }
       case "sync-kisi-doors": {
         if (!process.env.KISI_API_KEY) return NextResponse.json({ ok: true, skipped: "Kisi not configured" });

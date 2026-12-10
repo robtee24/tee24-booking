@@ -7,7 +7,7 @@
  */
 import { getPrisma } from "@/lib/db";
 import { memberUrl } from "@/lib/public-url";
-import { membershipDisplayName } from "@/lib/membership-pricing";
+import { membershipDisplayName, passNotStartedYet } from "@/lib/membership-pricing";
 
 export const GUEST_PLAY_FEE_CENTS = Number(process.env.GUEST_PLAY_FEE_CENTS ?? 2500);
 export const UNAUTHORIZED_GUEST_FEE_CENTS = Number(process.env.UNAUTHORIZED_GUEST_FEE_CENTS ?? 5000);
@@ -57,6 +57,8 @@ export async function getBookingAccess(memberId: string, forDate: Date = new Dat
   const live = subs.find((s) => {
     if (!ACTIVE.has(s.status)) return false;
     if (s.status === "CANCEL_SCHEDULED" && s.cancelScheduledFor && s.cancelScheduledFor.getTime() < now) return false;
+    // A pass bought ahead for a later reservation doesn't cover an earlier day.
+    if (passNotStartedYet(s, forDate)) return false;
     // Passes / one-offs are only good through their paid-through date.
     if (!RECURRING.has(s.plan.productType) && s.paidThroughDate && s.paidThroughDate.getTime() < now) return false;
     return true;

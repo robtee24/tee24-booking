@@ -1,71 +1,38 @@
-// app/api/bookings/route.ts
+// POST /api/bookings — make a website reservation.
+//   { phone, phoneToken, locationSlug, startLocal, endLocal, partyKind, handedness,
+//     memberHandedness?, bayNumber?, guests, additionalMembers,
+//     acknowledged?, sourceId?, verificationToken? }
+//
+// The reservation is always for the mobile number the caller just verified
+// (`phoneToken` from /api/bookings/otp/verify); who that is — member or guest —
+// and what it costs are worked out on the server.
+//
+//   200 { ok, booking }
+//   401 PHONE_NOT_VERIFIED
+//   409 SIGNUP_REQUIRED   no account for this number: complete the signup form
+//   402 CARD_REQUIRED     a day pass is needed and there is no card on file
+//   402 CARD_DECLINED     the card failed: ask for a new one (`usedCardOnFile`)
+//   409 PAID_NO_BAY       paid, but the bay went in the meantime: pick another time, no second charge
+//   400 BAY_TAKEN / NO_BAY_AVAILABLE / BOOKING_LIMIT / TOO_MANY_GUESTS / PARTY_TOO_LARGE / ACK_REQUIRED
 import { NextRequest, NextResponse } from "next/server";
-import { createBooking } from "@/services/booking.service";
-import { BOOKING_PHONE_AUDIENCE, verifyPhoneVerificationToken } from "@/lib/phone-verification";
+import { createWebBooking } from "@/services/web-booking.service";
+import { bookingInput, failure, phoneNotVerified, verifiedPhone } from "./_shared";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-
-    // Public endpoint: the booking must be for a phone number this caller just
-    // verified via /api/bookings/otp/verify (which issues `phoneToken`). The
-    // booking page always goes through that step; direct API callers can't skip it.
-    const verifiedPhone = await verifyPhoneVerificationToken(
-      typeof body.phoneToken === "string" ? body.phoneToken : null,
-      String(body.phone ?? ""),
-      BOOKING_PHONE_AUDIENCE,
-    );
-    if (!verifiedPhone) {
-      return NextResponse.json(
-        { ok: false, error: "Please verify your phone number before booking.", code: "PHONE_NOT_VERIFIED" },
-        { status: 401 },
-      );
-    }
-
-    const result = await createBooking({
-      startLocal: body.startISO ?? body.start,
-      endLocal: body.endISO ?? body.end,
-
-      locationSlug: body.locationSlug ?? body.slug,
-
-      // Optional: bayId or bayNumber can be passed, but not required (auto-assign)
-      bayId: body.bayId ?? body.bayID ?? undefined,
-      bayNumber: body.bayNumber ?? body.bay_no ?? undefined,
-
-      firstName: body.firstName,
-      lastName: body.lastName,
-
-      email: body.email,
-      phone: body.phone,
-
-      // Public-specific: party type & handedness
-      partyKind: body.partyKind === "SINGLE" ? "SINGLE" : "GROUP",
-      handedness: body.handedness === "LH" ? "LH" : "RH",
-
-      source: "PUBLIC",
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    const phone = await verifiedPhone(body);
+    if (!phone) return phoneNotVerified();
+    const booking = await createWebBooking(bookingInput(body, phone), {
+      acknowledged: body.acknowledged === true,
+      sourceId: typeof body.sourceId === "string" && body.sourceId ? body.sourceId : null,
+      verificationToken: typeof body.verificationToken === "string" && body.verificationToken ? body.verificationToken : null,
     });
-
-    return NextResponse.json({ ok: true, booking: result });
-  } catch (err: any) {
-    console.error("Public booking error:", err);
-
-    // Optional: preserve debug info on "no bay free" (you had this before)
-    if (err.message.includes("No eligible bay") || err.message.includes("No bay free")) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error: err.message,
-          debug: err.debug || null,
-        },
-        { status: 400 }
-      );
-    }
-
-    return NextResponse.json(
-      { ok: false, error: err.message || "Failed to create booking" },
-      { status: 400 }
-    );
+    return NextResponse.json({ ok: true, booking });
+  } catch (err) {
+    return failure(err, "create");
   }
 }

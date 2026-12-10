@@ -1,7 +1,7 @@
 import { notFound } from "next/navigation";
 import { getPrisma } from "@/lib/db";
 import { getSquarePublicConfig, publicConfigFromCreds } from "@/lib/square";
-import { SignupClient } from "./SignupClient";
+import { SignupClient, type SignupFormProps } from "./SignupClient";
 import { listSignupPromos } from "@/services/discount.service";
 import { parseSignupFieldConfig, requiredSignupInputKeys } from "@/lib/signup-form-config";
 import { sanitizeDocHtml } from "@/services/portal.service";
@@ -16,13 +16,24 @@ export type SignupSearchParams = Record<string, string | string[] | undefined>;
  * the client forwards the staging flag to /api/signup so submissions are accepted too.
  */
 export async function SignupPage({ formSlug, sp, staging = false }: { formSlug: string; sp: SignupSearchParams; staging?: boolean }) {
+  const props = await loadSignupProps({ formSlug, sp, staging });
+  if (!props) notFound();
+  return <SignupClient {...props} />;
+}
+
+/**
+ * Everything the signup form needs, loaded on the server. Also used by the
+ * reservation page, which shows the same form to a new guest before checkout.
+ * Returns null when the form doesn't exist or isn't published (unless `staging`).
+ */
+export async function loadSignupProps({ formSlug, sp, staging = false }: { formSlug: string; sp: SignupSearchParams; staging?: boolean }): Promise<SignupFormProps | null> {
   const prisma = getPrisma();
   const form = await prisma.signupForm.findUnique({
     where: { slug: formSlug },
     include: { location: { select: { id: true, name: true, slug: true, organizationId: true, taxRateBps: true, cardSurchargeBps: true, currency: true } } },
   });
 
-  if (!form || (!form.active && !staging)) notFound();
+  if (!form || (!form.active && !staging)) return null;
 
   // Resolve allowed plans (+ location price overrides)
   const allowedPlanIds = (form.allowedPlanIds as string[] | null) ?? null;
@@ -61,9 +72,8 @@ export async function SignupPage({ formSlug, sp, staging = false }: { formSlug: 
     : null;
   const square = form.location ? await getSquarePublicConfig(form.location.id) : publicConfigFromCreds(null);
 
-  return (
-    <SignupClient
-      form={{
+  return {
+      form: {
         id: form.id,
         slug: form.slug,
         name: form.name,
@@ -85,8 +95,8 @@ export async function SignupPage({ formSlug, sp, staging = false }: { formSlug: 
               currency: form.location.currency,
             }
           : null,
-      }}
-      plans={plans.map((p) => {
+      },
+      plans: plans.map((p) => {
         const o = overrideByPlan.get(p.id);
         return {
           id: p.id,
@@ -105,14 +115,13 @@ export async function SignupPage({ formSlug, sp, staging = false }: { formSlug: 
           familyBundle: p.familyBundle,
           familyDiscountConfig: p.familyDiscountConfig,
         };
-      })}
-      promos={promos}
-      documents={documents.map((d) => ({ id: d.id, name: d.name, description: d.description, bodyHtml: sanitizeDocHtml(d.bodyHtml ?? ""), version: d.version }))}
-      customFields={customFieldDefs.map((d) => ({ id: d.id, name: d.name, type: d.type, required: d.required, options: (d.options as string[] | null) ?? null }))}
-      utm={utm}
-      referralCode={referralCode}
-      square={square}
-      staging={staging}
-    />
-  );
+      }),
+      promos,
+      documents: documents.map((d) => ({ id: d.id, name: d.name, description: d.description, bodyHtml: sanitizeDocHtml(d.bodyHtml ?? ""), version: d.version })),
+      customFields: customFieldDefs.map((d) => ({ id: d.id, name: d.name, type: d.type, required: d.required, options: (d.options as string[] | null) ?? null })),
+      utm,
+      referralCode,
+      square,
+      staging,
+  };
 }

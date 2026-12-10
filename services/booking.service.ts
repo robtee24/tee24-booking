@@ -38,7 +38,12 @@ export type CreateBookingInput = {
   durationBounds?: { min: number; max: number };
 };
 
-export async function createBooking(input: CreateBookingInput) {
+/**
+ * Everything that decides whether a booking can be made, without making it:
+ * the time window, the bay (auto-assigned or chosen), and the per-guest limits.
+ * Throws the same member-facing errors createBooking does.
+ */
+async function resolveBooking(input: CreateBookingInput) {
   const {
     startLocal,
     endLocal,
@@ -46,14 +51,11 @@ export async function createBooking(input: CreateBookingInput) {
     locationSlug,
     bayId,
     bayNumber: bayNumberInput,
-    firstName,
-    lastName,
     email,
     phone,
     partyKind = "GROUP",
     handedness,
     source,
-    memberId,
     durationBounds,
   } = input;
 
@@ -119,6 +121,23 @@ export async function createBooking(input: CreateBookingInput) {
     if (!bay || bay.locationId !== locationId) throw new Error("Invalid bay");
     finalBayNumber = bay.number!;
   } 
+  else if (bayNumberInput != null && source === "PUBLIC") {
+    // A guest or member picked a different bay: it has to be one their party may
+    // use (see lib/bay-rules) and still be free for the whole window.
+    if (!location.slug) throw new Error("locationSlug required for public bookings");
+    const avail = await getAvailableBaysAtExactWindow({
+      locationSlug: location.slug,
+      startUTC,
+      endUTC,
+      kind: partyKind,
+      hand: handedness,
+    });
+    if (avail.availableCount === 0) throw new Error("No bay available at this time");
+    if (!avail.freeBayNumbers.includes(Number(bayNumberInput))) {
+      throw new Error(`Bay ${bayNumberInput} is not available at this time. Pick another bay.`);
+    }
+    finalBayNumber = Number(bayNumberInput);
+  }
   else if (bayNumberInput != null) {
     // Admin (or internal) specifying exact bay number
     const bay = await getPrisma().bay.findUnique({
@@ -190,6 +209,19 @@ export async function createBooking(input: CreateBookingInput) {
     endUTC,
     isAdmin: source === "ADMIN",
   });
+
+  return { location, locationId, startUTC, endUTC, finalBayNumber };
+}
+
+/** Would this booking go through right now? Resolves to the bay it would get. Creates nothing. */
+export async function previewBooking(input: CreateBookingInput): Promise<{ bayNumber: number; start: Date; end: Date }> {
+  const r = await resolveBooking(input);
+  return { bayNumber: r.finalBayNumber, start: r.startUTC, end: r.endUTC };
+}
+
+export async function createBooking(input: CreateBookingInput) {
+  const { firstName, lastName, email, phone, memberId } = input;
+  const { location, locationId, startUTC, endUTC, finalBayNumber } = await resolveBooking(input);
 
   // 7. Create booking
   const token = crypto.randomBytes(16).toString("hex");

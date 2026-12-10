@@ -10,9 +10,11 @@ import type {
   AvailabilityRequest,
   AvailabilityResult,
   AvailableBaysResult,
+  GroupFullTime,
   TimeSlot,
   StartTimes,
 } from "@/types/availability";
+import { eligibleBaysInOrder } from "@/lib/bay-rules";
 import { bookingDurationOptions, emptyStartTimes } from "@/lib/booking-rules";
 
 const STEP_MINUTES = 30;
@@ -132,11 +134,8 @@ export async function getAvailableBaysAtExactWindow(
     return !intervals.some((i) => i.start < endUTC && i.end > startUTC);
   };
 
-  const freeBayNumbers = eligibleBayNumbers.filter(isBayFree).sort((a, b) => a - b);
-
-  if (process.env.NODE_ENV !== "production" || process.env.DEBUG_AVAILABILITY) {
-    const busyBays = eligibleBayNumbers.filter(n => !freeBayNumbers.includes(n));
-  }
+  // Assignment order (see lib/bay-rules): the first free bay is the one a party gets.
+  const freeBayNumbers = eligibleBayNumbers.filter(isBayFree);
 
   return { availableCount: freeBayNumbers.length, freeBayNumbers };
 }
@@ -225,18 +224,21 @@ export async function getAvailability(
   }
 
   const busyByBay = new Map<number, { start: Date; end: Date }[]>();
-  for (const num of eligibleBayNumbers) busyByBay.set(num, []);
+  for (const bay of bays) busyByBay.set(bay.number, []);
 
   for (const b of bookings) {
-    if (eligibleBayNumbers.includes(b.bayNumber)) {
-      busyByBay.get(b.bayNumber)!.push({ start: b.start, end: b.end });
-    }
+    busyByBay.get(b.bayNumber)?.push({ start: b.start, end: b.end });
   }
 
   const isBayFree = (bayNumber: number, startUTC: Date, endUTC: Date): boolean => {
     const intervals = busyByBay.get(bayNumber) || [];
     return !intervals.some((i) => i.start < endUTC && i.end > startUTC);
   };
+
+  // A group that finds the group bays full is pointed at single bays, so note which hands have one open.
+  const rightSingles = kind === "GROUP" ? eligibleBaysInOrder(bays, "SINGLE", "RH") : [];
+  const leftSingles = kind === "GROUP" ? bays.filter((b) => b.kind === "SINGLE" && b.handedness === "LH").map((b) => b.number) : [];
+  const groupFullTimes: Record<number, GroupFullTime[]> | undefined = kind === "GROUP" ? Object.fromEntries(durations.map((d) => [d, [] as GroupFullTime[]])) : undefined;
 
   const startTimes: StartTimes = emptyStartTimes(durations);
   const slots: TimeSlot[] | undefined = includeSlots ? [] : undefined;
@@ -260,9 +262,15 @@ export async function getAvailability(
       if (endUTC > addMinutes(dayEndUTC, 120)) continue;
       if (!location.open24Hours && endUTC > activeWindow!.end) continue;
 
-      const freeBayNumbers = eligibleBayNumbers
-        .filter((n) => isBayFree(n, startUTC, endUTC))
-        .sort((a, b) => a - b);
+      // Assignment order (see lib/bay-rules): the first free bay is the one a party gets.
+      const freeBayNumbers = eligibleBayNumbers.filter((n) => isBayFree(n, startUTC, endUTC));
+
+      if (freeBayNumbers.length === 0 && groupFullTimes) {
+        const RH = rightSingles.some((n) => isBayFree(n, startUTC, endUTC));
+        const LH = leftSingles.some((n) => isBayFree(n, startUTC, endUTC));
+        const timeStr = formatInTimeZone(startUTC, tz, "HH:mm");
+        if ((RH || LH) && !groupFullTimes[duration].some((t) => t.time === timeStr)) groupFullTimes[duration].push({ time: timeStr, RH, LH });
+      }
 
       if (freeBayNumbers.length > 0) {
         const timeStr = formatInTimeZone(startUTC, tz, "HH:mm");
@@ -289,30 +297,26 @@ export async function getAvailability(
   }
 
   for (const d of durations) startTimes[d].sort();
+  if (groupFullTimes) for (const d of durations) groupFullTimes[d].sort((a, b) => a.time.localeCompare(b.time));
 
   return {
     startTimes,
     ...(includeSlots && slots ? { slots } : {}),
-    ...(includeFreeBays && freeBaysBySlot ? { freeBaysBySlot } : {}),
+    ...(includeFreeBays && freeBaysBySlot ? { freeBaysBySlot, bays: [...bays].sort((a, b) => a.number - b.number) } : {}),
+    ...(groupFullTimes ? { groupFullTimes } : {}),
   };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+/** Bays this party may use, in assignment order. The rules live in lib/bay-rules. */
 export function getEligibleBayNumbers(
   bays: { number: number; kind: string; handedness: string | null }[],
   kind: "SINGLE" | "GROUP",
   handedness?: "RH" | "LH"
 ): number[] {
-  return bays
-    .filter((bay) => {
-      if (kind === "GROUP") return bay.kind === "GROUP";
-      if (bay.kind !== "SINGLE") return false;
-      if (handedness !== undefined) return bay.handedness === handedness;
-      return bay.handedness !== "LH"; // default: prefer RH for undefined handedness
-    })
-    .map((b) => b.number);
+  return eligibleBaysInOrder(bays, kind, handedness);
 }
 
 function buildOperatingWindows(localMidnightUTC: Date, location: any, tz: string): { start: Date; end: Date }[] {
