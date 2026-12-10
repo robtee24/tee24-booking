@@ -260,6 +260,9 @@ export type KisiEvent = {
   organization_id?: number;
   code?: string | null;
   error_code?: string | null;
+  /** Sentence describing the event; on a refusal it ends "because …". */
+  message?: string | null;
+  error_message?: string | null;
 };
 
 type EventSet = {
@@ -272,7 +275,8 @@ type EventSet = {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Fetch successful unlock events in [from, to] via the event-set API
+ * Fetch unlock events in [from, to] via the event-set API: the successful ones
+ * by default, or the refused attempts with `success: false`
  * (POST /event_sets, then page GET /event_sets/{id}?cursor=...).
  * Interval cannot exceed 90 days; callers should chunk.
  */
@@ -281,6 +285,8 @@ export async function kisiListUnlockEvents(input: {
   to: Date;
   eventType?: string;
   maxEvents?: number;
+  /** false = refused attempts (too far away, Bluetooth off, no access…). */
+  success?: boolean;
 }): Promise<KisiEvent[]> {
   const interval = `${input.from.toISOString()}/${input.to.toISOString()}`;
   const created = await kisiFetch<EventSet>(`/event_sets`, {
@@ -289,7 +295,7 @@ export async function kisiListUnlockEvents(input: {
       event_set: {
         interval,
         event_type: input.eventType ?? "lock.unlock",
-        event_success: true,
+        event_success: input.success ?? true,
       },
     }),
   });

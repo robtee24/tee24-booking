@@ -10,6 +10,8 @@ import { getPrisma } from "@/lib/db";
 import { audit, diff } from "@/lib/audit";
 import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
 import { membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
+import { hasValidCard, validCardWhere, type CardHealth } from "@/lib/card-health";
+import { getMemberCardStatus } from "@/services/card-health.service";
 
 export type MemberStatus = "PENDING" | "ACTIVE" | "VISITOR" | "FROZEN" | "CANCELLED" | "MERGED";
 
@@ -86,7 +88,15 @@ export type MemberListRow = {
     promo: { id: string; code: string; name: string; label: string } | null;
   } | null;
   lastVisitAt: Date | null;
-  billing: { nextInvoiceDue: Date | null; nextInvoiceCents: number | null; overdueCents: number; overdueCount: number; hasCard: boolean };
+  billing: {
+    nextInvoiceDue: Date | null; nextInvoiceCents: number | null; overdueCents: number; overdueCount: number;
+    /** A card that can be charged is on file (their own, or their family payer's). */
+    hasCard: boolean;
+    /** Why there is no usable card (or that it is being declined); null when all is well. */
+    cardIssue: Exclude<CardHealth, "OK"> | null;
+    /** Family payer whose card covers this member, when they have none of their own. */
+    cardCoveredBy: string | null;
+  };
 };
 
 function dobRangeForAges(minAge?: number, maxAge?: number): { gte?: Date; lte?: Date } | null {
@@ -163,8 +173,9 @@ export async function buildMemberWhere(q: MemberQuery, opts: { ignoreStatus?: bo
   if (q.lastVisitAfter) and.push({ visits: { some: { enteredAt: { gte: q.lastVisitAfter } } } });
   if (q.lastVisitBefore) and.push({ visits: { none: { enteredAt: { gte: q.lastVisitBefore } } } });
 
-  if (q.hasCard === true) and.push({ paymentMethods: { some: { status: "ACTIVE" } } });
-  if (q.hasCard === false) and.push({ paymentMethods: { none: { status: "ACTIVE" } } });
+  // "Card on file" means a card that can be charged: held by Square and not expired.
+  if (q.hasCard === true) and.push({ paymentMethods: { some: validCardWhere() } });
+  if (q.hasCard === false) and.push({ paymentMethods: { none: validCardWhere() } });
 
   if (q.emailOptIn != null) and.push({ optInEmailMarketing: q.emailOptIn });
   if (q.smsOptIn != null) and.push({ optInSmsMarketing: q.smsOptIn });
@@ -248,7 +259,7 @@ export async function queryMembers(q: MemberQuery): Promise<{ items: MemberListR
       where: { memberId: { in: pageIds }, status: { in: ["SCHEDULED", "PAST_DUE", "FAILED"] } },
       select: { memberId: true, status: true, dueDate: true, totalCents: true, refundedCents: true },
     }),
-    prisma.paymentMethod.findMany({ where: { memberId: { in: pageIds }, status: "ACTIVE" }, select: { memberId: true } }),
+    getMemberCardStatus(pageIds),
   ]);
 
   const subByMember = new Map<string, (typeof subs)[number]>();
@@ -259,9 +270,16 @@ export async function queryMembers(q: MemberQuery): Promise<{ items: MemberListR
     : [];
   const promoById = new Map(promos.map((d) => [d.id, { id: d.id, code: d.code, name: d.name, label: promoTagLabel(d) }]));
   const lastVisit = new Map(visitAgg.filter((a) => a.memberId).map((a) => [a.memberId as string, a._max.enteredAt]));
-  const cardSet = new Set(cards.map((c) => c.memberId));
   const billing = new Map<string, MemberListRow["billing"]>();
-  for (const id of pageIds) billing.set(id, { nextInvoiceDue: null, nextInvoiceCents: null, overdueCents: 0, overdueCount: 0, hasCard: cardSet.has(id) });
+  for (const id of pageIds) {
+    const card = cards.get(id);
+    billing.set(id, {
+      nextInvoiceDue: null, nextInvoiceCents: null, overdueCents: 0, overdueCount: 0,
+      hasCard: !!card && (hasValidCard(card.health) || !!card.coveredBy),
+      cardIssue: card ? card.issue : "NONE",
+      cardCoveredBy: card?.coveredBy?.name ?? null,
+    });
+  }
   for (const inv of invoices) {
     const b = billing.get(inv.memberId)!;
     if (inv.status === "SCHEDULED") {

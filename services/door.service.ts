@@ -17,7 +17,7 @@ import {
   kisiUnlockLock,
   type KisiLock,
 } from "@/lib/kisi";
-import { ingestKisiUnlock } from "@/services/attendance.service";
+import { ingestKisiDenied, ingestKisiUnlock } from "@/services/attendance.service";
 
 const SYNC_STATE_KEY = "kisi.events.cursor";
 type SyncStateValue = { lastEventAt?: string; lastRunAt?: string };
@@ -241,7 +241,32 @@ export async function syncKisiUnlockEvents(opts: { since?: Date; until?: Date } 
     update: { value: { lastEventAt: newest.toISOString(), lastRunAt: new Date().toISOString() } },
   });
 
-  return { skipped: false as const, fetched: events.length, ingested, deduped, skippedAnonymous, from, until };
+  // Refused attempts for the same window (Members → Alerts → Failed door opens).
+  // A problem here must never hold up the check-ins above.
+  const denied = await syncKisiDeniedEvents({ from, until }).catch((e) => {
+    console.warn("[door] refused-unlock sync failed", e);
+    return null;
+  });
+
+  return { skipped: false as const, fetched: events.length, ingested, deduped, skippedAnonymous, denied, from, until };
+}
+
+/** Read Kisi's refused unlock attempts in [from, until] into the door log. Never creates visits or sends anything. */
+export async function syncKisiDeniedEvents(opts: { from: Date; until: Date; maxEvents?: number }) {
+  const events = await kisiListUnlockEvents({ from: opts.from, to: opts.until, success: false, maxEvents: opts.maxEvents });
+  const attempts = events
+    .filter((ev) => !ev.success && (!ev.object_type || ev.object_type === "Lock") && (ev.actor_email || ev.actor_id != null))
+    .map((ev) => ({
+      kisiEventId: ev.uuid,
+      kisiUserId: ev.actor_type === "User" && ev.actor_id != null ? String(ev.actor_id) : null,
+      kisiDoorId: String(ev.object_id),
+      actorEmail: ev.actor_email,
+      attemptedAt: new Date(ev.created_at),
+      errorCode: ev.error_code ?? ev.code ?? null,
+      errorMessage: ev.error_message ?? ev.message ?? null,
+    }));
+  const r = await ingestKisiDenied(attempts);
+  return { fetched: events.length, ...r };
 }
 
 export async function getKisiSyncState() {

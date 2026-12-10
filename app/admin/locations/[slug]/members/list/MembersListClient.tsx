@@ -3,7 +3,8 @@
 import React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Download, Filter, Mail, Search, Snowflake, Tag as TagIcon, Users, X, XCircle } from "lucide-react";
+import { CreditCard, Download, Filter, Mail, Search, Snowflake, Tag as TagIcon, Users, X, XCircle } from "lucide-react";
+import { CARD_HEALTH_HELP, CARD_HEALTH_LABEL, type CardHealth } from "@/lib/card-health";
 import { adminRoutes } from "@/lib/admin/routes";
 import { Badge, Button, Card, DataTable, Drawer, EmptyState, Input, Modal, Money, Select, StatusBadge, useToast, type Column } from "@/components/ui";
 import { Avatar, Checkbox, MONTHS, TagChip, ageFromDob, api, errMsg, fmtDate, relTime } from "@/components/admin/members/shared";
@@ -18,8 +19,11 @@ type Row = {
     promo: { id: string; code: string; name: string; label: string } | null;
   } | null;
   lastVisitAt: string | null;
-  billing: { nextInvoiceDue: string | null; nextInvoiceCents: number | null; overdueCents: number; overdueCount: number; hasCard: boolean };
+  billing: { nextInvoiceDue: string | null; nextInvoiceCents: number | null; overdueCents: number; overdueCount: number; hasCard: boolean; cardIssue: Exclude<CardHealth, "OK"> | null; cardCoveredBy: string | null };
 };
+
+/** People we expect to bill: a missing card on one of these is a problem, not just a fact. */
+const isCurrentMember = (m: Row) => m.status === "ACTIVE" || m.status === "FROZEN" || m.status === "PENDING" || !!m.subscription;
 type ListResponse = { items: Row[]; total: number; page: number; pageSize: number; counts: Record<string, number> };
 type Tag = { id: string; name: string; color: string | null; memberCount?: number };
 type Plan = { id: string; name: string };
@@ -155,6 +159,11 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
             <div className="flex flex-wrap items-center gap-1.5">
               <Link href={adminRoutes.loc.members.detail(slug, m.id)} className="font-medium text-apple-text hover:underline" onClick={(e) => e.stopPropagation()}>{m.firstName} {m.lastName}</Link>
               {status === "ALL" && <StatusBadge status={m.status} size="sm" />}
+              {m.billing.cardIssue && isCurrentMember(m) && (
+                <span title={CARD_HEALTH_HELP[m.billing.cardIssue]}>
+                  <Badge tone={m.billing.cardIssue === "FAILING" ? "warn" : "danger"} size="sm"><CreditCard className="h-3 w-3" />{m.billing.cardIssue === "FAILING" ? "Card declined" : "No valid card"}</Badge>
+                </span>
+              )}
             </div>
             <div className="truncate text-apple-xs text-apple-text-tertiary">{m.email}{m.phone ? ` · ${m.phone}` : ""}</div>
             {m.memberTags.length > 0 && (
@@ -193,13 +202,17 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
     },
     {
       key: "billing", header: "Billing",
-      cell: (m) => m.billing.overdueCount > 0 ? (
-        <span className="text-apple-red"><Money cents={m.billing.overdueCents} /> overdue</span>
-      ) : m.billing.nextInvoiceDue ? (
-        <span className="text-apple-text-secondary"><Money cents={m.billing.nextInvoiceCents} /> on {fmtDate(m.billing.nextInvoiceDue)}</span>
-      ) : (
-        <span className="text-apple-text-tertiary">{m.billing.hasCard ? "Card on file" : "No card"}</span>
-      ),
+      cell: (m) => {
+        const issue = m.billing.cardIssue;
+        const cardLine = issue ? (
+          <span className={isCurrentMember(m) ? (issue === "FAILING" ? "text-apple-orange" : "text-apple-red") : "text-apple-text-tertiary"} title={CARD_HEALTH_HELP[issue]}>{CARD_HEALTH_LABEL[issue]}</span>
+        ) : (
+          <span className="text-apple-text-tertiary">{m.billing.cardCoveredBy ? `Card: ${m.billing.cardCoveredBy}` : "Card on file"}</span>
+        );
+        if (m.billing.overdueCount > 0) return <div><span className="text-apple-red"><Money cents={m.billing.overdueCents} /> overdue</span>{issue && <div className="text-apple-xs">{cardLine}</div>}</div>;
+        if (m.billing.nextInvoiceDue) return <div><span className="text-apple-text-secondary"><Money cents={m.billing.nextInvoiceCents} /> on {fmtDate(m.billing.nextInvoiceDue)}</span>{issue && <div className="text-apple-xs">{cardLine}</div>}</div>;
+        return cardLine;
+      },
     },
     { key: "lastVisit", header: "Last visit", sortable: true, cell: (m) => <span className={m.lastVisitAt ? "text-apple-text-secondary" : "text-apple-text-tertiary"}>{relTime(m.lastVisitAt)}</span> },
     { key: "joinDate", header: "Joined", sortable: true, cell: (m) => <span className="text-apple-text-secondary">{fmtDate(m.joinDate)}</span> },
@@ -263,7 +276,7 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
           {filters.gender && <Chip label={`Gender: ${filters.gender}`} onClear={() => setParams({ gender: null })} />}
           {(filters.minAge || filters.maxAge) && <Chip label={`Age ${filters.minAge || "0"}–${filters.maxAge || "∞"}`} onClear={() => setParams({ minAge: null, maxAge: null })} />}
           {(filters.lastVisitAfter || filters.lastVisitBefore) && <Chip label={`Last visit ${filters.lastVisitAfter || "…"} → ${filters.lastVisitBefore || "…"}`} onClear={() => setParams({ lastVisitAfter: null, lastVisitBefore: null })} />}
-          {filters.hasCard && <Chip label={filters.hasCard === "1" ? "Has card" : "No card"} onClear={() => setParams({ hasCard: null })} />}
+          {filters.hasCard && <Chip label={filters.hasCard === "1" ? "Valid card" : "No valid card"} onClear={() => setParams({ hasCard: null })} />}
           {filters.missingRequiredDoc && <Chip label={filters.missingRequiredDoc === "1" ? "Missing required doc" : "All docs signed"} onClear={() => setParams({ missingRequiredDoc: null })} />}
           {filters.emailOptIn && <Chip label={filters.emailOptIn === "1" ? "Email opt-in" : "Email opt-out"} onClear={() => setParams({ emailOptIn: null })} />}
           {filters.smsOptIn && <Chip label={filters.smsOptIn === "1" ? "SMS opt-in" : "SMS opt-out"} onClear={() => setParams({ smsOptIn: null })} />}
@@ -387,7 +400,7 @@ function FiltersDrawer({ open, onClose, initial, tags, plans, onApply }: { open:
         <Group title="Activity">
           <Range label="Last visit" from={f.lastVisitAfter} to={f.lastVisitBefore} onFrom={(v) => set("lastVisitAfter", v)} onTo={(v) => set("lastVisitBefore", v)} />
           <TriSelect label="Required documents" value={f.missingRequiredDoc} onChange={(v) => set("missingRequiredDoc", v)} yes="Missing a required doc" no="All signed" />
-          <TriSelect label="Card on file" value={f.hasCard} onChange={(v) => set("hasCard", v)} yes="Has card" no="No card" />
+          <TriSelect label="Card on file" value={f.hasCard} onChange={(v) => set("hasCard", v)} yes="Valid card" no="No valid card" />
         </Group>
         <Group title="Demographics">
           <div className="grid grid-cols-2 gap-3">

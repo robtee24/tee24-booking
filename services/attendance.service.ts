@@ -14,6 +14,7 @@ import { addHours, addMinutes, subMinutes } from "date-fns";
 import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
 import { emitMemberEvent } from "@/lib/events";
+import { kisiDeniedReason } from "@/lib/kisi-denied";
 
 export type IngestKisiUnlockInput = {
   kisiEventId: string;
@@ -313,6 +314,77 @@ export async function logDoorUnlock(input: {
     console.warn("[attendance] door unlock log failed", input.memberId, e);
     return true;
   }
+}
+
+export type KisiDeniedInput = {
+  kisiEventId: string;
+  kisiUserId: string | null;
+  kisiDoorId: string | null;
+  actorEmail?: string | null;
+  attemptedAt: Date;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+};
+
+/**
+ * Record unlock attempts Kisi refused (too far away, Bluetooth off, no access…).
+ * They are only written to the door log: no visit, no notification, nothing
+ * sent to the member. Attempts by people we cannot match to a member are
+ * skipped. Safe to run over the same events again.
+ */
+export async function ingestKisiDenied(events: KisiDeniedInput[]): Promise<{ logged: number; alreadyLogged: number; unmatched: number }> {
+  const out = { logged: 0, alreadyLogged: 0, unmatched: 0 };
+  if (events.length === 0) return out;
+  const prisma = getPrisma();
+
+  const ids = events.map((e) => e.kisiEventId);
+  const seen = new Set((await prisma.doorUnlock.findMany({ where: { kisiEventId: { in: ids } }, select: { kisiEventId: true } })).map((r) => r.kisiEventId));
+  const fresh = events.filter((e) => !seen.has(e.kisiEventId));
+  out.alreadyLogged = events.length - fresh.length;
+  if (fresh.length === 0) return out;
+
+  const lockIds = [...new Set(fresh.map((e) => (e.kisiDoorId && /^\d+$/.test(e.kisiDoorId) ? Number(e.kisiDoorId) : null)).filter((n): n is number => n != null))];
+  const doors = new Map((await prisma.door.findMany({ where: { kisiLockId: { in: lockIds } }, select: { id: true, kisiLockId: true, locationId: true } })).map((d) => [String(d.kisiLockId), d]));
+
+  // Same matching order as a successful unlock: Kisi user id, then its link history, then email.
+  const userIds = [...new Set(fresh.map((e) => e.kisiUserId).filter((x): x is string => !!x))];
+  const emails = [...new Set(fresh.map((e) => e.actorEmail?.trim().toLowerCase()).filter((x): x is string => !!x))];
+  const [byUser, links, byEmail] = await Promise.all([
+    prisma.member.findMany({ where: { kisiUserId: { in: userIds } }, select: { id: true, kisiUserId: true, locationId: true } }),
+    prisma.memberKisiLink.findMany({ where: { kisiUserId: { in: userIds } }, orderBy: { linkedAt: "desc" }, select: { kisiUserId: true, memberId: true, member: { select: { locationId: true } } } }),
+    prisma.member.findMany({ where: { email: { in: emails, mode: "insensitive" }, mergedIntoId: null }, orderBy: { createdAt: "asc" }, select: { id: true, email: true, locationId: true } }),
+  ]);
+  const memberByUser = new Map<string, { id: string; locationId: string }>();
+  for (const l of links) if (!memberByUser.has(l.kisiUserId)) memberByUser.set(l.kisiUserId, { id: l.memberId, locationId: l.member.locationId });
+  for (const m of byUser) if (m.kisiUserId) memberByUser.set(m.kisiUserId, { id: m.id, locationId: m.locationId });
+  const membersByEmail = new Map<string, Array<{ id: string; locationId: string }>>();
+  for (const m of byEmail) {
+    const key = m.email.toLowerCase();
+    membersByEmail.set(key, [...(membersByEmail.get(key) ?? []), { id: m.id, locationId: m.locationId }]);
+  }
+
+  for (const e of fresh) {
+    const door = e.kisiDoorId ? doors.get(e.kisiDoorId) ?? null : null;
+    const sameEmail = membersByEmail.get(e.actorEmail?.trim().toLowerCase() ?? "") ?? [];
+    const member = (e.kisiUserId ? memberByUser.get(e.kisiUserId) : null) ?? sameEmail.find((m) => m.locationId === door?.locationId) ?? sameEmail[0] ?? null;
+    if (!member) {
+      out.unmatched++;
+      continue;
+    }
+    const logged = await logDoorUnlock({
+      memberId: member.id,
+      locationId: door?.locationId ?? resolveLocationFromDoor(e.kisiDoorId) ?? member.locationId,
+      doorId: door?.id ?? null,
+      source: "KISI",
+      result: "DENIED",
+      reason: kisiDeniedReason({ error_code: e.errorCode, error_message: e.errorMessage }),
+      kisiEventId: e.kisiEventId,
+      occurredAt: e.attemptedAt,
+    });
+    if (logged) out.logged++;
+    else out.alreadyLogged++;
+  }
+  return out;
 }
 
 /**

@@ -79,6 +79,7 @@ export const adminRoutes = {
     members: {
       root: (slug: string) => `/admin/locations/${enc(slug)}/members`,
       list: (slug: string) => `/admin/locations/${enc(slug)}/members/list`,
+      alerts: (slug: string) => `/admin/locations/${enc(slug)}/members/alerts`,
       new: (slug: string) => `/admin/locations/${enc(slug)}/members/list/new`,
       detail: (slug: string, id: string) => `/admin/locations/${enc(slug)}/members/list/${enc(id)}`,
       detailTab: (slug: string, id: string, tab: MemberProfileTab) =>
@@ -210,6 +211,7 @@ export const LOCATION_NAV: NavSection[] = [
     href: adminRoutes.loc.members.list,
     items: [
       { label: "List", href: adminRoutes.loc.members.list },
+      { label: "Alerts", href: adminRoutes.loc.members.alerts },
       { label: "Memberships", href: adminRoutes.loc.members.memberships },
       { label: "Documents", href: adminRoutes.loc.members.documents },
       { label: "Attendance", href: adminRoutes.loc.members.attendance },
@@ -347,6 +349,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   maintenance: "Maintenance",
   members: "Members",
   list: "List",
+  alerts: "Alerts",
   new: "New",
   memberships: "Memberships",
   documents: "Documents",

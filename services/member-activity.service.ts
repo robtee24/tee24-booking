@@ -61,6 +61,14 @@ const DENIED_REASON: Record<string, string> = {
   LOCATION_INACCURATE: "Phone location wasn't accurate enough",
   GEOFENCE_UNCONFIGURED: "Facility not set up for app unlocks",
   NO_DOORS: "No door assigned to the facility",
+  // Refusals reported by Kisi (its own app / reader)
+  NOT_AT_READER: "Phone wasn't held to the door reader",
+  NOT_PRIMARY_DEVICE: "Signed in to Kisi on a different phone",
+  DOOR_UNAVAILABLE: "Door hardware was offline",
+  NO_KISI_ACCESS: "No door access in Kisi",
+  BLUETOOTH_OFF: "Bluetooth was off",
+  LOCATION_UNKNOWN: "Phone location couldn't be determined",
+  KISI_REFUSED: "Refused by Kisi",
 };
 
 /** "TOO_FAR_AWAY" → "Too far away" for codes we have no wording for. */

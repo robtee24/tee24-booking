@@ -1,12 +1,14 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, CreditCard } from "lucide-react";
 import { getPrisma } from "@/lib/db";
 import { adminRoutes } from "@/lib/admin/routes";
 import { PageHeader, StatusBadge, Badge } from "@/components/ui";
 import { ProfileTabs } from "./ProfileTabs";
 import { MemberHeaderActions } from "@/components/admin/members/MemberHeaderActions";
 import { Avatar } from "@/components/admin/members/shared";
+import { CARD_HEALTH_HELP, CARD_HEALTH_LABEL } from "@/lib/card-health";
+import { getMemberCardStatus } from "@/services/card-health.service";
 
 export const dynamic = "force-dynamic";
 
@@ -35,10 +37,15 @@ export default async function MemberProfileLayout({
   });
   if (!member || member.location.slug !== slug) notFound();
 
-  const [latestUsageTier, mergedInto] = await Promise.all([
+  const [latestUsageTier, mergedInto, cardStatus, liveMembership] = await Promise.all([
     prisma.usageTierSnapshot.findFirst({ where: { memberId: id }, orderBy: { computedAt: "desc" }, select: { tier: true } }),
     member.mergedIntoId ? prisma.member.findUnique({ where: { id: member.mergedIntoId }, select: { id: true, firstName: true, lastName: true } }) : null,
+    getMemberCardStatus([id]).then((m) => m.get(id) ?? null),
+    prisma.membershipSubscription.count({ where: { memberId: id, status: { in: ["ACTIVE", "FROZEN", "CANCEL_SCHEDULED", "FREEZE_SCHEDULED", "PENDING"] } } }),
   ]);
+  // A missing card is a problem for someone we bill, and only a fact for a past member or guest.
+  const cardIssue = member.status === "MERGED" ? null : cardStatus?.issue ?? null;
+  const billed = liveMembership > 0 || member.status === "ACTIVE" || member.status === "FROZEN" || member.status === "PENDING";
 
   return (
     <div className="space-y-6">
@@ -67,6 +74,14 @@ export default async function MemberProfileLayout({
                 <StatusBadge status={member.status} />
                 {latestUsageTier && <StatusBadge status={latestUsageTier.tier} />}
                 {member.kisiAccessEnabled ? <Badge tone="success">Door access enabled</Badge> : <Badge tone="warn">Door access disabled</Badge>}
+                {cardIssue && (
+                  <Link href={adminRoutes.loc.members.detailTab(slug, id, "payments")} title={CARD_HEALTH_HELP[cardIssue]}>
+                    <Badge tone={!billed ? "muted" : cardIssue === "FAILING" ? "warn" : "danger"}>
+                      <CreditCard className="h-3 w-3" />
+                      {cardIssue === "FAILING" ? CARD_HEALTH_LABEL.FAILING : cardIssue === "NONE" ? "No card on file" : `No valid card · ${CARD_HEALTH_LABEL[cardIssue].toLowerCase()}`}
+                    </Badge>
+                  </Link>
+                )}
                 <span className="text-apple-xs text-apple-text-tertiary">{member.email} · {member.phone}</span>
               </>
             }
