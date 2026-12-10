@@ -20,6 +20,7 @@ import { adminNotify } from "@/lib/admin-notify";
 import { emitMemberEvent } from "@/lib/events";
 import { isSquareConfigured } from "@/lib/square";
 import { chargeInvoiceWithSource, createInvoice } from "@/services/billing.service";
+import { keepAlive } from "@/lib/background";
 
 export const dynamic = "force-dynamic";
 
@@ -163,13 +164,13 @@ export async function POST(req: NextRequest) {
     : `<p style="margin:0 0 12px;color:#94a3b8;">Door credential will be emailed shortly.</p>`}
   <p style="margin-top:16px;font-size:12px;color:#94a3b8;">Pass valid for the next 24 hours.</p>
 </div>`;
-    sendEmail({ to: email, subject: `Your ${location.name} day pass`, html, ledger: { locationId: location.id, source: "daypass.purchase" } }).catch(() => {});
+    void keepAlive(sendEmail({ to: email, subject: `Your ${location.name} day pass`, html, ledger: { locationId: location.id, source: "daypass.purchase" } }).catch(() => {}));
     if (credentialLink) {
-      sendQuoSms({
+      void keepAlive(sendQuoSms({
         to: phone,
         text: `Welcome to ${location.name}! Your door access: ${credentialLink}`,
         ledger: { locationId: location.id, source: "daypass.purchase" },
-      }).catch(() => {});
+      }).catch(() => {}));
     }
 
     void audit({

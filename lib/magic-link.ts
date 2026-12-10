@@ -10,6 +10,7 @@ import { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
 import { resolveJwtSecret } from "@/lib/jwt-secret";
 import { memberBaseUrl } from "@/lib/public-url";
+import { keepAlive } from "@/lib/background";
 
 const ISSUER = "tee24-portal-magic";
 const AUDIENCE = "tee24-portal-magic";
@@ -69,7 +70,7 @@ export async function consumeMagicToken(token: string): Promise<string | null> {
   }
 
   // Opportunistic cleanup so the ledger stays small without a dedicated cron.
-  void getPrisma().consumedToken.deleteMany({ where: { expiresAt: { lt: new Date(Date.now() - 60_000) } } }).catch(() => undefined);
+  void keepAlive(getPrisma().consumedToken.deleteMany({ where: { expiresAt: { lt: new Date(Date.now() - 60_000) } } }).catch(() => undefined));
 
   return sub;
 }

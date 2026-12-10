@@ -16,6 +16,7 @@ import { isRecurringCadence } from "@/services/recurring-billing.service";
 import { addPeriods, familyAddonFor, guestCentsFor, guestLineLabel, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
 import { assertFamilyMemberUnique, assertFamilyPhoneVerified, createFamilyMemberRecord, FamilyAddonError, parseFamilyMemberInput, type FamilyMemberInput } from "@/services/family-addon.service";
 import { parseUploadDataUrl, saveMemberUpload, UploadError } from "@/services/member-upload.service";
+import { keepAlive } from "@/lib/background";
 
 const GENDERS = new Set(["MALE", "FEMALE", "OTHER", "UNSPECIFIED"]);
 
@@ -536,7 +537,7 @@ export async function POST(req: NextRequest) {
         const message = e instanceof Error ? e.message : "Payment failed";
         const desired = await computeDesiredAccessState(member.id);
         void applyAccessState(member.id, desired);
-        for (const fc of familyCreated) void computeDesiredAccessState(fc.member.id).then((d) => applyAccessState(fc.member.id, d)).catch(() => {});
+        for (const fc of familyCreated) void keepAlive(computeDesiredAccessState(fc.member.id).then((d) => applyAccessState(fc.member.id, d)).catch(() => {}));
         return NextResponse.json(
           { error: `We couldn't process your card: ${message}`, memberId: member.id, subscriptionId: sub.id, invoiceId: invoice.id, payToken, payUrl, paid: false, redirectUrl },
           { status: 402 },
@@ -556,7 +557,7 @@ export async function POST(req: NextRequest) {
     // Not paying online: PENDING, access computed (disabled until payment + docs)
     const desired = await computeDesiredAccessState(member.id);
     void applyAccessState(member.id, desired);
-    for (const fc of familyCreated) void computeDesiredAccessState(fc.member.id).then((d) => applyAccessState(fc.member.id, d)).catch(() => {});
+    for (const fc of familyCreated) void keepAlive(computeDesiredAccessState(fc.member.id).then((d) => applyAccessState(fc.member.id, d)).catch(() => {}));
 
     return NextResponse.json({
       ok: true,

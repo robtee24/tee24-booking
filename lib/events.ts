@@ -8,6 +8,8 @@
 // Emitting must never throw into the caller and never block the request for
 // long: handlers run after the current tick and their failures are logged only.
 
+import { keepAlive } from "@/lib/background";
+
 export type MemberEventKind =
   | "member.created" // created by admin, import, or public signup
   | "member.signup" // completed public signup form
@@ -85,11 +87,16 @@ async function ensureHandlers() {
 }
 
 /**
- * Announce an event. Resolves after all handlers settle (so cron jobs and API
- * routes on serverless can await it before the function freezes), but never
- * rejects.
+ * Announce an event. Resolves after all handlers settle, but never rejects.
+ * Safe to call without awaiting (`void emitMemberEvent(...)`): the handlers
+ * (emails, automations, notifications) are kept alive until they have
+ * finished even after the response is sent.
  */
-export async function emitMemberEvent(kind: MemberEventKind, payload: MemberEventPayload = {}): Promise<void> {
+export function emitMemberEvent(kind: MemberEventKind, payload: MemberEventPayload = {}): Promise<void> {
+  return keepAlive(runMemberEvent(kind, payload));
+}
+
+async function runMemberEvent(kind: MemberEventKind, payload: MemberEventPayload): Promise<void> {
   const event: MemberEvent = { ...payload, kind, at: new Date() };
   try {
     await ensureHandlers();

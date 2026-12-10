@@ -29,6 +29,7 @@ import {
 import { computeDiscountCents, findRecurringDiscountsForMember, stackedDiscountCents } from "./discount.service";
 import { applyPendingChangeIfDue } from "./portal-membership.service";
 import type { Prisma } from "@prisma/client";
+import { keepAlive } from "@/lib/background";
 
 export const AD_HOC_PLAN_DESCRIPTION = "Ad-hoc recurring charge";
 
@@ -229,7 +230,7 @@ export async function generateDueInvoices(now = new Date(), opts?: { subscriptio
         await prisma.membershipSubscription.update({ where: { id: sub.id }, data: { status: "CANCELLED", cancelledAt: now, endDate: sub.paidThroughDate ?? now, autoRenew: false } });
         void audit({ action: "membership.cancel-immediate", entityType: "MembershipSubscription", entityId: sub.id, metadata: { reason: "account holder's membership ended", familyOfSubscriptionId: sub.familyOfSubscriptionId } });
         const { applyAccessState, computeDesiredAccessState } = await import("@/lib/access-sync");
-        void computeDesiredAccessState(sub.memberId).then((d) => applyAccessState(sub.memberId, d)).catch(() => {});
+        void keepAlive(computeDesiredAccessState(sub.memberId).then((d) => applyAccessState(sub.memberId, d)).catch(() => {}));
         result.skipped.push({ subscriptionId: sub.id, reason: "family add-on: account holder cancelled" });
       } else {
         result.skipped.push({ subscriptionId: sub.id, reason: "family add-on: billed with account holder" });

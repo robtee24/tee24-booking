@@ -40,6 +40,7 @@ import type { Invoice, Location, Prisma } from "@prisma/client";
 import { memberBaseUrl } from "@/lib/public-url";
 import { isRecurringMembership, oneTimeEndDate } from "@/lib/membership-pricing";
 import { collectedChargeWhere, sandboxLocationIds, settledRefundWhere } from "@/services/revenue.service";
+import { keepAlive } from "@/lib/background";
 
 // ---------------------------------------------------------------------------
 // Money helpers
@@ -354,7 +355,7 @@ export async function onInvoicePaid(
       if (sub.memberId !== inv.memberId) {
         // Invoice paid by someone else (family add-on): activate the member it's for.
         if (activated) await prisma.member.updateMany({ where: { id: sub.memberId, status: "PENDING" }, data: { status: "ACTIVE" } });
-        void computeDesiredAccessState(sub.memberId).then((d) => applyAccessState(sub.memberId, d)).catch((e) => console.warn("[billing] access sync failed", sub.memberId, e));
+        void keepAlive(computeDesiredAccessState(sub.memberId).then((d) => applyAccessState(sub.memberId, d)).catch((e) => console.warn("[billing] access sync failed", sub.memberId, e)));
         if (activated) {
           const fm = await prisma.member.findUnique({ where: { id: sub.memberId }, select: { firstName: true, locationId: true, organizationId: true } });
           if (fm) {
@@ -384,7 +385,7 @@ export async function onInvoicePaid(
         if (!f.nextInvoiceDate || f.nextInvoiceDate <= periodStart) fData.nextInvoiceDate = paidThrough;
         await prisma.membershipSubscription.update({ where: { id: f.id }, data: fData });
         if (wasPending) await prisma.member.updateMany({ where: { id: f.memberId, status: "PENDING" }, data: { status: "ACTIVE" } });
-        void computeDesiredAccessState(f.memberId).then((d) => applyAccessState(f.memberId, d)).catch((e) => console.warn("[billing] family access sync failed", f.memberId, e));
+        void keepAlive(computeDesiredAccessState(f.memberId).then((d) => applyAccessState(f.memberId, d)).catch((e) => console.warn("[billing] family access sync failed", f.memberId, e)));
         if (wasPending) {
           await emitMemberEvent("membership.activated", {
             memberId: f.memberId,
@@ -449,7 +450,7 @@ export async function onInvoicePaid(
     });
   }
 
-  if (opts.receipt !== false) void sendReceiptEmail(inv.id).catch(() => {});
+  if (opts.receipt !== false) void keepAlive(sendReceiptEmail(inv.id).catch(() => {}));
   return loadInvoiceWithMember(invoiceId);
 }
 
@@ -1119,7 +1120,7 @@ export async function vaultCard(input: {
   // A fresh default card is the member fixing a declined payment — collect right away
   // instead of waiting for the next dunning retry (which may already be exhausted).
   if (makeDefault && input.collectOpenInvoices !== false) {
-    void retryOpenInvoicesForMember(input.memberId, input.actorId ?? undefined).catch((e) => console.warn("[billing] retry after card add failed", e));
+    void keepAlive(retryOpenInvoicesForMember(input.memberId, input.actorId ?? undefined).catch((e) => console.warn("[billing] retry after card add failed", e)));
   }
 
   void audit({

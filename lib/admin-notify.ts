@@ -3,6 +3,7 @@
  * (Distinct from the existing booking-side `lib/notify.ts` which sends Email/SMS to guests.)
  */
 import { getPrisma } from "@/lib/db";
+import { keepAlive } from "@/lib/background";
 
 export type AdminNotificationKind =
   | "payment.received" | "payment.failed" | "payment.refunded" | "payment.chargeback"
@@ -35,7 +36,12 @@ export type AdminNotificationInput = {
   data?: any;
 };
 
-export async function adminNotify(input: AdminNotificationInput): Promise<void> {
+/** Safe to call without awaiting: the write is kept alive until it has finished. */
+export function adminNotify(input: AdminNotificationInput): Promise<void> {
+  return keepAlive(writeAdminNotification(input));
+}
+
+async function writeAdminNotification(input: AdminNotificationInput): Promise<void> {
   try {
     await getPrisma().adminNotification.create({
       data: {

@@ -35,6 +35,7 @@ import { audit } from "@/lib/audit";
 import { adminNotify } from "@/lib/admin-notify";
 import { isMigrationFrozen } from "@/lib/migration-freeze";
 import { visitQuotaRevokesAccess } from "@/lib/visit-quota";
+import { keepAlive } from "@/lib/background";
 
 export type AccessReason =
   | "signup_success"
@@ -70,8 +71,15 @@ export type DesiredState = {
  * Idempotent — calling with the same state is a no-op.
  *
  * Returns the resulting state mirror (for caller to log / display).
+ *
+ * Safe to call without awaiting (`void applyAccessState(...)`): the sync is
+ * kept alive until it has finished even after the response is sent.
  */
-export async function applyAccessState(memberId: string, desiredInput: DesiredState): Promise<{ enabled: boolean; reason: string }> {
+export function applyAccessState(memberId: string, desiredInput: DesiredState): Promise<{ enabled: boolean; reason: string }> {
+  return keepAlive(applyAccessStateNow(memberId, desiredInput));
+}
+
+async function applyAccessStateNow(memberId: string, desiredInput: DesiredState): Promise<{ enabled: boolean; reason: string }> {
   let desired = desiredInput;
   const prisma = getPrisma();
 
@@ -289,7 +297,11 @@ function humanizeReason(reason: AccessReason): string {
  *
  * Used by the nightly reconciliation job and by event handlers.
  */
-export async function computeDesiredAccessState(memberId: string): Promise<DesiredState> {
+export function computeDesiredAccessState(memberId: string): Promise<DesiredState> {
+  return keepAlive(computeDesiredAccessStateNow(memberId));
+}
+
+async function computeDesiredAccessStateNow(memberId: string): Promise<DesiredState> {
   const prisma = getPrisma();
   const member = await prisma.member.findUnique({
     where: { id: memberId },

@@ -17,6 +17,7 @@ import { audit } from "@/lib/audit";
 import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
 import { adminNotify } from "@/lib/admin-notify";
 import { emitMemberEvent } from "@/lib/events";
+import { keepAlive } from "@/lib/background";
 import { getSquareCreds, squareCancelSubscription } from "@/lib/square";
 import type { MembershipSubscription, MembershipPlan } from "@prisma/client";
 import { earlyCancelFeeDue, guestCentsFor, isRecurringMembership, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
@@ -198,9 +199,11 @@ export async function cancelSubscription(input: CancelInput, actorId?: string) {
   });
 
   if (sub.squareSubscriptionId) {
-    getSquareCreds(sub.locationId)
-      .then((square) => (square ? squareCancelSubscription(square, sub.squareSubscriptionId!) : undefined))
-      .catch((err) => console.warn("[membership.cancel] Square sync failed; will be retried", err));
+    void keepAlive(
+      getSquareCreds(sub.locationId)
+        .then((square) => (square ? squareCancelSubscription(square, sub.squareSubscriptionId!) : undefined))
+        .catch((err) => console.warn("[membership.cancel] Square sync failed; will be retried", err)),
+    );
   }
 
   void audit({

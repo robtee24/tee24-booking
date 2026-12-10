@@ -11,6 +11,7 @@ import type { FocusAreaKey } from "@/lib/practice/drills";
 import type { SwingFlag } from "@/lib/practice/swing-analysis";
 import { regeneratePlan } from "@/services/mobile-practice.service";
 import { MobileError } from "@/services/mobile-auth.service";
+import { keepAlive } from "@/lib/background";
 
 /** Clips over 10 s or shot in slow motion (>60 fps) are turned away before any model work runs. */
 export const SWING_LIMITS = { maxSeconds: 10, maxFps: 60, maxBytes: 60 * 1024 * 1024, ticketTtlS: TICKET_TTL_S };
@@ -417,7 +418,7 @@ export async function getAnalysis(memberId: string, id: string) {
   if (!a) throw new MobileError("Analysis not found", 404, "NOT_FOUND");
   // Opening a swing keeps its videos alive (see SWING_RETENTION); throttle the write to once an hour.
   if (!a.lastOpenedAt || Date.now() - a.lastOpenedAt.getTime() > 60 * 60 * 1000) {
-    void prisma.swingAnalysis.update({ where: { id: a.id }, data: { lastOpenedAt: new Date() } }).catch(() => {});
+    void keepAlive(prisma.swingAnalysis.update({ where: { id: a.id }, data: { lastOpenedAt: new Date() } }).catch(() => {}));
   }
   const fresh = await refresh(a).catch((err) => {
     console.warn("[swing] refresh failed", err instanceof Error ? err.message : err);

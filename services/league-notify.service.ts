@@ -12,6 +12,7 @@ import { deliverMemberMessage, deliverSms } from "@/lib/notify";
 import { findMemberByPhone } from "@/services/mobile-auth.service";
 import { isPlaceholderCourse } from "@/lib/league/ocr";
 import { joinLeague, LeagueError, leagueScopeForLocations } from "@/services/league.service";
+import { keepAlive } from "@/lib/background";
 
 export const LEAGUE_SITE_URL = (process.env.LEAGUE_SITE_URL || "https://league.tee24.golf").replace(/\/$/, "");
 
@@ -63,7 +64,7 @@ export async function leagueSignup(input: LeagueSignupInput) {
     joined ? `You're in the league${cur ? ` — Week ${cur.weekNumber}${!isPlaceholderCourse(cur.courseName) ? ` (${cur.courseName})` : ""} is open now. Submit at the bay by Sunday 11:59 PM.` : "."}` : member ? (league ? "" : "We'll text you when the season opens and add you then.") : "That number isn't on a Tee24 membership yet — join at the front desk or in the app and you'll be added automatically.",
     notifyWeekly ? `Weekly updates are on. ${LEAGUE_SITE_URL}  Stop: ${LEAGUE_SITE_URL}/unsubscribe?t=${sub.token}` : "",
   ].filter(Boolean);
-  void deliverSms({ to: `+1${phone}`, text: lines.join(" "), category: "TRANSACTIONAL", organizationId: sub.organizationId }).catch((e) => console.error("[league] signup sms", e));
+  void keepAlive(deliverSms({ to: `+1${phone}`, text: lines.join(" "), category: "TRANSACTIONAL", organizationId: sub.organizationId }).catch((e) => console.error("[league] signup sms", e)));
 
   return { ok: true, isMember: !!member, joined, joinError, leagueRunning: !!league, notifyWeekly, hasCard: member ? (await prisma.paymentMethod.count({ where: { memberId: member.id, status: { not: "EXPIRED" }, squareCardId: { not: null } } })) > 0 : null };
 }
