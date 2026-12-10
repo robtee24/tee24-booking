@@ -39,6 +39,7 @@ import {
 import type { Invoice, Location, Prisma } from "@prisma/client";
 import { memberBaseUrl } from "@/lib/public-url";
 import { isRecurringMembership, oneTimeEndDate } from "@/lib/membership-pricing";
+import { collectedChargeWhere, sandboxLocationIds, settledRefundWhere } from "@/services/revenue.service";
 
 // ---------------------------------------------------------------------------
 // Money helpers
@@ -1545,9 +1546,11 @@ export type LedgerRow = {
 
 export async function buildLedger(opts: { locationId: string; start: Date; end: Date }): Promise<LedgerRow[]> {
   const prisma = getPrisma();
+  // Same rule as every revenue total (services/revenue.service.ts), so this list adds up to those numbers.
+  const sandbox = await sandboxLocationIds();
   const [charges, refunds, sales] = await Promise.all([
     prisma.charge.findMany({
-      where: { locationId: opts.locationId, status: { in: ["SUCCEEDED", "PARTIALLY_REFUNDED", "REFUNDED"] }, createdAt: { gte: opts.start, lt: opts.end } },
+      where: { locationId: opts.locationId, createdAt: { gte: opts.start, lt: opts.end }, ...collectedChargeWhere(sandbox) },
       include: {
         member: { select: { id: true, firstName: true, lastName: true } },
         paymentMethod: { select: { brand: true, last4: true } },
@@ -1556,7 +1559,7 @@ export async function buildLedger(opts: { locationId: string; start: Date; end: 
       orderBy: { createdAt: "desc" },
     }),
     prisma.refund.findMany({
-      where: { createdAt: { gte: opts.start, lt: opts.end }, charge: { locationId: opts.locationId } },
+      where: { createdAt: { gte: opts.start, lt: opts.end }, ...settledRefundWhere([opts.locationId], sandbox) },
       include: {
         charge: { include: { member: { select: { id: true, firstName: true, lastName: true } }, paymentMethod: { select: { brand: true, last4: true } } } },
         invoice: { select: { id: true, number: true, description: true, subscription: { select: { plan: { select: { name: true, glCode: true, incomeCategory: true } } } } } },
@@ -1587,7 +1590,7 @@ export async function buildLedger(opts: { locationId: string; start: Date; end: 
       memberId: c.member?.id ?? null,
       memberName: c.member ? `${c.member.firstName} ${c.member.lastName}` : "—",
       description: inv?.description ?? inv?.subscription?.plan.name ?? "Payment",
-      method: c.squarePaymentId ? (c.paymentMethod ? `${c.paymentMethod.brand} •••• ${c.paymentMethod.last4}` : "Card") : (c.idempotencyKey?.startsWith("manual_") ? "Cash / other" : "Manual"),
+      method: c.squarePaymentId ? (c.paymentMethod ? `${c.paymentMethod.brand} •••• ${c.paymentMethod.last4}` : "Card") : (c.idempotencyKey?.startsWith("manual_") ? "Cash / other" : c.idempotencyKey?.startsWith("gymdesk-pay:") ? "Card (GymDesk)" : "Manual"),
       amountCents: c.amountCents - taxCents - surchargeCents,
       taxCents,
       surchargeCents,
@@ -1608,7 +1611,7 @@ export async function buildLedger(opts: { locationId: string; start: Date; end: 
       memberId: m?.id ?? null,
       memberName: m ? `${m.firstName} ${m.lastName}` : "—",
       description: `Refund${r.reason ? `: ${r.reason}` : ""}${r.invoice?.description ? ` — ${r.invoice.description}` : ""}`,
-      method: r.squareRefundId ? (r.charge.paymentMethod ? `${r.charge.paymentMethod.brand} •••• ${r.charge.paymentMethod.last4}` : "Card") : r.status === "MANUAL" ? "Cash / other" : "Account credit",
+      method: r.squareRefundId ? (r.charge.paymentMethod ? `${r.charge.paymentMethod.brand} •••• ${r.charge.paymentMethod.last4}` : "Card") : r.status === "MANUAL" ? "Cash / other" : r.status === "SUCCEEDED" ? "Card (GymDesk)" : "Account credit",
       amountCents: -r.amountCents,
       taxCents: 0,
       surchargeCents: 0,

@@ -3,6 +3,7 @@
  * Keep these pure and cheap — they're invoked from page server components.
  */
 import { getPrisma } from "@/lib/db";
+import { getRevenueByMonth } from "@/services/revenue.service";
 
 /** Last N days as ISO strings (YYYY-MM-DD), oldest first. */
 export function lastNDays(n: number, end: Date = new Date()): string[] {
@@ -91,28 +92,10 @@ export async function memberStatusBreakdown(opts: { locationId: string }) {
   return rows.map((r) => ({ name: String(r.status), value: r._count._all }));
 }
 
-/** Monthly revenue (paid charges) over the last N months. */
+/** Monthly revenue over the last N months: payments taken minus refunds sent back. */
 export async function revenueByMonth(opts: { locationId: string; months: number }) {
-  const months = lastNMonths(opts.months);
-  const start = months[0].start;
-  const charges = await getPrisma().charge.findMany({
-    where: {
-      locationId: opts.locationId,
-      status: "SUCCEEDED",
-      createdAt: { gte: start },
-    },
-    select: { amountCents: true, createdAt: true },
-  });
-  const byKey = new Map<string, number>();
-  for (const m of months) byKey.set(m.iso, 0);
-  for (const c of charges) {
-    const k = `${c.createdAt.getFullYear()}-${String(c.createdAt.getMonth() + 1).padStart(2, "0")}`;
-    if (byKey.has(k)) byKey.set(k, (byKey.get(k) ?? 0) + c.amountCents);
-  }
-  return months.map((m) => ({
-    month: m.label,
-    revenue: Math.round((byKey.get(m.iso) ?? 0) / 100),
-  }));
+  const rows = await getRevenueByMonth({ locationId: opts.locationId, months: lastNMonths(opts.months) });
+  return rows.map((m) => ({ month: m.month, revenue: Math.round(m.netCents / 100) }));
 }
 
 /** Member growth by month (cumulative active members). */
@@ -256,37 +239,12 @@ export async function visitorFunnel(opts: { locationId: string; days: number }) 
 /* ────────────────────────────────────────────────────────────────────────── */
 
 /**
- * Revenue by month net of refunds: successful charges minus completed refunds,
+ * Revenue by month net of refunds: payments taken minus refunds sent back,
  * bucketed by the month the money moved. Shape: { month, revenue, refunds }.
  */
 export async function billingRevenueByMonth(opts: { locationId: string; months: number }) {
-  const months = lastNMonths(opts.months);
-  const start = months[0].start;
-  const prisma = getPrisma();
-  const [charges, refunds] = await Promise.all([
-    prisma.charge.findMany({
-      where: { locationId: opts.locationId, status: { in: ["SUCCEEDED", "PARTIALLY_REFUNDED", "REFUNDED"] }, createdAt: { gte: start } },
-      select: { amountCents: true, createdAt: true },
-    }),
-    prisma.refund.findMany({
-      where: { status: "COMPLETED", createdAt: { gte: start }, charge: { locationId: opts.locationId } },
-      select: { amountCents: true, createdAt: true },
-    }),
-  ]);
-  const key = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-  const gross = new Map<string, number>();
-  const refunded = new Map<string, number>();
-  for (const m of months) {
-    gross.set(m.iso, 0);
-    refunded.set(m.iso, 0);
-  }
-  for (const c of charges) if (gross.has(key(c.createdAt))) gross.set(key(c.createdAt), (gross.get(key(c.createdAt)) ?? 0) + c.amountCents);
-  for (const r of refunds) if (refunded.has(key(r.createdAt))) refunded.set(key(r.createdAt), (refunded.get(key(r.createdAt)) ?? 0) + r.amountCents);
-  return months.map((m) => ({
-    month: m.label,
-    revenue: Math.round(((gross.get(m.iso) ?? 0) - (refunded.get(m.iso) ?? 0)) / 100),
-    refunds: Math.round((refunded.get(m.iso) ?? 0) / 100),
-  }));
+  const rows = await getRevenueByMonth({ locationId: opts.locationId, months: lastNMonths(opts.months) });
+  return rows.map((m) => ({ month: m.month, revenue: Math.round(m.netCents / 100), refunds: Math.round(m.refundedCents / 100) }));
 }
 
 /**

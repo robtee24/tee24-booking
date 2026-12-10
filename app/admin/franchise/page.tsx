@@ -8,6 +8,7 @@ import { can } from "@/lib/permissions";
 import { adminRoutes } from "@/lib/admin/routes";
 import { LocationRowActions } from "@/components/admin/staff/LocationRowActions";
 import { DateRangeSelect, parseRange, rangeBounds } from "@/components/admin/staff/DateRangeSelect";
+import { getRevenue } from "@/services/revenue.service";
 
 export const dynamic = "force-dynamic";
 
@@ -42,16 +43,15 @@ export default async function FranchisePage({ searchParams }: { searchParams: Pr
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const thirtyDaysAgo = new Date(now.getTime() - 30 * 86_400_000);
 
+  // Payments taken minus refunds sent back, the same way GymDesk's Accounting page totals a period.
+  const revenue = await getRevenue({ locationIds: locations.map((l) => l.id), start: bounds.start, end: bounds.end });
+
   const perLocation = await Promise.all(
     locations.map(async (loc) => {
-      const [active, visitor, frozen, rangeRevenue, newMembers, visitsToday, churnAtRisk, leads30d] = await Promise.all([
+      const [active, visitor, frozen, newMembers, visitsToday, churnAtRisk, leads30d] = await Promise.all([
         prisma.member.count({ where: { locationId: loc.id, status: "ACTIVE" } }),
         prisma.member.count({ where: { locationId: loc.id, status: "VISITOR" } }),
         prisma.member.count({ where: { locationId: loc.id, status: "FROZEN" } }),
-        prisma.invoice.aggregate({
-          _sum: { totalCents: true },
-          where: { locationId: loc.id, status: { in: ["PAID", "PARTIALLY_REFUNDED"] }, paidAt: { gte: bounds.start, lt: bounds.end } },
-        }),
         prisma.member.count({ where: { locationId: loc.id, OR: [{ joinDate: { gte: bounds.start, lt: bounds.end } }, { joinDate: null, createdAt: { gte: bounds.start, lt: bounds.end } }] } }),
         prisma.visit.count({ where: { locationId: loc.id, enteredAt: { gte: todayStart } } }),
         prisma.churnRiskScore
@@ -64,7 +64,7 @@ export default async function FranchisePage({ searchParams }: { searchParams: Pr
         active,
         visitor,
         frozen,
-        revenue: rangeRevenue._sum?.totalCents ?? 0,
+        revenue: revenue.byLocation.get(loc.id)?.netCents ?? 0,
         newMembers,
         visits: visitsToday,
         churnAtRisk,
@@ -116,7 +116,7 @@ export default async function FranchisePage({ searchParams }: { searchParams: Pr
         <KpiCard
           label={range === "mtd" ? "Revenue MTD" : `Revenue · ${bounds.label}`}
           value={`$${(totals.revenue / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`}
-          hint="Paid invoices"
+          hint={revenue.total.refundedCents > 0 ? `After ${(revenue.total.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} in refunds` : "Payments collected"}
         />
         <KpiCard label="New leads (30d)" value={totals.leads30d.toLocaleString()} hint={unassignedLeads ? `${unassignedLeads} not yet assigned to a location` : "Visitors captured"} />
         <KpiCard label="Visits today" value={totals.visits.toLocaleString()} />

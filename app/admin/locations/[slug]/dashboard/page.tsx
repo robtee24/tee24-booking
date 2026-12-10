@@ -242,7 +242,7 @@ export default async function LocationDashboard({ params }: { params: Promise<{ 
           </div>
         </Card>
         <Card>
-          <CardHeader title="Revenue trend" subtitle="Last 6 months (paid charges)" action={<KpiMini value={revenueTrend.length ? usd(revenueTrend[revenueTrend.length - 1]!.y) : "—"} />} />
+          <CardHeader title="Revenue trend" subtitle="Last 6 months · payments less refunds" action={<KpiMini value={revenueTrend.length ? usd(revenueTrend[revenueTrend.length - 1]!.y) : "—"} />} />
           <div className="mt-4">
             <AreaChart data={revenue6mo} xKey="month" series={[{ key: "revenue", label: "Revenue" }]} height={200} yFormat="currency" />
           </div>

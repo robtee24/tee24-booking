@@ -8,6 +8,7 @@ import { lastNDays, lastNMonths } from "@/lib/chart-data";
 import { Building2, Users, Settings, BarChart3 } from "lucide-react";
 import { LocationRowActions } from "@/components/admin/staff/LocationRowActions";
 import { DateRangeSelect, parseRange, rangeBounds } from "@/components/admin/staff/DateRangeSelect";
+import { getRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.service";
 
 export const dynamic = "force-dynamic";
 
@@ -25,17 +26,11 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
   const thirtyDaysAgo = new Date(now.getTime() - 30 * 86_400_000);
 
   // Each widget is isolated so one failing query can't 500 the whole overview.
-  const [activeMembers, locationCount, rangeRev, visitsToday, visits7d, signupsByMonth, newLeads30d, locations, revByLocation, membersByLoc] = await Promise.all([
+  const [activeMembers, locationCount, revenue, visitsToday, visits7d, signupsByMonth, newLeads30d, locations, membersByLoc] = await Promise.all([
     safe(() => prisma.member.count({ where: { locationId: { in: locationIds }, status: "ACTIVE" } }), 0),
     safe(() => prisma.location.count({ where: { id: { in: locationIds } } }), locationIds.length),
-    safe(
-      () =>
-        prisma.charge.aggregate({
-          _sum: { amountCents: true },
-          where: { locationId: { in: locationIds }, status: "SUCCEEDED", createdAt: { gte: bounds.start, lt: bounds.end } },
-        }),
-      { _sum: { amountCents: 0 } }
-    ),
+    // Payments taken minus refunds sent back, the same way GymDesk's Accounting page totals a period.
+    safe(() => getRevenue({ locationIds, start: bounds.start, end: bounds.end }), { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() }),
     safe(() => prisma.visit.count({ where: { locationId: { in: locationIds }, enteredAt: { gte: todayStart } } }), 0),
     safe(
       () =>
@@ -59,10 +54,6 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
       [] as { id: string; name: string; slug: string; disabled: boolean; city: string | null; state: string | null; createdAt: Date }[]
     ),
     safe(
-      () => prisma.charge.groupBy({ by: ["locationId"], _sum: { amountCents: true }, where: { locationId: { in: locationIds }, status: "SUCCEEDED", createdAt: { gte: bounds.start, lt: bounds.end } } }),
-      [] as { locationId: string | null; _sum: { amountCents: number | null } }[]
-    ),
-    safe(
       () => prisma.member.groupBy({ by: ["locationId"], _count: { _all: true }, where: { locationId: { in: locationIds }, status: "ACTIVE" } }),
       [] as { locationId: string; _count: { _all: number } }[]
     ),
@@ -70,7 +61,7 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
 
   // HQ = the first location ever created in the org.
   const hqId = locations[0]?.id ?? null;
-  const revMap = new Map(revByLocation.map((r) => [r.locationId, r._sum.amountCents ?? 0]));
+  const revMap = new Map([...revenue.byLocation].map(([id, t]) => [id, t.netCents]));
   const memMap = new Map(membersByLoc.map((r) => [r.locationId, r._count._all]));
   const perLocationChart = locations.map((l) => ({ name: l.name, revenue: Math.round((revMap.get(l.id) ?? 0) / 100), members: memMap.get(l.id) ?? 0 }));
 
@@ -99,8 +90,8 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
         <KpiCard label="Active members" value={activeMembers.toLocaleString()} href={adminRoutes.franchise()} />
         <KpiCard
           label={`Revenue · ${range === "mtd" ? "MTD" : bounds.label}`}
-          value={`$${((rangeRev._sum?.amountCents ?? 0) / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`}
-          hint="Successful charges"
+          value={`${(revenue.total.netCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`}
+          hint={revenue.total.refundedCents > 0 ? `After ${(revenue.total.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} in refunds` : "Payments collected"}
         />
         <KpiCard label="New leads (30d)" value={newLeads30d.toLocaleString()} hint="Visitors captured" />
         <KpiCard label="Visits today" value={visitsToday.toLocaleString()} trend={dailySpark} />

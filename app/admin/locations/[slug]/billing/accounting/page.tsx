@@ -7,6 +7,7 @@ import { Calculator } from "lucide-react";
 import { billingRevenueByMonth, lastNMonths, revenueByPlan } from "@/lib/chart-data";
 import { adminRoutes } from "@/lib/admin/routes";
 import { buildLedger, memberBalances } from "@/services/billing.service";
+import { getRevenue } from "@/services/revenue.service";
 import { BalancesTable, LedgerTable, PlanRevenueTable } from "@/components/admin/billing/AccountingTables";
 import { QueryTabs } from "@/components/admin/billing/QueryTabs";
 import { LedgerFilters } from "@/components/admin/billing/LedgerFilters";
@@ -71,14 +72,14 @@ async function Overview({ locationId, slug }: { locationId: string; currency: st
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
   const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 6, 1);
 
-  const [paidMtd, refundsMtd, chargebacks, revenue12mo, chargesAll, pastDueInvoices, byPlan] = await Promise.all([
-    prisma.charge.aggregate({ _sum: { amountCents: true }, where: { locationId, status: { in: ["SUCCEEDED", "PARTIALLY_REFUNDED", "REFUNDED"] }, createdAt: { gte: monthStart } } }),
-    prisma.refund.aggregate({ _sum: { amountCents: true }, where: { status: "COMPLETED", createdAt: { gte: monthStart }, charge: { locationId } } }),
+  const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  const [mtd, chargebacks, revenue12mo, chargesAll, pastDueInvoices, byPlan] = await Promise.all([
+    getRevenue({ locationIds: [locationId], start: monthStart, end: monthEnd }).then((r) => r.total),
     prisma.charge.aggregate({ _sum: { amountCents: true }, where: { locationId, status: "DISPUTED", updatedAt: { gte: monthStart } } }),
     billingRevenueByMonth({ locationId, months: 12 }),
     prisma.charge.findMany({ where: { locationId, createdAt: { gte: sixMonthsAgo } }, select: { status: true, createdAt: true } }),
     prisma.invoice.findMany({ where: { locationId, status: { in: ["PAST_DUE", "FAILED"] } }, select: { totalCents: true, refundedCents: true, dueDate: true } }),
-    revenueByPlan({ locationId, start: monthStart, end: new Date(now.getFullYear(), now.getMonth() + 1, 1) }),
+    revenueByPlan({ locationId, start: monthStart, end: monthEnd }),
   ]);
 
   const months = lastNMonths(6);
@@ -110,8 +111,8 @@ async function Overview({ locationId, slug }: { locationId: string; currency: st
   return (
     <>
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <KpiCard label="Revenue MTD" value={`$${((paidMtd._sum.amountCents ?? 0) / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} trend={revenue12mo.slice(-6).map((m) => ({ y: m.revenue }))} hint="gross payments" />
-        <KpiCard label="Refunds MTD" value={`$${((refundsMtd._sum.amountCents ?? 0) / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} />
+        <KpiCard label="Revenue MTD" value={`${(mtd.netCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} trend={revenue12mo.slice(-6).map((m) => ({ y: m.revenue }))} hint={`${(mtd.grossCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} in payments, less refunds`} />
+        <KpiCard label="Refunds MTD" value={`${(mtd.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} hint={mtd.refunds ? `${mtd.refunds} refund${mtd.refunds === 1 ? "" : "s"}` : undefined} />
         <KpiCard label="Chargebacks MTD" value={`$${((chargebacks._sum.amountCents ?? 0) / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} />
         <KpiCard label="Outstanding AR" value={`$${totalAR.toLocaleString(undefined, { maximumFractionDigits: 0 })}`} hint={`${pastDueInvoices.length} past due`} href={`${adminRoutes.loc.billing.payments(slug)}?tab=OVERDUE`} />
       </div>
