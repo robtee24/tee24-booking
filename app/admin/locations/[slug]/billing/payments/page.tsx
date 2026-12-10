@@ -10,6 +10,8 @@ import { InvoicePager } from "@/components/admin/billing/InvoicePager";
 import { SquareConnectCallout } from "@/components/admin/billing/SquareConnectCallout";
 import { squareStatusPayload } from "@/app/api/admin/billing/_shared";
 import { NewInvoiceButton } from "@/components/admin/billing/NewInvoiceButton";
+import { UpcomingRenewals } from "@/components/admin/billing/UpcomingRenewals";
+import { countUpcomingRenewals, listUpcomingRenewals } from "@/services/upcoming-renewals.service";
 
 export const dynamic = "force-dynamic";
 
@@ -56,9 +58,14 @@ export default async function PaymentsPage({
   const pages = Math.max(1, Math.ceil(matching / PAGE_SIZE));
   const page = Math.min(pages, Math.max(1, Math.floor(Number(sp.page)) || 1));
 
-  const [rows, counts, member, members] = await Promise.all([
+  // Renewals still to come this month have no invoice yet; they are listed
+  // under Scheduled and counted in its badge.
+  const renewalScope = { locationId: location.id, timeZone: location.timezone, filter: base };
+  const [rows, counts, renewals, renewalCount, member, members] = await Promise.all([
     queryInvoices({ ...filter, take: PAGE_SIZE, skip: (page - 1) * PAGE_SIZE }),
     countInvoicesByTab(location.id, base),
+    tab === "SCHEDULED" ? listUpcomingRenewals({ ...renewalScope, taxRateBps: location.taxRateBps }) : null,
+    tab === "SCHEDULED" ? null : countUpcomingRenewals(renewalScope),
     sp.memberId ? prisma.member.findUnique({ where: { id: sp.memberId }, select: { firstName: true, lastName: true } }) : null,
     prisma.member.findMany({ where: { locationId: location.id, status: { in: ["ACTIVE", "PENDING", "FROZEN"] } }, select: { id: true, firstName: true, lastName: true, email: true }, orderBy: [{ lastName: "asc" }, { firstName: "asc" }], take: 2000 }),
   ]);
@@ -68,6 +75,7 @@ export default async function PaymentsPage({
   // Which card to show in the Card column when the list was searched by card.
   const searchedLast4 = base.last4?.trim() || parseInvoiceSearch(base.q).last4;
   const searching = Object.values(base).some(Boolean);
+  const scheduledBadge = counts.SCHEDULED + (renewals ? renewals.rows.length : renewalCount ?? 0);
 
   return (
     <div className="space-y-6">
@@ -82,7 +90,7 @@ export default async function PaymentsPage({
         <QueryTabs
           defaultValue="ALL"
           clearParams={["page"]}
-          items={TABS.map((t) => ({ value: t, label: TAB_LABEL[t], badge: t === "ALL" ? total : counts[t] }))}
+          items={TABS.map((t) => ({ value: t, label: TAB_LABEL[t], badge: t === "ALL" ? total : t === "SCHEDULED" ? scheduledBadge : counts[t] }))}
         />
         <InvoiceFilters slug={slug} memberName={member ? `${member.firstName} ${member.lastName}` : null} />
       </Suspense>
@@ -94,11 +102,24 @@ export default async function PaymentsPage({
         squareConfigured={square.configured}
         showDeclineReason={tab === "OVERDUE" || tab === "ALL"}
         emptyTitle={searching ? "No transactions match" : tab === "ALL" ? "No invoices yet" : `No ${TAB_LABEL[tab].toLowerCase()} invoices`}
-        emptyDescription={searching ? "Try a different name, phone number or card, or clear the filters." : tab === "ALL" ? "Invoices are generated automatically from recurring subscriptions, signups, and day passes." : undefined}
+        emptyDescription={searching ? "Try a different name, phone number or card, or clear the filters." : tab === "ALL" ? "Invoices are generated automatically from recurring subscriptions, signups, and day passes." : tab === "SCHEDULED" ? "Membership renewals that have not been invoiced yet are listed below." : undefined}
       />
       <Suspense>
         <InvoicePager page={page} pageSize={PAGE_SIZE} total={matching} />
       </Suspense>
+
+      {renewals && (
+        <UpcomingRenewals
+          slug={slug}
+          rows={renewals.rows}
+          totalCents={renewals.totalCents}
+          today={renewals.window.from.toISOString().slice(0, 10)}
+          lastDay={renewals.window.lastDay}
+          currency={location.currency}
+          migrationFrozen={renewals.migrationFrozen}
+          filtered={searching}
+        />
+      )}
     </div>
   );
 }
