@@ -126,7 +126,7 @@ export default async function MembershipsPage({ params }: { params: Promise<{ sl
       )}
 
       <Card padded={false}>
-        <PlansTable plans={plans} newHref={`/admin/locations/${slug}/members/memberships/new`} editHref={(id) => `/admin/locations/${slug}/members/memberships/${id}`} />
+        <PlansTable plans={plans} newHref={`/admin/locations/${slug}/members/memberships/new`} editBase={`/admin/locations/${slug}/members/memberships`} />
       </Card>
     </div>
   );

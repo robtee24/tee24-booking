@@ -1,7 +1,8 @@
 import { notFound } from "next/navigation";
 import { getPrisma } from "@/lib/db";
 import { PageHeader } from "@/components/ui";
-import { PlanForm, planToFormValues } from "@/components/admin/memberships/PlanForm";
+import { PlanForm } from "@/components/admin/memberships/PlanForm";
+import { planToFormValues } from "@/components/admin/memberships/plan-form-values";
 
 export const dynamic = "force-dynamic";
 

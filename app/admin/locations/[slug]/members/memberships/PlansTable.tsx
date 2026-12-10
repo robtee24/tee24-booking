@@ -35,7 +35,11 @@ const guestLabel = (r: PlanRow) => {
 
 const visitLabel = (r: PlanRow) => (r.visitsPerPeriod == null ? "Unlimited" : `${r.visitsPerPeriod} / ${r.visitPeriod === "ROLLING_WEEK" ? "week" : "month"}`);
 
-export function PlansTable({ plans, newHref, editHref }: { plans: PlanRow[]; newHref: string; editHref: (id: string) => string }) {
+// `editBase` is a string, not a function: the server page renders this client
+// component, and a function prop crashes the page ("Functions cannot be passed
+// directly to Client Components").
+export function PlansTable({ plans, newHref, editBase }: { plans: PlanRow[]; newHref: string; editBase: string }) {
+  const editHref = (id: string) => `${editBase}/${id}`;
   const router = useRouter();
   const { toast } = useToast();
   const [editing, setEditing] = React.useState<PlanRow | null>(null);

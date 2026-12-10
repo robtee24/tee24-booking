@@ -3,89 +3,10 @@
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Button, Card, CardHeader, Input, Select, Textarea, useToast } from "@/components/ui";
+import { EMPTY_PLAN, planToFormValues, toCents, type PlanFormValues } from "./plan-form-values";
 
-export type PlanFormValues = {
-  name: string;
-  description: string;
-  productType: string;
-  category: string;
-  signupFee: string;
-  price: string;
-  billingCadence: string;
-  durationDays: string;
-  familyBundle: boolean;
-  visitsPerPeriod: string;
-  visitPeriod: string;
-  // Guests
-  guestAddon: string; // dollars per guest per period (recurring)
-  maxGuests: string;
-  dayPassGuestPrices: string[]; // dollars per guest tier (day pass)
-  sortOrder: string;
-  archived: boolean;
-};
-
-export const EMPTY_PLAN: PlanFormValues = {
-  name: "",
-  description: "",
-  productType: "RECURRING",
-  category: "MEMBER",
-  signupFee: "0",
-  price: "0",
-  billingCadence: "MONTHLY",
-  durationDays: "",
-  familyBundle: false,
-  visitsPerPeriod: "",
-  visitPeriod: "ROLLING_MONTH",
-  guestAddon: "",
-  maxGuests: "0",
-  dayPassGuestPrices: ["", "", ""],
-  sortOrder: "0",
-  archived: false,
-};
-
-const dollars = (cents: number | null | undefined) => (cents == null ? "" : (cents / 100).toFixed(2));
-const toCents = (v: string) => Math.round(Number(v) * 100) || 0;
-
-/** Map a MembershipPlan row (as serialised to the client) into form values. */
-export function planToFormValues(p: {
-  name: string;
-  description: string | null;
-  productType: string;
-  category: string;
-  signupFeeCents: number;
-  priceCents: number;
-  billingCadence: string;
-  durationDays: number | null;
-  familyBundle: boolean;
-  visitsPerPeriod: number | null;
-  visitPeriod: string;
-  guestAddonCents: number | null;
-  maxGuests: number;
-  dayPassGuestPricing: unknown;
-  sortOrder: number;
-  archived: boolean;
-}): PlanFormValues {
-  const tiers = Array.isArray(p.dayPassGuestPricing) ? (p.dayPassGuestPricing as number[]).map((c) => dollars(c)) : [];
-  while (tiers.length < 3) tiers.push("");
-  return {
-    name: p.name,
-    description: p.description ?? "",
-    productType: p.productType,
-    category: p.category,
-    signupFee: dollars(p.signupFeeCents),
-    price: dollars(p.priceCents),
-    billingCadence: p.billingCadence,
-    durationDays: p.durationDays?.toString() ?? "",
-    familyBundle: p.familyBundle,
-    visitsPerPeriod: p.visitsPerPeriod?.toString() ?? "",
-    visitPeriod: p.visitPeriod || "ROLLING_MONTH",
-    guestAddon: dollars(p.guestAddonCents),
-    maxGuests: String(p.maxGuests ?? 0),
-    dayPassGuestPrices: tiers,
-    sortOrder: String(p.sortOrder ?? 0),
-    archived: p.archived,
-  };
-}
+export { EMPTY_PLAN, planToFormValues };
+export type { PlanFormValues };
 
 export function PlanForm({
   slug,

@@ -10,6 +10,7 @@ import { useAdminLocation } from "@/components/admin/LocationContext";
 import { AUTOMATION_TRIGGER_OPTIONS, STEP_KIND_LABELS } from "./constants";
 import { MergeFieldChips, MultiSelectChips, SegmentCounter, Toggle, useErrorToast, useMarketingApi } from "./shared";
 import { SYSTEM_MERGE_FIELDS } from "@/lib/system-templates";
+import { draftFromAutomation, emptyDraft, uid, type AutomationDraft, type AutomationLike, type Cfg, type StepDraft } from "./automation-draft";
 
 export type BuilderOptions = {
   plans: { id: string; name: string }[];
@@ -18,46 +19,8 @@ export type BuilderOptions = {
   templates: { id: string; name: string; channel: string; subject: string | null }[];
 };
 
-// Step/trigger configs are free-form JSON bags interpreted per step kind by the runner.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export type Cfg = Record<string, any>;
-export type StepDraft = { id: string; kind: string; config: Cfg };
-
-export type AutomationDraft = {
-  id?: string;
-  name: string;
-  description: string;
-  trigger: string;
-  triggerConfig: { planIds: string[]; tagId?: string; days?: number; exitOnCancel?: boolean };
-  goalConfig: { kind: string; value?: string; tagId?: string } | null;
-  active: boolean;
-  maxSteps: number;
-  steps: StepDraft[];
-};
-
-const uid = () => Math.random().toString(36).slice(2, 10);
-
-export function emptyDraft(): AutomationDraft {
-  return { name: "", description: "", trigger: "member.created", triggerConfig: { planIds: [], exitOnCancel: true }, goalConfig: null, active: false, maxSteps: 50, steps: [] };
-}
-
-type AutomationLike = { id: string; name: string; description?: string | null; trigger: string; triggerConfig?: unknown; goalConfig?: unknown; active: boolean; maxSteps?: number | null; steps?: { id?: string; order: number; kind: string; config?: unknown }[] };
-const asCfg = (v: unknown): Cfg => (v && typeof v === "object" && !Array.isArray(v) ? (v as Cfg) : {});
-export function draftFromAutomation(a: AutomationLike): AutomationDraft {
-  const tc = asCfg(a.triggerConfig);
-  const gc = asCfg(a.goalConfig);
-  return {
-    id: a.id,
-    name: a.name,
-    description: a.description ?? "",
-    trigger: a.trigger,
-    triggerConfig: { planIds: tc.planIds ?? [], tagId: tc.tagId, days: tc.days, exitOnCancel: tc.exitOnCancel ?? false },
-    goalConfig: gc.kind ? (gc as AutomationDraft["goalConfig"]) : null,
-    active: a.active,
-    maxSteps: a.maxSteps ?? 50,
-    steps: (a.steps ?? []).sort((x, y) => x.order - y.order).map((s) => ({ id: s.id ?? uid(), kind: s.kind, config: (s.config as Cfg | null) ?? {} })),
-  };
-}
+export { draftFromAutomation, emptyDraft };
+export type { AutomationDraft, Cfg, StepDraft };
 
 export function AutomationBuilder({ initial, options }: { initial?: AutomationDraft; options: BuilderOptions }) {
   const api = useMarketingApi();
