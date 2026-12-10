@@ -6,6 +6,7 @@
 import { getPrisma } from "@/lib/db";
 import { adminRoutes } from "@/lib/admin/routes";
 import { audit } from "@/lib/audit";
+import { listUpcomingRenewals } from "@/services/upcoming-renewals.service";
 
 /* ────────────────────────────── Payments ──────────────────────────────── */
 
@@ -25,7 +26,23 @@ export async function getPaymentsThisMonth(locationId: string, now = new Date())
     // Overdue is "right now", regardless of month — anything past due or failed and not resolved.
     prisma.invoice.aggregate({ _sum: { totalCents: true }, _count: true, where: { locationId, status: { in: ["PAST_DUE", "FAILED"] } } }),
   ]);
-  return { scheduled: bucket(scheduled), paid: bucket(paid), overdue: bucket(overdue), monthStart, monthEnd };
+  // Membership renewals have no invoice until they are billed, so "scheduled" also
+  // counts every renewal still due between today and the end of the month.
+  const location = await prisma.location.findUnique({ where: { id: locationId }, select: { timezone: true, taxRateBps: true } });
+  const renewals = location
+    ? await listUpcomingRenewals({ locationId, timeZone: location.timezone, taxRateBps: location.taxRateBps, now }).catch((err) => {
+        console.error("[dashboard] upcoming renewals failed:", err instanceof Error ? err.message : err);
+        return null;
+      })
+    : null;
+  const invoiced = bucket(scheduled);
+  return {
+    scheduled: { cents: invoiced.cents + (renewals?.totalCents ?? 0), count: invoiced.count + (renewals?.rows.length ?? 0) },
+    paid: bucket(paid),
+    overdue: bucket(overdue),
+    monthStart,
+    monthEnd,
+  };
 }
 
 /* ──────────────────────────── Reservations ────────────────────────────── */

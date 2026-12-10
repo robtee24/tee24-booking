@@ -107,14 +107,14 @@ export default async function LocationDashboard({ params }: { params: Promise<{ 
       <Card>
         <CardHeader
           title="Payments this month"
-          subtitle={payments ? `${payments.monthStart.toLocaleDateString(undefined, { month: "long" })} · by invoice status` : "Unavailable"}
+          subtitle={payments ? `${payments.monthStart.toLocaleDateString(undefined, { month: "long" })} · paid so far, still to come, and overdue` : "Unavailable"}
           action={<Link href={adminRoutes.loc.billing.payments(slug)} className="text-apple-sm font-medium text-apple-blue hover:underline">All payments →</Link>}
         />
         {payments && (
           <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <MoneyTile label="Paid" tone="success" cents={payments.paid.cents} count={payments.paid.count} href={`${adminRoutes.loc.billing.payments(slug)}?status=PAID`} />
-            <MoneyTile label="Scheduled" tone="info" cents={payments.scheduled.cents} count={payments.scheduled.count} href={`${adminRoutes.loc.billing.payments(slug)}?status=SCHEDULED`} />
-            <MoneyTile label="Overdue" tone="danger" cents={payments.overdue.cents} count={payments.overdue.count} href={`${adminRoutes.loc.billing.payments(slug)}?status=OVERDUE`} />
+            <MoneyTile label="Paid" tone="success" cents={payments.paid.cents} count={payments.paid.count} href={`${adminRoutes.loc.billing.payments(slug)}?tab=PAID`} />
+            <MoneyTile label="Scheduled" tone="info" unit="payment" cents={payments.scheduled.cents} count={payments.scheduled.count} href={`${adminRoutes.loc.billing.payments(slug)}?tab=SCHEDULED`} />
+            <MoneyTile label="Overdue" tone="danger" cents={payments.overdue.cents} count={payments.overdue.count} href={`${adminRoutes.loc.billing.payments(slug)}?tab=OVERDUE`} />
           </div>
         )}
       </Card>
@@ -205,7 +205,7 @@ export default async function LocationDashboard({ params }: { params: Promise<{ 
             title="Overdue invoices"
             subtitle={overdue.count ? `${overdue.count} · ${usd(overdue.totalCents, 2)} outstanding` : "Nothing overdue"}
             className="p-5 pb-3"
-            action={<Link href={`${adminRoutes.loc.billing.payments(slug)}?status=OVERDUE`} className="text-apple-xs font-medium text-apple-blue hover:underline">View all →</Link>}
+            action={<Link href={`${adminRoutes.loc.billing.payments(slug)}?tab=OVERDUE`} className="text-apple-xs font-medium text-apple-blue hover:underline">View all →</Link>}
           />
           {overdue.rows.length > 0 && (
             <ul className="divide-y divide-apple-divider">
@@ -263,13 +263,13 @@ export default async function LocationDashboard({ params }: { params: Promise<{ 
   );
 }
 
-function MoneyTile({ label, tone, cents, count, href }: { label: string; tone: "success" | "info" | "danger"; cents: number; count: number; href: string }) {
+function MoneyTile({ label, tone, cents, count, href, unit = "invoice" }: { label: string; tone: "success" | "info" | "danger"; cents: number; count: number; href: string; unit?: string }) {
   const color = tone === "success" ? "text-apple-green" : tone === "danger" ? (count > 0 ? "text-apple-red" : "text-apple-text") : "text-apple-text";
   return (
     <Link href={href} className="rounded-apple-sm border border-apple-divider p-4 transition-colors hover:bg-apple-fill-secondary/60">
       <div className="flex items-center justify-between">
         <span className="text-apple-xs uppercase tracking-wider text-apple-text-tertiary">{label}</span>
-        <Badge tone={tone === "danger" && count === 0 ? "muted" : tone} size="sm">{count} {count === 1 ? "invoice" : "invoices"}</Badge>
+        <Badge tone={tone === "danger" && count === 0 ? "muted" : tone} size="sm">{count} {count === 1 ? unit : `${unit}s`}</Badge>
       </div>
       <div className={`mt-1 text-apple-2xl font-semibold tabular-nums ${color}`}>{usd(cents, 2)}</div>
     </Link>
