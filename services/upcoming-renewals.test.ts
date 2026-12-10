@@ -1,7 +1,7 @@
 // Scheduled payments for the rest of the month: which days count, which
 // memberships count, and how the list is grouped. Pure logic only (no database).
 import { describe, expect, it } from "vitest";
-import { buildRenewalWhere, formatRenewalDay, groupRenewalsByDay, nextMonthWindow, renewalAmountCents, restOfMonthWindow, type UpcomingRenewal } from "@/services/upcoming-renewals.service";
+import { buildRenewalWhere, endsBeforeRenewal, formatRenewalDay, groupRenewalsByDay, nextMonthWindow, renewalAmountCents, restOfMonthWindow, type UpcomingRenewal } from "@/services/upcoming-renewals.service";
 
 const iso = (d: Date) => d.toISOString();
 const DEC_10 = restOfMonthWindow(new Date("2026-12-10T15:00:00Z"), "America/New_York");
@@ -177,5 +177,20 @@ describe("formatRenewalDay", () => {
     expect(formatRenewalDay("2026-12-10")).toBe("Thu, Dec 10");
     expect(formatRenewalDay("2026-12-31", { weekday: false })).toBe("Dec 31");
     expect(formatRenewalDay("2027-01-01")).toBe("Fri, Jan 1");
+  });
+});
+
+describe("endsBeforeRenewal", () => {
+  const d = (s: string) => new Date(s);
+  it("drops a renewal when the membership ends the day before or on the renewal day", () => {
+    expect(endsBeforeRenewal(d("2026-12-17T12:00:00Z"), d("2026-12-18T12:00:00Z"))).toBe(true);
+    expect(endsBeforeRenewal(d("2026-12-18T00:00:00Z"), d("2026-12-18T12:00:00Z"))).toBe(true);
+  });
+  it("keeps a renewal that falls before the membership ends", () => {
+    expect(endsBeforeRenewal(d("2027-01-15T12:00:00Z"), d("2026-12-15T12:00:00Z"))).toBe(false);
+  });
+  it("keeps renewals for memberships with no end scheduled", () => {
+    expect(endsBeforeRenewal(null, d("2026-12-15T12:00:00Z"))).toBe(false);
+    expect(endsBeforeRenewal(undefined, null)).toBe(false);
   });
 });

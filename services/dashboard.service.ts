@@ -46,6 +46,12 @@ export async function getPaymentsThisMonth(locationId: string, now = new Date())
   };
 }
 
+/** Payments still scheduled between today and the end of the month, across locations (GymDesk's "Pending"). */
+export async function getScheduledThisMonth(locationIds: string[], now = new Date()): Promise<MoneyBucket> {
+  const each = await Promise.all(locationIds.map((id) => getPaymentsThisMonth(id, now).then((p) => p.scheduled)));
+  return { cents: each.reduce((s, b) => s + b.cents, 0), count: each.reduce((s, b) => s + b.count, 0) };
+}
+
 /* ──────────────────────────── Reservations ────────────────────────────── */
 
 export type ReservationRow = {

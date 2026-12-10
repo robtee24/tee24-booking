@@ -8,7 +8,8 @@ import { lastNDays, lastNMonths } from "@/lib/chart-data";
 import { Building2, Users, Settings, BarChart3 } from "lucide-react";
 import { LocationRowActions } from "@/components/admin/staff/LocationRowActions";
 import { DateRangeSelect, parseRange, rangeBounds, rangeDates } from "@/components/admin/staff/DateRangeSelect";
-import { getDashboardRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.service";
+import { getRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.service";
+import { getScheduledThisMonth } from "@/services/dashboard.service";
 
 export const dynamic = "force-dynamic";
 
@@ -29,8 +30,8 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
   const [activeMembers, locationCount, revenue, visitsToday, visits7d, signupsByMonth, newLeads30d, locations, membersByLoc] = await Promise.all([
     safe(() => prisma.member.count({ where: { locationId: { in: locationIds }, status: "ACTIVE" } }), 0),
     safe(() => prisma.location.count({ where: { id: { in: locationIds } } }), locationIds.length),
-    // Payments taken in the period, less any refund of them: the way GymDesk's Franchise dashboard totals a period.
-    safe(() => getDashboardRevenue({ locationIds, start: bounds.start, end: bounds.end }), { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() }),
+    // Payments taken minus refunds sent back, the way GymDesk's Revenue Report and Accounting page total a period.
+    safe(() => getRevenue({ locationIds, start: bounds.start, end: bounds.end }), { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() }),
     safe(() => prisma.visit.count({ where: { locationId: { in: locationIds }, enteredAt: { gte: todayStart } } }), 0),
     safe(
       () =>
@@ -58,6 +59,10 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
       [] as { locationId: string; _count: { _all: number } }[]
     ),
   ]);
+
+  // What is still scheduled this month sits next to collected revenue, like "Pending" on GymDesk's Revenue Report.
+  const showPending = range === "ytd" || range === "mtd";
+  const pending = showPending ? await safe(() => getScheduledThisMonth(locationIds, now), { cents: 0, count: 0 }) : { cents: 0, count: 0 };
 
   // HQ = the first location ever created in the org.
   const hqId = locations[0]?.id ?? null;
@@ -91,7 +96,7 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
         <KpiCard
           label={`Revenue · ${range === "mtd" ? "MTD" : bounds.label}`}
           value={`$${(revenue.total.netCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`}
-          hint={`${rangeDates(bounds)}${revenue.total.refundedCents > 0 ? ` · after $${(revenue.total.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} refunded` : ""}`}
+          hint={showPending && pending.cents > 0 ? `${rangeDates(bounds)} · $${(pending.cents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} more scheduled this month ($${((revenue.total.netCents + pending.cents) / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} in all)` : rangeDates(bounds)}
         />
         <KpiCard label="New leads (30d)" value={newLeads30d.toLocaleString()} hint="Visitors captured" />
         <KpiCard label="Visits today" value={visitsToday.toLocaleString()} trend={dailySpark} />

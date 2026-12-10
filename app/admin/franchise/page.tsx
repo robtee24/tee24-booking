@@ -8,7 +8,8 @@ import { can } from "@/lib/permissions";
 import { adminRoutes } from "@/lib/admin/routes";
 import { LocationRowActions } from "@/components/admin/staff/LocationRowActions";
 import { DateRangeSelect, parseRange, rangeBounds, rangeDates } from "@/components/admin/staff/DateRangeSelect";
-import { getDashboardRevenue } from "@/services/revenue.service";
+import { getRevenue } from "@/services/revenue.service";
+import { getScheduledThisMonth } from "@/services/dashboard.service";
 
 export const dynamic = "force-dynamic";
 
@@ -43,8 +44,11 @@ export default async function FranchisePage({ searchParams }: { searchParams: Pr
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const thirtyDaysAgo = new Date(now.getTime() - 30 * 86_400_000);
 
-  // Payments taken in the period, less any refund of them: the way GymDesk's Franchise dashboard totals a period.
-  const revenue = await getDashboardRevenue({ locationIds: locations.map((l) => l.id), start: bounds.start, end: bounds.end });
+  // Payments taken minus refunds sent back, the way GymDesk's Revenue Report and Accounting page total a period.
+  const revenue = await getRevenue({ locationIds: locations.map((l) => l.id), start: bounds.start, end: bounds.end });
+  // What is still scheduled this month sits next to collected revenue, like "Pending" on GymDesk's Revenue Report.
+  const showPending = range === "ytd" || range === "mtd";
+  const pending = showPending ? await getScheduledThisMonth(locations.map((l) => l.id), now).catch(() => ({ cents: 0, count: 0 })) : { cents: 0, count: 0 };
 
   const perLocation = await Promise.all(
     locations.map(async (loc) => {
@@ -116,7 +120,7 @@ export default async function FranchisePage({ searchParams }: { searchParams: Pr
         <KpiCard
           label={range === "mtd" ? "Revenue MTD" : `Revenue · ${bounds.label}`}
           value={`$${(totals.revenue / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`}
-          hint={`${rangeDates(bounds)}${revenue.total.refundedCents > 0 ? ` · after $${(revenue.total.refundedCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} refunded` : ""}`}
+          hint={showPending && pending.cents > 0 ? `${rangeDates(bounds)} · $${(pending.cents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} more scheduled this month ($${((revenue.total.netCents + pending.cents) / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })} in all)` : rangeDates(bounds)}
         />
         <KpiCard label="New leads (30d)" value={totals.leads30d.toLocaleString()} hint={unassignedLeads ? `${unassignedLeads} not yet assigned to a location` : "Visitors captured"} />
         <KpiCard label="Visits today" value={totals.visits.toLocaleString()} />

@@ -53,6 +53,16 @@ export type RenewalFilter = {
 const ymd = (d: Date) => d.toISOString().slice(0, 10);
 
 /**
+ * True when a membership ends on or before its next renewal day, so that renewal
+ * will never be charged (a cancellation scheduled in GymDesk takes effect the day
+ * before the next billing date). Compared as calendar days.
+ */
+export function endsBeforeRenewal(cancelScheduledFor: Date | null | undefined, nextInvoiceDate: Date | null | undefined): boolean {
+  if (!cancelScheduledFor || !nextInvoiceDate) return false;
+  return ymd(cancelScheduledFor) <= ymd(nextInvoiceDate);
+}
+
+/**
  * Today through the end of the month, by the location's own calendar.
  *
  * Renewal dates are stored as calendar days (UTC midnight, or UTC noon for
@@ -186,7 +196,7 @@ export async function listUpcomingRenewals(input: {
   if (!where) return { window, rows: [], totalCents: 0, migrationFrozen };
 
   const prisma = getPrisma();
-  const subs = await prisma.membershipSubscription.findMany({
+  const found = await prisma.membershipSubscription.findMany({
     where,
     orderBy: [{ nextInvoiceDate: "asc" }, { id: "asc" }],
     take: 5000,
@@ -197,10 +207,14 @@ export async function listUpcomingRenewals(input: {
       priceCents: true,
       autoRenew: true,
       nextInvoiceDate: true,
+      cancelScheduledFor: true,
       member: { select: { firstName: true, lastName: true } },
       plan: { select: { name: true } },
     },
   });
+
+  // A membership already set to end by its renewal day has no payment coming.
+  const subs = found.filter((s) => !endsBeforeRenewal(s.cancelScheduledFor, s.nextInvoiceDate));
 
   // Priced in bulk (a handful of queries however long the list is).
   const billedHereIds = subs.filter((s) => s.autoRenew).map((s) => s.id);

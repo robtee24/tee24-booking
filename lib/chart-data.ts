@@ -3,7 +3,7 @@
  * Keep these pure and cheap — they're invoked from page server components.
  */
 import { getPrisma } from "@/lib/db";
-import { getDashboardRevenueByMonth, getRevenueByMonth } from "@/services/revenue.service";
+import { getRevenueByMonth } from "@/services/revenue.service";
 
 /** Last N days as ISO strings (YYYY-MM-DD), oldest first. */
 export function lastNDays(n: number, end: Date = new Date()): string[] {
@@ -92,9 +92,9 @@ export async function memberStatusBreakdown(opts: { locationId: string }) {
   return rows.map((r) => ({ name: String(r.status), value: r._count._all }));
 }
 
-/** Monthly revenue for the dashboards over the last N months: payments taken, less any refund of those payments. */
+/** Monthly revenue over the last N months: payments taken minus refunds sent back. */
 export async function revenueByMonth(opts: { locationId: string; months: number }) {
-  const rows = await getDashboardRevenueByMonth({ locationId: opts.locationId, months: lastNMonths(opts.months) });
+  const rows = await getRevenueByMonth({ locationId: opts.locationId, months: lastNMonths(opts.months) });
   return rows.map((m) => ({ month: m.month, revenue: Math.round(m.netCents / 100) }));
 }
 
@@ -239,7 +239,7 @@ export async function visitorFunnel(opts: { locationId: string; days: number }) 
 /* ────────────────────────────────────────────────────────────────────────── */
 
 /**
- * Revenue by month for accounting: payments taken minus refunds sent back,
+ * Revenue by month net of refunds: payments taken minus refunds sent back,
  * bucketed by the month the money moved. Shape: { month, revenue, refunds }.
  */
 export async function billingRevenueByMonth(opts: { locationId: string; months: number }) {
