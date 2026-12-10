@@ -16,7 +16,7 @@
  * a membership — no new schema needed.
  */
 import { getPrisma } from "@/lib/db";
-import { familyLineLabel, guestLineLabel, membershipDisplayName } from "@/lib/membership-pricing";
+import { familyLineLabel, guestLineLabel, isRecurringMembership, membershipDisplayName } from "@/lib/membership-pricing";
 import { audit } from "@/lib/audit";
 import { isSquareConfigured } from "@/lib/square";
 import {
@@ -44,6 +44,12 @@ export function normalizeCadence(c: string | null | undefined): Cadence {
 export function isRecurringCadence(c: string | null | undefined): boolean {
   return normalizeCadence(c) !== "ONE_OFF";
 }
+
+/** Memberships that renew, as a query filter (the same rule as `isRecurringMembership` in lib/membership-pricing). */
+export const RECURRING_MEMBERSHIP_WHERE = {
+  billingCadence: { not: "ONE_OFF" },
+  plan: { productType: "RECURRING" },
+} satisfies Prisma.MembershipSubscriptionWhereInput;
 
 /** Add one billing period to a date (UTC-safe, clamps month overflow like 31 Jan → 28/29 Feb). */
 export function advanceByCadence(date: Date, cadence: string | null | undefined): Date {
@@ -180,13 +186,13 @@ export async function expireLapsedOneOffSubscriptions(now = new Date()): Promise
       OR: [{ autoRenew: false }, { billingCadence: "ONE_OFF" }, { plan: { productType: { in: ["DAY_PASS", "ONE_OFF", "PUNCH_CARD"] } } }],
       paidThroughDate: { lt: now },
     },
-    select: { id: true, memberId: true, paidThroughDate: true, plan: { select: { productType: true, billingCadence: true } } },
+    select: { id: true, memberId: true, paidThroughDate: true, billingCadence: true, plan: { select: { productType: true } } },
     take: 500,
   });
   const expired: string[] = [];
   const { applyAccessState, computeDesiredAccessState } = await import("@/lib/access-sync");
   for (const sub of subs) {
-    if (isRecurringCadence(sub.plan.billingCadence) && sub.plan.productType === "RECURRING") continue; // real memberships are handled by invoicing
+    if (isRecurringMembership(sub.billingCadence, sub.plan.productType)) continue; // real memberships are handled by invoicing
     await prisma.membershipSubscription.update({ where: { id: sub.id }, data: { status: "CANCELLED", cancelledAt: now, endDate: sub.paidThroughDate ?? now, autoRenew: false } });
     expired.push(sub.id);
     void audit({ action: "membership.cancel-immediate", entityType: "MembershipSubscription", entityId: sub.id, metadata: { reason: "one-off plan lapsed", paidThroughDate: sub.paidThroughDate } });

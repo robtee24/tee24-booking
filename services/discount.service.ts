@@ -386,6 +386,43 @@ export async function findRecurringDiscountsForMember(memberId: string, planId: 
   return out;
 }
 
+/**
+ * `findRecurringDiscountsForMember` for a whole list of members in two
+ * queries, for pages that price many renewals at once. Returns a lookup:
+ * `(memberId, planId) → standing discounts`. Same rules, same order.
+ */
+export async function findRecurringDiscountsForMembers(memberIds: string[]): Promise<(memberId: string, planId: string) => Discount[]> {
+  const ids = [...new Set(memberIds)];
+  if (!ids.length) return () => [];
+  const prisma = getPrisma();
+  const markers = await prisma.discountApplication.findMany({
+    where: { memberId: { in: ids }, invoiceId: null },
+    include: { discount: { include: { planRestrictions: { select: { planId: true } } } } },
+    orderBy: { appliedAt: "desc" },
+  });
+  // "First N payments" discounts run out; count how many payments each has been used on.
+  const limitedIds = [...new Set(markers.filter((m) => m.discount.scope === "RECURRING" && m.discount.recurringMonths != null).map((m) => m.discountId))];
+  const usedRows = limitedIds.length
+    ? await prisma.discountApplication.groupBy({ by: ["memberId", "discountId"], where: { memberId: { in: ids }, discountId: { in: limitedIds }, invoiceId: { not: null } }, _count: { _all: true } })
+    : [];
+  const used = new Map(usedRows.map((u) => [`${u.memberId}|${u.discountId}`, u._count._all]));
+
+  const now = new Date();
+  const byMember = new Map<string, Array<(typeof markers)[number]["discount"]>>();
+  for (const m of markers) {
+    if (!m.memberId) continue;
+    const d = m.discount;
+    const list = byMember.get(m.memberId) ?? [];
+    if (list.some((x) => x.id === d.id)) continue;
+    if (!d.active || d.scope === "ONE_TIME") continue;
+    if (d.endsAt && d.endsAt < now) continue;
+    if (d.scope === "RECURRING" && d.recurringMonths != null && (used.get(`${m.memberId}|${d.id}`) ?? 0) >= d.recurringMonths) continue;
+    list.push(d);
+    byMember.set(m.memberId, list);
+  }
+  return (memberId, planId) => (byMember.get(memberId) ?? []).filter((d) => !d.planRestrictions.length || d.planRestrictions.some((r) => r.planId === planId));
+}
+
 /** Sum of several discounts on one subtotal, each computed independently, capped at the subtotal. */
 export function stackedDiscountCents(discounts: Pick<Discount, "type" | "value">[], subtotalCents: number): number {
   const total = discounts.reduce((s, d) => s + computeDiscountCents(d, subtotalCents), 0);

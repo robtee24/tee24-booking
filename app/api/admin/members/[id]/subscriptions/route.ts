@@ -6,7 +6,7 @@ import { emitMemberEvent } from "@/lib/events";
 import { subscribeMember } from "@/services/membership.service";
 import { updateMember } from "@/services/member.service";
 import { apiError, parseDate, readJson, requireMemberApi } from "../../_shared";
-import { guestCentsFor, maxGuestsFor, membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
+import { guestCentsFor, isRecurringMembership, maxGuestsFor, membershipDisplayName, oneTimeEndDate, promoTagLabel } from "@/lib/membership-pricing";
 
 export const dynamic = "force-dynamic";
 
@@ -84,7 +84,14 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     // Admin-created subscriptions are active immediately unless the caller asks for PENDING.
     if (!comp && body.activate !== false) {
       patch.status = "ACTIVE";
-      if (sub.plan.durationDays) {
+      if (!isRecurringMembership(sub.billingCadence, sub.plan.productType)) {
+        // One-time purchase (e.g. a Gilmore day pass): good for the plan's length, never billed again.
+        const end = oneTimeEndDate(startDate, sub.plan.durationDays);
+        patch.paidThroughDate = end;
+        patch.endDate = end;
+        patch.nextInvoiceDate = null;
+        patch.autoRenew = false;
+      } else if (sub.plan.durationDays) {
         const end = new Date(startDate);
         end.setDate(end.getDate() + sub.plan.durationDays);
         patch.paidThroughDate = end;

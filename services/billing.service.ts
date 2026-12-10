@@ -38,6 +38,7 @@ import {
 } from "@/lib/square";
 import type { Invoice, Location, Prisma } from "@prisma/client";
 import { memberBaseUrl } from "@/lib/public-url";
+import { isRecurringMembership, oneTimeEndDate } from "@/lib/membership-pricing";
 
 // ---------------------------------------------------------------------------
 // Money helpers
@@ -314,7 +315,7 @@ export async function onInvoicePaid(
   let renewed = false;
   let planName: string | null = null;
   if (inv.subscriptionId && fullyPaid) {
-    const sub = await prisma.membershipSubscription.findUnique({ where: { id: inv.subscriptionId }, include: { plan: { select: { name: true } } } });
+    const sub = await prisma.membershipSubscription.findUnique({ where: { id: inv.subscriptionId }, include: { plan: { select: { name: true, productType: true, durationDays: true } } } });
     if (sub) {
       planName = sub.plan.name;
       const { advanceByCadence } = await import("./recurring-billing.service");
@@ -327,8 +328,20 @@ export async function onInvoicePaid(
       } else {
         renewed = true;
       }
-      if (!sub.paidThroughDate || sub.paidThroughDate < paidThrough) data.paidThroughDate = paidThrough;
-      if (!sub.nextInvoiceDate || sub.nextInvoiceDate <= periodStart) data.nextInvoiceDate = paidThrough;
+      if (isRecurringMembership(sub.billingCadence, sub.plan.productType)) {
+        if (!sub.paidThroughDate || sub.paidThroughDate < paidThrough) data.paidThroughDate = paidThrough;
+        if (!sub.nextInvoiceDate || sub.nextInvoiceDate <= periodStart) data.nextInvoiceDate = paidThrough;
+      } else {
+        // A one-time purchase (day pass, punch card, deposit): good for the plan's
+        // length from the day it starts, then it lapses. It is never billed again.
+        const ends = oneTimeEndDate(periodStart, sub.plan.durationDays);
+        if (!sub.paidThroughDate || sub.paidThroughDate < ends) {
+          data.paidThroughDate = ends;
+          data.endDate = ends;
+        }
+        data.nextInvoiceDate = null;
+        data.autoRenew = false;
+      }
       // A family add-on's own (prorated) invoice: it's paid by the account holder, so the
       // family member's first period ends when the holder's does.
       if (sub.familyOfSubscriptionId && sub.billedToMemberId === inv.memberId) {

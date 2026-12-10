@@ -23,7 +23,7 @@ import {
   parseDunningRetryDays,
   publicPayUrl,
 } from "./billing.service";
-import { previewNextInvoiceCents } from "./recurring-billing.service";
+import { RECURRING_MEMBERSHIP_WHERE, previewNextInvoiceCents } from "./recurring-billing.service";
 import type { Location } from "@prisma/client";
 
 export const LATE_FEE_LINE = "Late fee";
@@ -201,7 +201,7 @@ export async function sendUpcomingPaymentReminders(now = new Date()) {
   let upcoming = 0;
 
   const subs = await prisma.membershipSubscription.findMany({
-    where: { status: "ACTIVE", autoRenew: true, priceCents: { gt: 0 }, nextInvoiceDate: { gte: start, lt: end }, billedToMemberId: null },
+    where: { ...RECURRING_MEMBERSHIP_WHERE, status: "ACTIVE", autoRenew: true, priceCents: { gt: 0 }, nextInvoiceDate: { gte: start, lt: end }, billedToMemberId: null },
     include: { plan: { select: { name: true } }, location: { select: { taxRateBps: true } }, member: { select: { organizationId: true, firstName: true } } },
     take: 1000,
   });

@@ -12,6 +12,20 @@
  * period); `priceCents` already includes `guestCents`.
  */
 
+/**
+ * A membership that renews: a recurring cadence on a plan sold as a membership.
+ * Everything else — day passes (The Gilmore), punch cards, prepaid blocks,
+ * deposits — is paid for once, lasts for the plan's length and then lapses.
+ */
+export function isRecurringMembership(billingCadence: string | null | undefined, productType: string | null | undefined): boolean {
+  return String(billingCadence ?? "MONTHLY").toUpperCase() !== "ONE_OFF" && (productType ?? "RECURRING") === "RECURRING";
+}
+
+/** When a one-time purchase runs out: the plan's length from the day it starts (30 days if the plan does not say). */
+export function oneTimeEndDate(start: Date, durationDays: number | null | undefined): Date {
+  return new Date(start.getTime() + Math.max(1, durationDays ?? 30) * 86_400_000);
+}
+
 export type GuestPlanFields = {
   productType: string;
   guestAddonCents: number | null;

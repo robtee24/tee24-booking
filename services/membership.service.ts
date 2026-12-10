@@ -19,7 +19,7 @@ import { adminNotify } from "@/lib/admin-notify";
 import { emitMemberEvent } from "@/lib/events";
 import { getSquareCreds, squareCancelSubscription } from "@/lib/square";
 import type { MembershipSubscription, MembershipPlan } from "@prisma/client";
-import { earlyCancelFeeDue, guestCentsFor, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
+import { earlyCancelFeeDue, guestCentsFor, isRecurringMembership, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
 
 export type CreatePlanInput = {
   organizationId?: string | null;
@@ -105,6 +105,8 @@ export async function subscribeMember(input: SubscribeInput, actorId?: string) {
       priceCents: plan.priceCents,
       signupFeeCents: plan.signupFeeCents,
       billingCadence: plan.billingCadence,
+      // Day passes and other one-time purchases never renew.
+      autoRenew: isRecurringMembership(plan.billingCadence, plan.productType),
       squareSubscriptionId: input.squareSubscriptionId ?? null,
     },
     include: { plan: true },

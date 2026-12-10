@@ -1,7 +1,7 @@
 // Scheduled payments for the rest of the month: which days count, which
 // memberships count, and how the list is grouped. Pure logic only (no database).
 import { describe, expect, it } from "vitest";
-import { buildRenewalWhere, formatRenewalDay, groupRenewalsByDay, restOfMonthWindow, type UpcomingRenewal } from "@/services/upcoming-renewals.service";
+import { buildRenewalWhere, formatRenewalDay, groupRenewalsByDay, renewalAmountCents, restOfMonthWindow, type UpcomingRenewal } from "@/services/upcoming-renewals.service";
 
 const iso = (d: Date) => d.toISOString();
 const DEC_10 = restOfMonthWindow(new Date("2026-12-10T15:00:00Z"), "America/New_York");
@@ -59,6 +59,12 @@ describe("buildRenewalWhere", () => {
     });
   });
 
+  it("leaves out one-time purchases such as a Gilmore day pass, even if one carries a renewal date", () => {
+    for (const migrationFrozen of [true, false]) {
+      expect(buildRenewalWhere({ ...base, migrationFrozen })).toMatchObject({ billingCadence: { not: "ONE_OFF" }, plan: { productType: "RECURRING" } });
+    }
+  });
+
   it("leaves out family add-ons, which are billed on the account holder's invoice", () => {
     expect(buildRenewalWhere({ ...base, migrationFrozen: false })?.NOT).toEqual({ familyOfSubscriptionId: { not: null }, billedToMemberId: { not: null } });
   });
@@ -93,6 +99,36 @@ describe("buildRenewalWhere", () => {
     for (const filter of [{ number: "1042" }, { txn: "sq_abc" }, { last4: "4242" }, { paidFrom: new Date("2026-12-01") }, { paidTo: new Date("2026-12-31") }, { q: "12" }]) {
       expect(buildRenewalWhere({ ...base, migrationFrozen: true, filter }), JSON.stringify(filter)).toBeNull();
     }
+  });
+});
+
+describe("renewalAmountCents", () => {
+  const gymdesk = { billedHere: false, taxRateBps: 600 };
+  const console_ = { billedHere: true, taxRateBps: 600 };
+
+  it("is the list price when there is no discount", () => {
+    expect(renewalAmountCents({ priceCents: 10000, discounts: [], ...gymdesk })).toBe(10000);
+  });
+
+  it("takes standing discounts off the list price", () => {
+    // Tin Cup + Guest at list ($125) on the legacy $95 rate.
+    expect(renewalAmountCents({ priceCents: 12500, discounts: [{ type: "FIXED", value: 3000 }], ...gymdesk })).toBe(9500);
+    // 25% military / first responder rate.
+    expect(renewalAmountCents({ priceCents: 12500, discounts: [{ type: "PERCENT", value: 25 }], ...gymdesk })).toBe(9375);
+    // Stacked discounts never take a renewal below zero.
+    expect(renewalAmountCents({ priceCents: 6000, discounts: [{ type: "FIXED", value: 5000 }, { type: "PERCENT", value: 50 }], ...gymdesk })).toBe(0);
+  });
+
+  it("is nothing for a complimentary membership", () => {
+    expect(renewalAmountCents({ priceCents: 12500, discounts: [{ type: "PERCENT", value: 100 }], ...gymdesk })).toBe(0);
+    expect(renewalAmountCents({ priceCents: 12500, discounts: [{ type: "PERCENT", value: 100 }], ...console_ })).toBe(0);
+  });
+
+  it("adds sales tax and family add-ons only when the console raises the invoice", () => {
+    expect(renewalAmountCents({ priceCents: 12500, discounts: [{ type: "FIXED", value: 3000 }], familyCents: 5000, ...gymdesk })).toBe(9500);
+    // (125 + 50 family − 30) × 1.06
+    expect(renewalAmountCents({ priceCents: 12500, discounts: [{ type: "FIXED", value: 3000 }], familyCents: 5000, ...console_ })).toBe(15370);
+    expect(renewalAmountCents({ priceCents: 10000, discounts: [], ...console_ })).toBe(10600);
   });
 });
 

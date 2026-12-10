@@ -2,7 +2,8 @@ import { Suspense } from "react";
 import { getPrisma } from "@/lib/db";
 import { PageHeader } from "@/components/ui";
 import { KpiCard } from "@/components/ui/charts";
-import { AD_HOC_PLAN_DESCRIPTION, cadenceLabel, previewNextInvoiceCents } from "@/services/recurring-billing.service";
+import { AD_HOC_PLAN_DESCRIPTION, RECURRING_MEMBERSHIP_WHERE, cadenceLabel, previewNextInvoiceCents } from "@/services/recurring-billing.service";
+import { findRecurringDiscountsForMembers, stackedDiscountCents } from "@/services/discount.service";
 import { QueryTabs } from "@/components/admin/billing/QueryTabs";
 import { SquareConnectCallout } from "@/components/admin/billing/SquareConnectCallout";
 import { RecurringHeaderActions } from "@/components/admin/billing/RecurringActions";
@@ -28,9 +29,13 @@ export default async function RecurringPage({ params, searchParams }: { params: 
 
   const tab = TABS.some((t) => t.value === sp.tab) ? (sp.tab as string) : "ACTIVE";
 
+  // Memberships that renew. One-time purchases (a Gilmore day pass, a deposit) are
+  // ordinary payments: they are in Payments, not here.
+  const recurring = { ...RECURRING_MEMBERSHIP_WHERE, locationId: location.id };
+
   const [subs, counts, members, mrr] = await Promise.all([
     prisma.membershipSubscription.findMany({
-      where: { locationId: location.id, status: tab },
+      where: { ...recurring, status: tab },
       orderBy: tab === "ACTIVE" ? [{ nextInvoiceDate: "asc" }, { startDate: "desc" }] : [{ updatedAt: "desc" }],
       take: 300,
       include: {
@@ -38,9 +43,9 @@ export default async function RecurringPage({ params, searchParams }: { params: 
         plan: { select: { id: true, name: true, description: true } },
       },
     }),
-    prisma.membershipSubscription.groupBy({ by: ["status"], where: { locationId: location.id }, _count: { _all: true } }),
+    prisma.membershipSubscription.groupBy({ by: ["status"], where: recurring, _count: { _all: true } }),
     prisma.member.findMany({ where: { locationId: location.id, status: { in: ["ACTIVE", "PENDING", "FROZEN"] } }, select: { id: true, firstName: true, lastName: true, email: true }, orderBy: [{ lastName: "asc" }, { firstName: "asc" }], take: 2000 }),
-    prisma.membershipSubscription.findMany({ where: { locationId: location.id, status: { in: ["ACTIVE", "CANCEL_SCHEDULED"] } }, select: { priceCents: true, billingCadence: true } }),
+    prisma.membershipSubscription.findMany({ where: { ...recurring, status: { in: ["ACTIVE", "CANCEL_SCHEDULED"] } }, select: { memberId: true, planId: true, priceCents: true, billingCadence: true } }),
   ]);
   const countBy = Object.fromEntries(counts.map((c) => [c.status, c._count._all])) as Record<string, number>;
 
@@ -70,7 +75,9 @@ export default async function RecurringPage({ params, searchParams }: { params: 
     const u = c.toUpperCase();
     return u === "WEEKLY" ? 52 / 12 : u === "QUARTERLY" ? 1 / 3 : u === "YEARLY" || u === "ANNUAL" ? 1 / 12 : u === "ONE_OFF" ? 0 : 1;
   };
-  const mrrCents = Math.round(mrr.reduce((s, x) => s + x.priceCents * monthlyFactor(x.billingCadence), 0));
+  // What members actually pay: list price less their standing discounts (legacy rates, military, complimentary…).
+  const discountsFor = await findRecurringDiscountsForMembers(mrr.map((x) => x.memberId));
+  const mrrCents = Math.round(mrr.reduce((s, x) => s + (x.priceCents - stackedDiscountCents(discountsFor(x.memberId, x.planId), x.priceCents)) * monthlyFactor(x.billingCadence), 0));
   const square = await squareStatusPayload(location.id);
   const squareConfigured = square.configured;
   const in30Days = new Date();
@@ -87,7 +94,7 @@ export default async function RecurringPage({ params, searchParams }: { params: 
       <SquareConnectCallout status={square} slug={slug} />
 
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-        <KpiCard label="Monthly recurring revenue" value={`$${(mrrCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} hint="normalised to monthly" />
+        <KpiCard label="Monthly recurring revenue" value={`$${(mrrCents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} hint="per month, after discounts" />
         <KpiCard label="Active subscriptions" value={(countBy.ACTIVE ?? 0) + (countBy.CANCEL_SCHEDULED ?? 0)} hint={countBy.CANCEL_SCHEDULED ? `${countBy.CANCEL_SCHEDULED} cancelling` : undefined} />
         <KpiCard label="Due in next 30 days" value={next30.length} hint={`$${(next30.reduce((s, r) => s + r.nextAmountCents, 0) / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`} />
       </div>

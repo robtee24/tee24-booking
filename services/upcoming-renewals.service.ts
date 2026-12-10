@@ -11,8 +11,9 @@
 import type { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
 import { isMigrationFrozen } from "@/lib/migration-freeze";
-import { memberIdsMatchingPhone, parseInvoiceSearch } from "@/services/billing.service";
-import { previewNextInvoiceCents } from "@/services/recurring-billing.service";
+import { computeInvoiceMath, memberIdsMatchingPhone, parseInvoiceSearch } from "@/services/billing.service";
+import { findRecurringDiscountsForMembers, stackedDiscountCents } from "@/services/discount.service";
+import { RECURRING_MEMBERSHIP_WHERE } from "@/services/recurring-billing.service";
 
 export type UpcomingRenewal = {
   subscriptionId: string;
@@ -77,7 +78,9 @@ export function restOfMonthWindow(now: Date, timeZone: string): RenewalWindow {
  *
  * Mirrors the billing engine: only ACTIVE memberships renew (frozen, comp and
  * cancelling ones do not), free ones are skipped, and family add-ons ride on
- * the account holder's invoice. While GymDesk still collects the dues
+ * the account holder's invoice. One-time purchases — a Gilmore day pass, a
+ * deposit — never renew, so they are never listed, whatever dates they carry.
+ * While GymDesk still collects the dues
  * (`migrationFrozen`) every active membership counts, because imported
  * memberships are deliberately marked not to auto-renew here so the console
  * never double-charges them.
@@ -111,6 +114,7 @@ export function buildRenewalWhere(
   else if (search.number != null || search.last4) return null;
 
   return {
+    ...RECURRING_MEMBERSHIP_WHERE,
     locationId: input.locationId,
     status: "ACTIVE",
     priceCents: { gt: 0 },
@@ -120,6 +124,27 @@ export function buildRenewalWhere(
     ...(f.memberId ? { memberId: f.memberId } : {}),
     member: { AND: member },
   };
+}
+
+/**
+ * What one renewal will come to.
+ *
+ * `priceCents` is the list price (plan plus guest add-on); the member's standing
+ * discounts (military, legacy rate, complimentary…) come off it, exactly as
+ * they do when the invoice is raised. Sales tax and family add-ons are only
+ * added for memberships the console bills itself: GymDesk charges the
+ * discounted price with no tax on top.
+ */
+export function renewalAmountCents(input: {
+  priceCents: number;
+  discounts: Array<{ type: string; value: number }>;
+  familyCents?: number;
+  billedHere: boolean;
+  taxRateBps: number;
+}): number {
+  const discountCents = stackedDiscountCents(input.discounts, input.priceCents);
+  const subtotalCents = input.priceCents + (input.billedHere ? input.familyCents ?? 0 : 0);
+  return computeInvoiceMath({ subtotalCents, discountCents, taxRateBps: input.billedHere ? input.taxRateBps : 0 }).totalCents;
 }
 
 export async function listUpcomingRenewals(input: {
@@ -135,7 +160,8 @@ export async function listUpcomingRenewals(input: {
   const where = buildRenewalWhere({ locationId: input.locationId, window, migrationFrozen, filter: input.filter }, phoneDigits ? await memberIdsMatchingPhone(phoneDigits) : []);
   if (!where) return { window, rows: [], totalCents: 0, migrationFrozen };
 
-  const subs = await getPrisma().membershipSubscription.findMany({
+  const prisma = getPrisma();
+  const subs = await prisma.membershipSubscription.findMany({
     where,
     orderBy: [{ nextInvoiceDate: "asc" }, { id: "asc" }],
     take: 5000,
@@ -151,34 +177,52 @@ export async function listUpcomingRenewals(input: {
     },
   });
 
-  const rows = await Promise.all(
-    subs.map(async (s): Promise<UpcomingRenewal> => {
-      // A membership the console bills gets tax, discounts and family add-ons
-      // applied when its invoice is raised. One GymDesk bills is charged its
-      // plain price there.
-      const amountCents = s.autoRenew
-        ? await previewNextInvoiceCents({ id: s.id, memberId: s.memberId, planId: s.planId, priceCents: s.priceCents, locationTaxRateBps: input.taxRateBps }).catch(() => s.priceCents)
-        : s.priceCents;
-      return {
-        subscriptionId: s.id,
-        memberId: s.memberId,
-        memberName: `${s.member.firstName} ${s.member.lastName}`.trim(),
-        planName: s.plan.name,
-        date: ymd(s.nextInvoiceDate as Date),
-        amountCents,
-        billedHere: s.autoRenew,
-      };
-    }),
-  );
+  // Priced in bulk (a handful of queries however long the list is).
+  const billedHereIds = subs.filter((s) => s.autoRenew).map((s) => s.id);
+  const [discountsFor, familyRows] = await Promise.all([
+    findRecurringDiscountsForMembers(subs.map((s) => s.memberId)),
+    billedHereIds.length
+      ? prisma.membershipSubscription.findMany({
+          where: { familyOfSubscriptionId: { in: billedHereIds }, status: { in: ["ACTIVE", "CANCEL_SCHEDULED"] } },
+          select: { familyOfSubscriptionId: true, billedToMemberId: true, priceCents: true },
+        })
+      : Promise.resolve([]),
+  ]);
+  const payerOf = new Map(subs.map((s) => [s.id, s.memberId]));
+  const familyCents = new Map<string, number>();
+  for (const f of familyRows) {
+    const primaryId = f.familyOfSubscriptionId as string;
+    if (f.billedToMemberId !== payerOf.get(primaryId)) continue;
+    familyCents.set(primaryId, (familyCents.get(primaryId) ?? 0) + f.priceCents);
+  }
+
+  const rows: UpcomingRenewal[] = [];
+  for (const s of subs) {
+    const amountCents = renewalAmountCents({
+      priceCents: s.priceCents,
+      discounts: discountsFor(s.memberId, s.planId),
+      familyCents: familyCents.get(s.id),
+      billedHere: s.autoRenew,
+      taxRateBps: input.taxRateBps,
+    });
+    // Fully discounted (complimentary) memberships renew without a payment.
+    if (amountCents <= 0) continue;
+    rows.push({
+      subscriptionId: s.id,
+      memberId: s.memberId,
+      memberName: `${s.member.firstName} ${s.member.lastName}`.trim(),
+      planName: s.plan.name,
+      date: ymd(s.nextInvoiceDate as Date),
+      amountCents,
+      billedHere: s.autoRenew,
+    });
+  }
   return { window, rows, totalCents: rows.reduce((sum, r) => sum + r.amountCents, 0), migrationFrozen };
 }
 
-/** How many renewals are still to come this month (same rules as the list, without pricing each one). */
+/** How many renewals are still to come this month (same rules as the list). */
 export async function countUpcomingRenewals(input: { locationId: string; timeZone: string; now?: Date; filter?: RenewalFilter }): Promise<number> {
-  const window = restOfMonthWindow(input.now ?? new Date(), input.timeZone);
-  const { phoneDigits } = parseInvoiceSearch(input.filter?.q);
-  const where = buildRenewalWhere({ locationId: input.locationId, window, migrationFrozen: isMigrationFrozen(), filter: input.filter }, phoneDigits ? await memberIdsMatchingPhone(phoneDigits) : []);
-  return where ? getPrisma().membershipSubscription.count({ where }) : 0;
+  return (await listUpcomingRenewals({ ...input, taxRateBps: 0 })).rows.length;
 }
 
 /** Renewals bucketed by day, in date order, with each day's total. */
