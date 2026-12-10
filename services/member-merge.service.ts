@@ -112,6 +112,7 @@ export async function mergeMembers(opts: {
       bump("invoices", (await tx.invoice.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } })).count);
       bump("charges", (await tx.charge.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } })).count);
       bump("visits", (await tx.visit.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } })).count);
+      await tx.doorUnlock.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } });
       bump("subscriptions", (await tx.membershipSubscription.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } })).count);
       bump("documents", (await tx.documentAssignment.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } })).count);
       await tx.signatureEvent.updateMany({ where: { memberId: loserId }, data: { memberId: survivor.id } });
