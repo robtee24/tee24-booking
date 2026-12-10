@@ -124,7 +124,9 @@ export async function getBookingAccess(memberId: string, forDate: Date = new Dat
   const options: PurchaseOption[] = [];
   if (openInvoice?.payToken) options.push({ kind: "invoice", id: openInvoice.id, totalCents: openInvoice.totalCents, dueDate: openInvoice.dueDate.toISOString(), url: memberUrl(`/pay/${openInvoice.payToken}`) });
 
-  const formFor = (planId: string) => forms.find((f) => f.locationId === locId && ((f.allowedPlanIds as string[] | null) ?? []).includes(planId)) ?? forms.find((f) => ((f.allowedPlanIds as string[] | null) ?? []).includes(planId)) ?? forms.find((f) => !((f.allowedPlanIds as string[] | null) ?? []).length) ?? forms[0];
+  // Only plans an active signup form actually sells; plans kept on the books but off the forms
+  // (e.g. the PGA membership, waiting-list deposit) are not offered here.
+  const formFor = (planId: string) => forms.find((f) => f.locationId === locId && ((f.allowedPlanIds as string[] | null) ?? []).includes(planId)) ?? forms.find((f) => ((f.allowedPlanIds as string[] | null) ?? []).includes(planId));
   for (const p of plans) {
     if (p.allowedLocations && locId && !p.allowedLocations.split(",").map((x) => x.trim()).includes(locId)) continue;
     if (p.productType === "DAY_PASS") continue; // offered once below via the day-pass page
