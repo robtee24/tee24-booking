@@ -20,7 +20,9 @@ export function InvoiceFilters({ slug, memberName }: { slug: string; memberName?
   const [open, setOpen] = React.useState(false);
   const [draft, setDraft] = React.useState<Record<string, string>>(() => Object.fromEntries(INVOICE_FILTER_KEYS.map((k) => [k, sp.get(k) ?? ""])));
 
-  const activeCount = INVOICE_FILTER_KEYS.filter((k) => k !== "memberId" && sp.get(k)).length;
+  // The search box is always visible, so it is not counted as one of the hidden "Filters".
+  const activeCount = INVOICE_FILTER_KEYS.filter((k) => k !== "memberId" && k !== "q" && sp.get(k)).length;
+  const searched = sp.get("q") ?? "";
 
   function apply(next: Record<string, string>) {
     const params = new URLSearchParams(sp.toString());
@@ -28,6 +30,7 @@ export function InvoiceFilters({ slug, memberName }: { slug: string; memberName?
       if (next[k]) params.set(k, next[k]);
       else params.delete(k);
     }
+    params.delete("page"); // a new search starts on its first page
     router.push(`${pathname}?${params.toString()}`);
     setOpen(false);
   }
@@ -41,6 +44,7 @@ export function InvoiceFilters({ slug, memberName }: { slug: string; memberName?
   const csvParams = new URLSearchParams(sp.toString());
   csvParams.set("locationSlug", slug);
   csvParams.set("format", "csv");
+  csvParams.delete("page"); // the export is the whole filtered list, not one page
   if (!csvParams.get("tab")) csvParams.set("tab", "ALL");
 
   return (
@@ -54,12 +58,26 @@ export function InvoiceFilters({ slug, memberName }: { slug: string; memberName?
           }}
         >
           <Input
-            placeholder="Search member name or email…"
+            placeholder="Search by name, phone number, card last 4, or email…"
+            aria-label="Search transactions"
             value={draft.q}
             onChange={(e) => setDraft((d) => ({ ...d, q: e.target.value }))}
             className="min-w-0 flex-1"
           />
           <Button type="submit" variant="secondary">Search</Button>
+          {searched && (
+            <Button
+              type="button"
+              variant="ghost"
+              iconLeft={<X className="h-3.5 w-3.5" />}
+              onClick={() => {
+                setDraft((d) => ({ ...d, q: "" }));
+                apply({ ...draft, q: "" });
+              }}
+            >
+              Clear
+            </Button>
+          )}
         </form>
         <Button variant={activeCount ? "primary" : "secondary"} iconLeft={<Filter className="h-4 w-4" />} onClick={() => setOpen((o) => !o)}>
           Filters{activeCount ? ` (${activeCount})` : ""}

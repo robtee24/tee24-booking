@@ -12,6 +12,15 @@ import { ArrowLeft } from "lucide-react";
 
 export const dynamic = "force-dynamic";
 
+/** Where the money for a charge was actually taken — decides how a refund can be returned. */
+function paymentSource(c: { squarePaymentId: string | null; idempotencyKey: string | null }): "square" | "gymdesk" | "offline" {
+  if (c.squarePaymentId) return "square";
+  return c.idempotencyKey?.startsWith("gymdesk-pay:") ? "gymdesk" : "offline";
+}
+
+/** Refunds that count against a charge: everything Square (or staff) hasn't rejected. Imported GymDesk refunds are "SUCCEEDED", offline ones "MANUAL". */
+const refundCounts = (r: { status: string }) => r.status !== "REJECTED" && r.status !== "FAILED";
+
 export default async function InvoiceDetailPage({ params }: { params: Promise<{ slug: string; id: string }> }) {
   const { slug, id } = await params;
   const prisma = getPrisma();
@@ -48,7 +57,7 @@ export default async function InvoiceDetailPage({ params }: { params: Promise<{ 
     events.push({
       at: c.createdAt,
       title: c.status === "SUCCEEDED" || c.status === "REFUNDED" || c.status === "PARTIALLY_REFUNDED" ? `Payment of ${fmt(c.amountCents, location.currency)} succeeded` : c.status === "FAILED" ? `Payment attempt #${c.attempt} failed` : `Payment ${c.status.toLowerCase()}`,
-      detail: [c.paymentMethod ? `${c.paymentMethod.brand} •••• ${c.paymentMethod.last4}` : c.squarePaymentId ? "Card" : c.idempotencyKey?.startsWith("manual_") ? "Offline payment" : null, c.failureReason, c.squarePaymentId].filter(Boolean).join(" · ") || undefined,
+      detail: [c.paymentMethod ? `${c.paymentMethod.brand} •••• ${c.paymentMethod.last4}` : c.squarePaymentId ? "Card" : paymentSource(c) === "gymdesk" ? "Paid in GymDesk" : c.idempotencyKey?.startsWith("manual_") ? "Offline payment" : null, c.failureReason, c.squarePaymentId].filter(Boolean).join(" · ") || undefined,
       tone: c.status === "FAILED" ? "bad" : "ok",
     });
     for (const r of c.refunds) events.push({ at: r.createdAt, title: `Refund of ${fmt(r.amountCents, location.currency)} ${r.status.toLowerCase()}`, detail: r.reason ?? undefined, tone: "muted" });
@@ -94,7 +103,7 @@ export default async function InvoiceDetailPage({ params }: { params: Promise<{ 
               memberEmail: invoice.member.email,
             }}
             paymentMethods={paymentMethods.map((p) => ({ id: p.id, brand: p.brand, last4: p.last4, expMonth: p.expMonth, expYear: p.expYear, isDefault: p.isDefault, status: p.status }))}
-            charges={invoice.charges.map((c) => ({ id: c.id, status: c.status, amountCents: c.amountCents, refundedCents: c.refunds.filter((r) => r.status === "COMPLETED").reduce((s, r) => s + r.amountCents, 0), squarePaymentId: c.squarePaymentId }))}
+            charges={invoice.charges.map((c) => ({ id: c.id, status: c.status, amountCents: c.amountCents, refundedCents: c.refunds.filter(refundCounts).reduce((s, r) => s + r.amountCents, 0), squarePaymentId: c.squarePaymentId, source: paymentSource(c) }))}
             creditBalanceCents={creditBalanceCents}
             currency={location.currency}
             square={square}
@@ -147,7 +156,7 @@ export default async function InvoiceDetailPage({ params }: { params: Promise<{ 
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <StatusBadge status={c.status} size="sm" />
-                          <span className="text-apple-text">{c.paymentMethod ? `${c.paymentMethod.brand} •••• ${c.paymentMethod.last4}` : c.squarePaymentId ? "Card" : "Offline payment"}</span>
+                          <span className="text-apple-text">{c.paymentMethod ? `${c.paymentMethod.brand} •••• ${c.paymentMethod.last4}` : c.squarePaymentId ? "Card" : paymentSource(c) === "gymdesk" ? "Paid in GymDesk" : "Offline payment"}</span>
                         </div>
                         <div className="mt-0.5 truncate text-apple-xs text-apple-text-tertiary">
                           {c.createdAt.toLocaleString()} · attempt {c.attempt}{c.squarePaymentId ? ` · ${c.squarePaymentId}` : ""}{c.failureReason ? ` · ${c.failureReason}` : ""}

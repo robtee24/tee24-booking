@@ -1,10 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { timingSafeEqual } from "crypto";
 import { getPrisma } from "@/lib/db";
+import { clearOpenInvoicesOnCancel } from "@/services/billing.service";
 
 export const dynamic = "force-dynamic";
 
 const VALID_STATUSES = ["ACTIVE", "CANCELLED", "FROZEN", "VISITOR"];
+
+/**
+ * GymDesk says these members cancelled. We do not collect from cancelled
+ * members, so void whatever they still owe here. Never fails the webhook.
+ */
+async function clearInvoicesForCancelled(memberIds: string[]) {
+  for (const memberId of memberIds) {
+    await clearOpenInvoicesOnCancel({ memberId, reason: "Member cancelled in GymDesk" }).catch((e) => console.warn("[Gymdesk webhook] could not clear invoices for cancelled member", memberId, e));
+  }
+}
 
 function secretEquals(provided: string | null, expected: string): boolean {
   if (!provided) return false;
@@ -141,13 +152,11 @@ async function handleNewMember(body: any, locationSlug: string, statusOverride: 
     ? statusOverride.toUpperCase()
     : "ACTIVE";
 
+  const emailKey = { locationId_email: { locationId: location.id, email: fields.email.toLowerCase().trim() } };
+  const previous = memberStatus === "CANCELLED" ? await getPrisma().member.findUnique({ where: emailKey, select: { status: true } }) : null;
+
   const member = await getPrisma().member.upsert({
-    where: {
-      locationId_email: {
-        locationId: location.id,
-        email: fields.email.toLowerCase().trim(),
-      },
-    },
+    where: emailKey,
     update: {
       firstName: fields.firstName || undefined,
       lastName: fields.lastName || undefined,
@@ -187,6 +196,8 @@ async function handleNewMember(body: any, locationSlug: string, statusOverride: 
       source: "WEBHOOK",
     },
   });
+  // Only on the change to cancelled, so a repeated webhook never voids something raised since.
+  if (memberStatus === "CANCELLED" && previous && previous.status !== "CANCELLED") await clearInvoicesForCancelled([member.id]);
 
   return NextResponse.json({ ok: true, memberId: member.id });
 }
@@ -239,10 +250,15 @@ async function handleStatusChange(body: any, locationSlug: string, statusOverrid
   if (fields.loginLink) data.loginLink = fields.loginLink;
   if (fields.gymDeskId) data.gymDeskId = fields.gymDeskId;
 
+  // Members this webhook is about to move to cancelled (not ones already cancelled:
+  // a repeated webhook must never void something raised since).
+  const newlyCancelled = upperStatus === "CANCELLED" ? await getPrisma().member.findMany({ where: { ...where, status: { not: "CANCELLED" } }, select: { id: true } }) : [];
+
   const updated = await getPrisma().member.updateMany({
     where,
     data,
   });
+  await clearInvoicesForCancelled(newlyCancelled.map((m) => m.id));
 
   return NextResponse.json({ ok: true, updated: updated.count });
 }

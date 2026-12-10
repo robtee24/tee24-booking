@@ -490,6 +490,7 @@ function BulkCancelModal({ count, busy, onClose, onSubmit }: { count: number; bu
         <Input label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} />
         <Checkbox label="Cancel immediately (otherwise at end of paid period)" checked={immediate} onChange={setImmediate} />
         <Badge tone="warn">Members with no active membership are skipped.</Badge>
+        <p className="text-apple-xs text-apple-text-secondary">Unpaid invoices on these members are cleared. Nothing further is collected from a member who cancels.</p>
       </div>
     </Modal>
   );

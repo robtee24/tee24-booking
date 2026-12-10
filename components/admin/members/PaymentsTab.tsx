@@ -3,20 +3,22 @@
 import React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ChevronDown, ChevronUp, CreditCard, Plus, Receipt, Undo2, Wallet } from "lucide-react";
+import { ChevronDown, ChevronUp, CreditCard, Plus, Receipt, Trash2, Undo2, Wallet } from "lucide-react";
+import { CardForm } from "@/components/payments/CardForm";
+import type { SquarePublicConfig } from "@/lib/square";
 import { adminRoutes } from "@/lib/admin/routes";
 import { Badge, Button, Card, CardHeader, EmptyState, Input, Modal, Money, Select, StatusBadge, Textarea, useToast } from "@/components/ui";
 import { Checkbox, ErrorBanner, LoadingRows, api, errMsg, fmtDate, fmtDateTime, todayInput } from "./shared";
 
 type Refund = { id: string; amountCents: number; status: string; reason: string | null; createdAt: string };
-type Charge = { id: string; status: string; amountCents: number; squarePaymentId: string | null; failureReason: string | null; createdAt: string; refunds: Refund[] };
+type Charge = { id: string; status: string; amountCents: number; squarePaymentId: string | null; idempotencyKey?: string | null; failureReason: string | null; createdAt: string; refunds: Refund[] };
 type Line = { id: string; description: string; quantity: number; unitCents: number; totalCents: number };
 type Invoice = {
   id: string; number: number; status: string; dueDate: string; paidAt: string | null; description: string | null;
   subtotalCents: number; discountCents: number; taxCents: number; refundedCents: number; totalCents: number; adminNotes: string | null; lastFailureReason: string | null; payToken: string | null;
   lineItems: Line[]; charges: Charge[]; subscription: { id: string; plan: { name: string } } | null;
 };
-type PM = { id: string; brand: string | null; last4: string | null; expMonth: number | null; expYear: number | null; isDefault: boolean; status: string; source: string };
+type PM = { id: string; brand: string | null; last4: string | null; expMonth: number | null; expYear: number | null; isDefault: boolean; status: string; source: string; squareCardId?: string | null };
 type Credit = { id: string; type: string; amountCents: number; reason: string | null; createdAt: string };
 type Data = { invoices: Invoice[]; creditBalanceCents: number; credits: Credit[]; paymentMethods: PM[]; summary: { outstandingCents: number; overdueCents: number; counts: Record<string, number> }; taxRateBps: number };
 
@@ -30,7 +32,7 @@ const FILTERS = [
   { value: "CANCELLED", label: "Cancelled" },
 ];
 
-type ModalKind = null | { kind: "charge" } | { kind: "credit" } | { kind: "markPaid"; inv: Invoice } | { kind: "cancel"; inv: Invoice } | { kind: "refund"; charge: Charge; inv: Invoice };
+type ModalKind = null | { kind: "charge" } | { kind: "credit" } | { kind: "addCard" } | { kind: "removeCard"; pm: PM } | { kind: "markPaid"; inv: Invoice } | { kind: "cancel"; inv: Invoice } | { kind: "refund"; charge: Charge; inv: Invoice };
 
 export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string }) {
   const { toast } = useToast();
@@ -99,20 +101,32 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
       </div>
 
       <Card>
-        <CardHeader title="Cards on file" subtitle="Members add cards from the portal; staff can pick which is default." />
+        <CardHeader
+          title="Cards on file"
+          subtitle="The default card is the one charged for the membership and invoices. Add a card to replace it, or pick another card as the default."
+          action={<Button size="sm" variant="secondary" iconLeft={<Plus className="h-4 w-4" />} onClick={() => setModal({ kind: "addCard" })}>Add card</Button>}
+        />
         {data.paymentMethods.length === 0 ? (
-          <p className="mt-3 text-apple-sm text-apple-text-tertiary">No card on file. Send the member an account access link so they can add one.</p>
+          <p className="mt-3 text-apple-sm text-apple-text-tertiary">No card on file. Add one here, or send the member an account access link so they can add their own.</p>
         ) : (
           <ul className="mt-3 divide-y divide-apple-divider">
             {data.paymentMethods.map((pm) => (
-              <li key={pm.id} className="flex items-center justify-between gap-3 py-2 text-apple-sm">
-                <div className="flex items-center gap-2">
-                  <CreditCard className="h-4 w-4 text-apple-text-tertiary" />
+              <li key={pm.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2 text-apple-sm">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <CreditCard className="h-4 w-4 shrink-0 text-apple-text-tertiary" />
                   <span className="text-apple-text">{pm.brand ?? pm.source} •••• {pm.last4}</span>
                   {pm.expMonth && pm.expYear && <span className="text-apple-xs text-apple-text-tertiary">exp {String(pm.expMonth).padStart(2, "0")}/{String(pm.expYear).slice(-2)}</span>}
                   {pm.status !== "ACTIVE" && <StatusBadge status={pm.status} size="sm" />}
+                  {pm.squareCardId === null && (
+                    <span className="text-apple-xs text-apple-text-tertiary" title="This card came over from GymDesk as a record only (brand and last 4). The console has no way to charge it; add the card here to charge it.">
+                      Record only · can&apos;t be charged here
+                    </span>
+                  )}
                 </div>
-                {pm.isDefault ? <Badge tone="info" size="sm">Default</Badge> : <Button size="sm" variant="ghost" onClick={() => void setDefaultPm(pm.id)} disabled={busy}>Make default</Button>}
+                <div className="flex shrink-0 items-center gap-1">
+                  {pm.isDefault ? <Badge tone="info" size="sm">Default</Badge> : <Button size="sm" variant="ghost" onClick={() => void setDefaultPm(pm.id)} disabled={busy}>Make default</Button>}
+                  <Button size="sm" variant="ghost" iconLeft={<Trash2 className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "removeCard", pm })} disabled={busy} aria-label={`Remove card ending ${pm.last4 ?? ""}`}>Remove</Button>
+                </div>
               </li>
             ))}
           </ul>
@@ -238,6 +252,23 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
 
       {modal?.kind === "charge" && <ChargeModal taxRateBps={data.taxRateBps} hasCard={data.paymentMethods.some((p) => p.status === "ACTIVE")} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/invoices`, { method: "POST", json: b }), b.chargeNow ? "Charged" : "Invoice created")} />}
       {modal?.kind === "credit" && <CreditModal busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/credits`, { method: "POST", json: b }), "Credit added")} />}
+      {modal?.kind === "addCard" && (
+        <AddCardModal
+          memberId={memberId}
+          hasOtherCards={data.paymentMethods.length > 0}
+          overdueCents={data.summary.overdueCents}
+          onClose={() => setModal(null)}
+          onAdded={(collecting) => {
+            toast({ tone: "success", title: "Card added", description: collecting ? "The overdue balance is being charged to it now." : undefined });
+            setModal(null);
+            load();
+            router.refresh();
+          }}
+        />
+      )}
+      {modal?.kind === "removeCard" && (
+        <RemoveCardModal pm={modal.pm} otherCards={data.paymentMethods.length - 1} busy={busy} onClose={() => setModal(null)} onSubmit={() => run(() => api(`/api/admin/payment-methods?id=${encodeURIComponent(modal.pm.id)}`, { method: "DELETE" }), "Card removed")} />
+      )}
       {modal?.kind === "markPaid" && <MarkPaidModal inv={modal.inv} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/invoices/${modal.inv.id}`, { method: "POST", json: { action: "mark-paid", ...b } }), "Invoice marked paid")} />}
       {modal?.kind === "cancel" && <CancelInvoiceModal inv={modal.inv} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/invoices/${modal.inv.id}`, { method: "POST", json: { action: "cancel", ...b } }), "Invoice cancelled")} />}
       {modal?.kind === "refund" && <RefundModal charge={modal.charge} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/refunds`, { method: "POST", json: { chargeId: modal.charge.id, ...b } }), "Refund issued")} />}
@@ -251,6 +282,77 @@ function Footer({ onClose, onSubmit, busy, label, danger, disabled }: { onClose:
       <Button variant="secondary" onClick={onClose} disabled={busy}>Cancel</Button>
       <Button variant={danger ? "danger" : "primary"} onClick={onSubmit} loading={busy} disabled={disabled}>{label}</Button>
     </div>
+  );
+}
+
+/**
+ * Staff key in a card for the member. It is stored with Square (never here) and,
+ * by default, becomes the card the member is billed on.
+ */
+function AddCardModal({ memberId, hasOtherCards, overdueCents, onClose, onAdded }: { memberId: string; hasOtherCards: boolean; overdueCents: number; onClose: () => void; onAdded: (collecting: boolean) => void }) {
+  const [square, setSquare] = React.useState<SquarePublicConfig | null>(null);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [makeDefault, setMakeDefault] = React.useState(true);
+  const [collect, setCollect] = React.useState(false);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    api<{ square: SquarePublicConfig }>(`/api/admin/payment-methods?memberId=${encodeURIComponent(memberId)}`)
+      .then((r) => { if (!cancelled) setSquare(r.square); })
+      .catch((e) => { if (!cancelled) setLoadError(errMsg(e)); });
+    return () => { cancelled = true; };
+  }, [memberId]);
+
+  const willBeDefault = makeDefault || !hasOtherCards;
+  const collecting = willBeDefault && collect && overdueCents > 0;
+
+  return (
+    <Modal open onClose={onClose} title="Add a card" description="Enter the member's card. It is stored securely with Square and can be charged for their membership and invoices.">
+      {loadError ? (
+        <ErrorBanner message={loadError} />
+      ) : !square ? (
+        <LoadingRows n={2} />
+      ) : !square.configured || !square.applicationId ? (
+        <p className="rounded-apple-sm bg-apple-fill-secondary p-3 text-apple-sm text-apple-text-secondary">
+          Square isn&apos;t connected for this location yet, so cards can&apos;t be stored. Connect it under Billing → Settings.
+        </p>
+      ) : (
+        <CardForm
+          square={square}
+          intent="STORE"
+          skipVerification
+          buttonLabel="Save card"
+          onToken={async ({ sourceId, verificationToken }) => {
+            await api("/api/admin/payment-methods", { method: "POST", json: { memberId, sourceId, verificationToken, setDefault: willBeDefault, collectOverdue: collecting } });
+            onAdded(collecting);
+          }}
+        >
+          <div className="space-y-2">
+            {hasOtherCards ? (
+              <Checkbox label="Make this the default card" hint="The default card is charged for the membership and invoices." checked={makeDefault} onChange={setMakeDefault} />
+            ) : (
+              <p className="text-apple-xs text-apple-text-tertiary">This will be the member&apos;s default card.</p>
+            )}
+            {overdueCents > 0 && willBeDefault && (
+              <Checkbox label={<>Charge the overdue balance (<Money cents={overdueCents} />) to this card now</>} hint="Leave unticked to save the card without charging anything." checked={collect} onChange={setCollect} />
+            )}
+          </div>
+        </CardForm>
+      )}
+    </Modal>
+  );
+}
+
+function RemoveCardModal({ pm, otherCards, busy, onClose, onSubmit }: { pm: PM; otherCards: number; busy: boolean; onClose: () => void; onSubmit: () => void }) {
+  const consequence = !pm.isDefault
+    ? "The member's default card stays as it is."
+    : otherCards > 0
+      ? "This is the default card. Their most recently added card becomes the default."
+      : "This is their only card. Nothing can be charged until a card is added.";
+  return (
+    <Modal open onClose={onClose} title={`Remove ${pm.brand ?? "card"} •••• ${pm.last4 ?? ""}?`} description={consequence} footer={<Footer danger onClose={onClose} busy={busy} label="Remove card" onSubmit={onSubmit} />}>
+      <p className="text-apple-sm text-apple-text-secondary">The card is removed from the member&apos;s account. Past payments made with it stay on their record.</p>
+    </Modal>
   );
 }
 
@@ -354,8 +456,14 @@ function RefundModal({ charge, busy, onClose, onSubmit }: { charge: Charge; busy
   const [reason, setReason] = React.useState("");
   const [asCredit, setAsCredit] = React.useState(!charge.squarePaymentId);
   const cents = Math.round(Number(amount || 0) * 100);
+  const fromGymDesk = !charge.squarePaymentId && Boolean(charge.idempotencyKey?.startsWith("gymdesk-pay:"));
+  const description = charge.squarePaymentId
+    ? "Refunds go back to the original card unless issued as credit."
+    : fromGymDesk
+      ? "This payment was taken in GymDesk, so it can't be sent back to the card from here. Issue account credit here, or refund the card in GymDesk."
+      : "This was a manual payment — it can only be refunded as account credit.";
   return (
-    <Modal open onClose={onClose} title="Refund" description={charge.squarePaymentId ? "Refunds go back to the original card unless issued as credit." : "This was a manual payment — it can only be refunded as account credit."} footer={<Footer onClose={onClose} busy={busy} label={asCredit ? "Issue credit" : "Refund to card"} disabled={cents <= 0 || cents > max} onSubmit={() => onSubmit({ amount, reason: reason || undefined, asCredit })} />}>
+    <Modal open onClose={onClose} title="Refund" description={description} footer={<Footer onClose={onClose} busy={busy} label={asCredit ? "Issue credit" : "Refund to card"} disabled={cents <= 0 || cents > max} onSubmit={() => onSubmit({ amount, reason: reason || undefined, asCredit })} />}>
       <div className="space-y-3">
         <Input label={`Amount ($) — up to ${(max / 100).toFixed(2)}`} type="number" min={0} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} />
         <Input label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} />

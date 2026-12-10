@@ -763,7 +763,7 @@ export async function markInvoicePaidManually(input: {
   return charge;
 }
 
-export async function writeOffInvoice(invoiceId: string, opts: { reason?: string; actorId?: string }) {
+export async function writeOffInvoice(invoiceId: string, opts: { reason?: string; actorId?: string; /** The caller recomputes door access once itself (batch write-offs). */ skipAccessSync?: boolean }) {
   const prisma = getPrisma();
   const inv = await loadInvoiceWithMember(invoiceId);
   if ((PAID_STATUSES as readonly string[]).includes(inv.status)) throw new Error("Paid invoices cannot be written off — refund instead");
@@ -785,9 +785,73 @@ export async function writeOffInvoice(invoiceId: string, opts: { reason?: string
     after: { status: "CANCELLED" },
     metadata: { reason: opts.reason },
   });
-  const desired = await computeDesiredAccessState(inv.memberId);
-  void applyAccessState(inv.memberId, desired);
+  if (!opts.skipAccessSync) {
+    const desired = await computeDesiredAccessState(inv.memberId);
+    void applyAccessState(inv.memberId, desired);
+  }
   return after;
+}
+
+// ---------------------------------------------------------------------------
+// Cancelled members owe nothing further
+// ---------------------------------------------------------------------------
+
+/**
+ * Fees raised because the member cancelled (the promotional early-cancellation
+ * fee, or a cancellation fee staff added while cancelling). They are charged for
+ * leaving, so cancelling does not clear them.
+ */
+export const EARLY_CANCEL_FEE_PREFIX = "Early cancellation — ";
+export const CANCELLATION_FEE_PREFIX = "Cancellation fee — ";
+
+export type ClearedInvoices = { count: number; totalCents: number; invoiceIds: string[] };
+
+function openInvoicesToClearWhere(scope: { memberId: string; subscriptionId?: string | null }): Prisma.InvoiceWhereInput {
+  return {
+    memberId: scope.memberId,
+    ...(scope.subscriptionId ? { subscriptionId: scope.subscriptionId } : {}),
+    status: { in: [...OPEN_STATUSES] },
+    // `description` is nullable, and NOT(startsWith) alone would drop the null rows.
+    OR: [{ description: null }, { NOT: [{ description: { startsWith: EARLY_CANCEL_FEE_PREFIX } }, { description: { startsWith: CANCELLATION_FEE_PREFIX } }] }],
+  };
+}
+
+/** What `clearOpenInvoicesOnCancel` would void, without changing anything. */
+export async function previewOpenInvoicesToClear(scope: { memberId: string; subscriptionId?: string | null }): Promise<{ count: number; totalCents: number }> {
+  const rows = await getPrisma().invoice.findMany({ where: openInvoicesToClearWhere(scope), select: { totalCents: true, refundedCents: true } });
+  return { count: rows.length, totalCents: rows.reduce((sum, r) => sum + invoiceRemainingCents(r), 0) };
+}
+
+/**
+ * We do not collect from members who cancel. Voids every unpaid invoice
+ * (scheduled, past due, failed) on the member's account — or, with
+ * `subscriptionId`, only the ones for that membership, for a member who keeps
+ * another membership. The invoices stay on record as Cancelled with the reason
+ * in their notes; paid invoices and cancellation fees are left alone.
+ */
+export async function clearOpenInvoicesOnCancel(input: { memberId: string; subscriptionId?: string | null; reason: string; actorId?: string }): Promise<ClearedInvoices> {
+  const prisma = getPrisma();
+  const open = await prisma.invoice.findMany({
+    where: openInvoicesToClearWhere(input),
+    orderBy: { dueDate: "asc" },
+    select: { id: true, totalCents: true, refundedCents: true },
+  });
+  const cleared: ClearedInvoices = { count: 0, totalCents: 0, invoiceIds: [] };
+  for (const inv of open) {
+    try {
+      await writeOffInvoice(inv.id, { reason: input.reason, actorId: input.actorId, skipAccessSync: true });
+      cleared.count++;
+      cleared.totalCents += invoiceRemainingCents(inv);
+      cleared.invoiceIds.push(inv.id);
+    } catch (e) {
+      console.warn("[billing] could not clear invoice for cancelled member", inv.id, e);
+    }
+  }
+  if (cleared.count > 0) {
+    const desired = await computeDesiredAccessState(input.memberId);
+    void applyAccessState(input.memberId, desired);
+  }
+  return cleared;
 }
 
 // ---------------------------------------------------------------------------
@@ -996,6 +1060,12 @@ export async function vaultCard(input: {
   setDefault?: boolean;
   actorId?: string | null;
   source?: "admin" | "portal" | "signup";
+  /**
+   * When the card becomes the default, charge the member's overdue invoices to it
+   * straight away. On by default (a member adding a card is fixing a declined
+   * payment); staff adding a card for a member choose explicitly.
+   */
+  collectOpenInvoices?: boolean;
 }) {
   const prisma = getPrisma();
   const member = await prisma.member.findUnique({ where: { id: input.memberId }, select: { firstName: true, lastName: true, organizationId: true, locationId: true } });
@@ -1034,7 +1104,7 @@ export async function vaultCard(input: {
 
   // A fresh default card is the member fixing a declined payment — collect right away
   // instead of waiting for the next dunning retry (which may already be exhausted).
-  if (makeDefault) {
+  if (makeDefault && input.collectOpenInvoices !== false) {
     void retryOpenInvoicesForMember(input.memberId, input.actorId ?? undefined).catch((e) => console.warn("[billing] retry after card add failed", e));
   }
 
@@ -1236,7 +1306,7 @@ export const INVOICE_TAB_STATUSES: Record<InvoiceTab, string[] | null> = {
 export type InvoiceFilter = {
   locationId: string;
   tab?: InvoiceTab;
-  q?: string | null; // member name / email
+  q?: string | null; // member name / email / phone, card last 4, or invoice #
   number?: string | null; // invoice #
   txn?: string | null; // square payment id
   last4?: string | null;
@@ -1250,54 +1320,150 @@ export type InvoiceFilter = {
   skip?: number;
 };
 
-export function buildInvoiceWhere(f: InvoiceFilter): Prisma.InvoiceWhereInput {
-  const where: Prisma.InvoiceWhereInput = { locationId: f.locationId };
+/** What the Payments search box was asked for. A query is either words (name / email) or a number. */
+export type InvoiceSearch = {
+  /** Words that must each appear in the member's name or email. */
+  words: string[];
+  /** Digits to look for in the member's phone numbers. */
+  phoneDigits: string | null;
+  /** Four digits that may be the last 4 of a card. */
+  last4: string | null;
+  /** Digits that may be an invoice number. */
+  number: number | null;
+};
+
+/**
+ * "Jane Doe" → name/email words. "(502) 555-0142", "5550142" → phone. "4242" →
+ * card last 4, the last 4 of a phone number, or invoice #4242.
+ */
+export function parseInvoiceSearch(raw: string | null | undefined): InvoiceSearch {
+  const q = (raw ?? "").trim();
+  const none: InvoiceSearch = { words: [], phoneDigits: null, last4: null, number: null };
+  if (!q) return none;
+  if (!/^[\d\s().+-]+$/.test(q) || !/\d/.test(q)) return { ...none, words: q.split(/\s+/).filter(Boolean) };
+  let digits = q.replace(/\D/g, "");
+  const bare = /^\d+$/.test(q);
+  const number = bare && digits.length <= 9 ? Number(digits) : null;
+  const last4 = bare && digits.length === 4 ? digits : null;
+  if (digits.length === 11 && digits.startsWith("1")) digits = digits.slice(1); // +1 country code
+  return { words: [], phoneDigits: digits.length >= 4 ? digits : null, last4, number };
+}
+
+/**
+ * Members whose phone number matches. Phones are stored however they were typed
+ * ("(502) 555-0142", "+15025550142", "5025550142"), so both sides are compared
+ * digits-only. Four digits match the end of the number; more match anywhere in it.
+ * Also honours secondary numbers folded in by member merges.
+ */
+export async function memberIdsMatchingPhone(digits: string): Promise<string[]> {
+  const clean = digits.replace(/\D/g, "");
+  if (clean.length < 4) return [];
+  const pattern = clean.length === 4 ? `%${clean}` : `%${clean}%`;
+  const rows = await getPrisma().$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "Member"
+    WHERE regexp_replace(COALESCE("phone", ''), '\\D', '', 'g') LIKE ${pattern}
+       OR EXISTS (
+         SELECT 1 FROM jsonb_array_elements_text(
+           CASE WHEN jsonb_typeof("secondaryPhones") = 'array' THEN "secondaryPhones" ELSE '[]'::jsonb END
+         ) AS sp(num)
+         WHERE regexp_replace(sp.num, '\\D', '', 'g') LIKE ${pattern}
+       )
+    LIMIT 2000`;
+  return rows.map((r) => r.id);
+}
+
+/** A card matches when it paid the invoice, or when it is one of the member's cards on file. */
+function cardLast4Where(last4: string): Prisma.InvoiceWhereInput[] {
+  return [{ charges: { some: { paymentMethod: { last4 } } } }, { member: { paymentMethods: { some: { last4 } } } }];
+}
+
+/**
+ * `phoneMemberIds` is the result of `memberIdsMatchingPhone()` for the search
+ * box (it needs a query, so the caller resolves it first). `queryInvoices`,
+ * `countInvoices` and `countInvoicesByTab` do that for you.
+ */
+export function buildInvoiceWhere(f: InvoiceFilter, phoneMemberIds: string[] = []): Prisma.InvoiceWhereInput {
+  const and: Prisma.InvoiceWhereInput[] = [];
+  const where: Prisma.InvoiceWhereInput = { locationId: f.locationId, AND: and };
   const statuses = INVOICE_TAB_STATUSES[f.tab ?? "ALL"];
   if (statuses) where.status = { in: statuses };
   if (f.memberId) where.memberId = f.memberId;
   if (f.number && /^\d+$/.test(f.number.trim())) where.number = Number(f.number.trim());
-  if (f.txn) where.charges = { some: { squarePaymentId: { contains: f.txn.trim() } } };
-  if (f.last4) where.charges = { some: { ...(where.charges as Prisma.ChargeListRelationFilter | undefined)?.some, paymentMethod: { last4: f.last4.trim() } } };
-  const memberWhere: Prisma.MemberWhereInput = {};
-  if (f.q) {
-    const q = f.q.trim();
-    memberWhere.OR = [
-      { firstName: { contains: q, mode: "insensitive" } },
-      { lastName: { contains: q, mode: "insensitive" } },
-      { fullName: { contains: q, mode: "insensitive" } },
-      { email: { contains: q, mode: "insensitive" } },
-    ];
+  if (f.txn?.trim()) and.push({ charges: { some: { squarePaymentId: { contains: f.txn.trim() } } } });
+  if (f.last4?.trim()) and.push({ OR: cardLast4Where(f.last4.trim()) });
+
+  const search = parseInvoiceSearch(f.q);
+  for (const word of search.words) {
+    and.push({
+      member: {
+        OR: [
+          { firstName: { contains: word, mode: "insensitive" } },
+          { lastName: { contains: word, mode: "insensitive" } },
+          { fullName: { contains: word, mode: "insensitive" } },
+          { email: { contains: word, mode: "insensitive" } },
+        ],
+      },
+    });
   }
-  if (f.memberStatus) memberWhere.status = f.memberStatus;
-  if (Object.keys(memberWhere).length) where.member = memberWhere;
+  if (search.phoneDigits || search.last4 || search.number != null) {
+    const or: Prisma.InvoiceWhereInput[] = [];
+    if (search.phoneDigits) or.push({ memberId: { in: phoneMemberIds } });
+    if (search.last4) or.push(...cardLast4Where(search.last4));
+    if (search.number != null) or.push({ number: search.number });
+    and.push({ OR: or });
+  }
+
+  if (f.memberStatus) and.push({ member: { status: f.memberStatus } });
   if (f.scheduledFrom || f.scheduledTo) where.dueDate = { gte: f.scheduledFrom ?? undefined, lt: f.scheduledTo ?? undefined };
   if (f.paidFrom || f.paidTo) where.paidAt = { gte: f.paidFrom ?? undefined, lt: f.paidTo ?? undefined };
   return where;
 }
 
+async function phoneMemberIdsFor(q: string | null | undefined): Promise<string[]> {
+  const { phoneDigits } = parseInvoiceSearch(q);
+  return phoneDigits ? memberIdsMatchingPhone(phoneDigits) : [];
+}
+
 export async function queryInvoices(f: InvoiceFilter) {
   const prisma = getPrisma();
-  const where = buildInvoiceWhere(f);
+  const where = buildInvoiceWhere(f, await phoneMemberIdsFor(f.q));
   const tab = f.tab ?? "ALL";
+  // `id` breaks ties so paging never repeats or skips a row.
   const orderBy: Prisma.InvoiceOrderByWithRelationInput[] =
-    tab === "PAID" || tab === "REFUNDED" ? [{ paidAt: "desc" }, { createdAt: "desc" }] : tab === "SCHEDULED" ? [{ dueDate: "asc" }] : [{ dueDate: "desc" }];
+    tab === "PAID" || tab === "REFUNDED" ? [{ paidAt: "desc" }, { createdAt: "desc" }, { id: "desc" }] : tab === "SCHEDULED" ? [{ dueDate: "asc" }, { id: "asc" }] : [{ dueDate: "desc" }, { id: "desc" }];
   return prisma.invoice.findMany({
     where,
     orderBy,
     take: f.take ?? 200,
     skip: f.skip ?? 0,
     include: {
-      member: { select: { id: true, firstName: true, lastName: true, email: true, status: true } },
+      member: {
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          phone: true,
+          status: true,
+          paymentMethods: { orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }], select: { brand: true, last4: true, isDefault: true, status: true } },
+        },
+      },
       subscription: { select: { id: true, plan: { select: { name: true } } } },
       charges: { orderBy: { createdAt: "desc" }, take: 1, select: { id: true, status: true, squarePaymentId: true, failureReason: true, paymentMethod: { select: { brand: true, last4: true } } } },
     },
   });
 }
 
+/** How many invoices match the filter (ignores take/skip) — the total behind a page of `queryInvoices`. */
+export async function countInvoices(f: InvoiceFilter): Promise<number> {
+  return getPrisma().invoice.count({ where: buildInvoiceWhere(f, await phoneMemberIdsFor(f.q)) });
+}
+
 export async function countInvoicesByTab(locationId: string, base?: Omit<InvoiceFilter, "locationId" | "tab">) {
   const prisma = getPrisma();
   const tabs: InvoiceTab[] = ["PAID", "SCHEDULED", "OVERDUE", "REFUNDED", "CANCELLED"];
-  const counts = await Promise.all(tabs.map((tab) => prisma.invoice.count({ where: buildInvoiceWhere({ ...base, locationId, tab }) })));
+  const phoneMemberIds = await phoneMemberIdsFor(base?.q);
+  const counts = await Promise.all(tabs.map((tab) => prisma.invoice.count({ where: buildInvoiceWhere({ ...base, locationId, tab }, phoneMemberIds) })));
   return Object.fromEntries(tabs.map((t, i) => [t, counts[i]])) as Record<Exclude<InvoiceTab, "ALL">, number>;
 }
 

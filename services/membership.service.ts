@@ -157,6 +157,10 @@ export type EarlyCancelFeeResult = {
  * minimum") the discounted amount is invoiced as an early-cancellation fee and
  * charged to the card on file; the result is returned as `earlyCancelFee`.
  * Pass `waiveEarlyCancelFee` to skip it.
+ *
+ * We do not collect from members who cancel: the membership's unpaid invoices
+ * are voided here, and so is everything else the member owes unless they keep
+ * another membership. What was voided is returned as `clearedInvoices`.
  */
 export async function cancelSubscription(input: CancelInput, actorId?: string) {
   const prisma = getPrisma();
@@ -223,14 +227,26 @@ export async function cancelSubscription(input: CancelInput, actorId?: string) {
     if (await noOtherLiveSubscriptions(sub.memberId, sub.id)) {
       await prisma.member.update({ where: { id: sub.memberId }, data: { status: "CANCELLED" } }).catch(() => undefined);
     }
+  }
+
+  // Nothing further is collected once they cancel. Runs before the early-cancel
+  // fee below is raised, so that fee is not swept up with the old dues.
+  const { clearOpenInvoicesOnCancel, createInvoice, chargeInvoiceWithDefaultCard, EARLY_CANCEL_FEE_PREFIX } = await import("./billing.service");
+  const clearedInvoices = await clearOpenInvoicesOnCancel({
+    memberId: sub.memberId,
+    subscriptionId: (await noContinuingMembership(sub.memberId, sub.id)) ? null : sub.id,
+    reason: `Membership cancelled (${input.reason})`,
+    actorId,
+  });
+
+  if (isImmediate) {
     const desired = await computeDesiredAccessState(sub.memberId);
     void applyAccessState(sub.memberId, desired);
   }
 
   let earlyCancelFee: EarlyCancelFeeResult | null = null;
   if (earlyFeeCents > 0) {
-    const { createInvoice, chargeInvoiceWithDefaultCard } = await import("./billing.service");
-    const label = `Early cancellation — ${membershipDisplayName(sub.plan.name, sub.guestCount)} (${sub.commitmentMonths}-month minimum)`;
+    const label = `${EARLY_CANCEL_FEE_PREFIX}${membershipDisplayName(sub.plan.name, sub.guestCount)} (${sub.commitmentMonths}-month minimum)`;
     // Deliberately not linked via subscriptionId: onInvoicePaid treats subscription
     // invoices as period payments and would extend paidThroughDate.
     const inv = await createInvoice(
@@ -263,7 +279,7 @@ export async function cancelSubscription(input: CancelInput, actorId?: string) {
     });
   }
 
-  return Object.assign(updated, { earlyCancelFee });
+  return Object.assign(updated, { earlyCancelFee, clearedInvoices });
 }
 
 /**
@@ -289,6 +305,18 @@ export async function lastMembershipPayment(subscriptionId: string) {
 async function noOtherLiveSubscriptions(memberId: string, exceptSubscriptionId: string) {
   const n = await getPrisma().membershipSubscription.count({
     where: { memberId, id: { not: exceptSubscriptionId }, status: { in: ["ACTIVE", "CANCEL_SCHEDULED", "FROZEN", "FREEZE_SCHEDULED", "COMP", "PENDING"] } },
+  });
+  return n === 0;
+}
+
+/**
+ * True when the member keeps no membership once this one ends (another one that
+ * is itself scheduled to cancel does not count). Decides whether a cancellation
+ * clears the whole account or only this membership's invoices.
+ */
+async function noContinuingMembership(memberId: string, exceptSubscriptionId: string) {
+  const n = await getPrisma().membershipSubscription.count({
+    where: { memberId, id: { not: exceptSubscriptionId }, status: { in: ["ACTIVE", "FROZEN", "FREEZE_SCHEDULED", "COMP", "PENDING"] } },
   });
   return n === 0;
 }
@@ -326,10 +354,8 @@ export async function cancelNowAndRefund(input: CancelNowInput, actorId?: string
   const cancelled = await cancelSubscription({ subscriptionId: sub.id, immediate: true, reason: input.reason, notes: input.notes, waiveEarlyCancelFee: true }, actorId);
   await prisma.membershipSubscription.update({ where: { id: sub.id }, data: { autoRenew: false, pendingPlanId: null, pendingGuestCount: null, pendingPriceCents: null, pendingChangeAt: null } });
 
-  // 2. Nothing further should be collected for this membership.
-  const open = await prisma.invoice.findMany({ where: { subscriptionId: sub.id, status: { in: ["SCHEDULED", "PAST_DUE", "FAILED"] } }, select: { id: true } });
-  const { writeOffInvoice, refundCharge } = await import("./billing.service");
-  for (const inv of open) await writeOffInvoice(inv.id, { reason: "Membership cancelled immediately", actorId }).catch((e) => console.warn("[cancelNow] write-off failed", inv.id, e));
+  // 2. Nothing further should be collected: cancelSubscription voided the unpaid invoices.
+  const { refundCharge } = await import("./billing.service");
 
   // 3. Member record
   if (await noOtherLiveSubscriptions(sub.memberId, sub.id)) {
@@ -373,7 +399,7 @@ export async function cancelNowAndRefund(input: CancelNowInput, actorId?: string
     },
   });
 
-  return { subscription: cancelled, voidedInvoices: open.length, refund, refundError };
+  return { subscription: cancelled, voidedInvoices: cancelled.clearedInvoices.count, clearedInvoices: cancelled.clearedInvoices, refund, refundError };
 }
 
 export async function undoCancellation(subscriptionId: string, actorId?: string) {
@@ -693,9 +719,15 @@ export async function applyScheduledCancellations(now = new Date()) {
       where: { id: s.id },
       data: { status: "CANCELLED", cancelledAt: now, endDate: now, autoRenew: false },
     });
-    if (await noOtherLiveSubscriptions(s.memberId, s.id)) {
+    const memberCancelled = await noOtherLiveSubscriptions(s.memberId, s.id);
+    if (memberCancelled) {
       await prisma.member.update({ where: { id: s.memberId }, data: { status: "CANCELLED" } }).catch(() => undefined);
     }
+    // Anything that came due between scheduling the cancellation and today is not collected either.
+    const { clearOpenInvoicesOnCancel } = await import("./billing.service");
+    await clearOpenInvoicesOnCancel({ memberId: s.memberId, subscriptionId: memberCancelled ? null : s.id, reason: "Membership ended (scheduled cancellation)" }).catch((e) =>
+      console.warn("[membership] could not clear invoices after scheduled cancellation", s.id, e),
+    );
     const desired = await computeDesiredAccessState(s.memberId);
     void applyAccessState(s.memberId, desired);
     const plan = await prisma.membershipPlan.findUnique({ where: { id: s.planId }, select: { name: true, productType: true } });

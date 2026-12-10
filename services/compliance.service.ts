@@ -124,6 +124,9 @@ export async function purgeMemberPii(memberId: string, actorId: string) {
       status: "CANCELLED",
     },
   });
+  // A deleted member is a cancelled member: nothing they owed is collected.
+  const { clearOpenInvoicesOnCancel } = await import("./billing.service");
+  await clearOpenInvoicesOnCancel({ memberId, reason: "Member deleted", actorId }).catch((e) => console.warn("[compliance] could not clear invoices for deleted member", memberId, e));
 
   void audit({
     organizationId: member.organizationId,

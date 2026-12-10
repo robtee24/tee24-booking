@@ -7,9 +7,10 @@ export type QueryTabItem = { value: string; label: string; badge?: number | stri
 
 /**
  * Tabs driven by a `?tab=` query param (the shared `Tabs` primitive matches on
- * pathname, which doesn't work for same-page tabs). Preserves other params.
+ * pathname, which doesn't work for same-page tabs). Preserves other params,
+ * except those listed in `clearParams`.
  */
-export function QueryTabs({ items, param = "tab", defaultValue }: { items: QueryTabItem[]; param?: string; defaultValue: string }) {
+export function QueryTabs({ items, param = "tab", defaultValue, clearParams = [] }: { items: QueryTabItem[]; param?: string; defaultValue: string; /** Params to drop when switching tabs (e.g. the page number). */ clearParams?: string[] }) {
   const pathname = usePathname();
   const sp = useSearchParams();
   const current = sp.get(param) ?? defaultValue;
@@ -19,6 +20,7 @@ export function QueryTabs({ items, param = "tab", defaultValue }: { items: Query
         const active = current === it.value;
         const next = new URLSearchParams(sp.toString());
         next.set(param, it.value);
+        for (const k of clearParams) next.delete(k);
         return (
           <Link
             key={it.value}

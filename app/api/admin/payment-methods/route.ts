@@ -1,13 +1,14 @@
 /**
- * GET    /api/admin/payment-methods?memberId=            → cards on file                       (billing.view)
- * POST   /api/admin/payment-methods { memberId, sourceId, verificationToken?, setDefault? }
+ * GET    /api/admin/payment-methods?memberId=            → cards on file + the browser-safe Square config for the card form (billing.view)
+ * POST   /api/admin/payment-methods { memberId, sourceId, verificationToken?, setDefault?, collectOverdue? }
  *                                                        → vault a tokenized card via Square    (billing.change-payment-method)
+ *                                                          `collectOverdue: true` also charges the member's overdue invoices to the new default card.
  * PATCH  /api/admin/payment-methods { id, action: "default" }                                  (billing.change-payment-method)
  * DELETE /api/admin/payment-methods?id=                  → disable at Square + remove locally   (billing.change-payment-method)
  */
 import { NextRequest, NextResponse } from "next/server";
 import { getPrisma } from "@/lib/db";
-import { isSquareConfigured } from "@/lib/square";
+import { getSquarePublicConfig } from "@/lib/square";
 import { listPaymentMethods, removePaymentMethod, setDefaultPaymentMethod, vaultCard } from "@/services/billing.service";
 import { errorResponse, guardBilling } from "../billing/_shared";
 
@@ -23,7 +24,8 @@ export async function GET(req: NextRequest) {
   if (!member) return NextResponse.json({ error: "Member not found" }, { status: 404 });
   const g = await guardBilling({ locationId: member.locationId }, "billing.view");
   if (!g.ok) return g.response;
-  return NextResponse.json({ paymentMethods: await listPaymentMethods(memberId), squareConfigured: await isSquareConfigured(member.locationId) });
+  const square = await getSquarePublicConfig(member.locationId);
+  return NextResponse.json({ paymentMethods: await listPaymentMethods(memberId), squareConfigured: square.configured, square });
 }
 
 export async function POST(req: NextRequest) {
@@ -38,6 +40,8 @@ export async function POST(req: NextRequest) {
       sourceId: String(body.sourceId ?? ""),
       verificationToken: body.verificationToken ?? null,
       setDefault: body.setDefault === undefined ? undefined : Boolean(body.setDefault),
+      // Staff-entered cards never charge anything unless staff asked for it.
+      collectOpenInvoices: body.collectOverdue === true,
       actorId: g.actorId,
       source: "admin",
     });

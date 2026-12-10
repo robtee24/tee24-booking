@@ -3,7 +3,7 @@ import { getPrisma } from "@/lib/db";
 import { assertCan } from "@/lib/permissions";
 import { emitMemberEvent } from "@/lib/events";
 import { cancelNowAndRefund, cancelSubscription, lastMembershipPayment } from "@/services/membership.service";
-import { createInvoice } from "@/services/billing.service";
+import { CANCELLATION_FEE_PREFIX, createInvoice, previewOpenInvoicesToClear } from "@/services/billing.service";
 import { membershipDisplayName } from "@/lib/membership-pricing";
 import { apiError, readJson, parseDate, toCents } from "@/app/api/admin/members/_shared";
 import { requireSubscriptionApi } from "../_guard";
@@ -15,18 +15,27 @@ function fmtDate(d: Date | null | undefined) {
   return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 }
 
-/** GET /api/admin/memberships/[id]/cancel — last refundable membership payment (for the Cancel now & refund modal). */
+/**
+ * GET /api/admin/memberships/[id]/cancel — for the cancel modal: the last refundable
+ * membership payment, and the unpaid invoices that cancelling will clear.
+ */
 export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
   const g = await requireSubscriptionApi(id);
   if (!g.ok) return g.response;
   try {
-    const lastPayment = await lastMembershipPayment(id);
+    const [lastPayment, continuing] = await Promise.all([
+      lastMembershipPayment(id),
+      getPrisma().membershipSubscription.count({ where: { memberId: g.sub.memberId, id: { not: id }, status: { in: ["ACTIVE", "FROZEN", "FREEZE_SCHEDULED", "COMP", "PENDING"] } } }),
+    ]);
+    // Same scope cancelSubscription uses: the whole account, unless they keep another membership.
+    const unpaid = await previewOpenInvoicesToClear({ memberId: g.sub.memberId, subscriptionId: continuing === 0 ? null : id });
     return NextResponse.json({
       ok: true,
       lastPayment: lastPayment
         ? { ...lastPayment, paidAt: lastPayment.paidAt.toISOString() }
         : null,
+      unpaid,
     });
   } catch (e) {
     return apiError(e);
@@ -75,7 +84,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       { subscriptionId: id, immediate, reason, notes: body.notes ?? undefined, extendDays, waiveEarlyCancelFee: body.waiveEarlyCancelFee === true },
       g.admin.id,
     );
-    const { earlyCancelFee, ...subscription } = result;
+    const { earlyCancelFee, clearedInvoices, ...subscription } = result;
 
     const feeCents = body.cancelFeeCents != null ? Math.round(Number(body.cancelFeeCents)) : toCents(body.cancelFee);
     let feeInvoice: { id: string; number: number } | null = null;
@@ -85,9 +94,9 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
           organizationId: g.sub.organizationId,
           locationId: g.sub.locationId,
           memberId: g.sub.memberId,
-          description: `Cancellation fee — ${g.sub.planName}`,
+          description: `${CANCELLATION_FEE_PREFIX}${g.sub.planName}`,
           dueDate: new Date(),
-          lines: [{ description: `Cancellation fee — ${g.sub.planName}`, unitCents: feeCents }],
+          lines: [{ description: `${CANCELLATION_FEE_PREFIX}${g.sub.planName}`, unitCents: feeCents }],
         },
         g.admin.id,
       );
@@ -104,7 +113,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       vars: { planName: g.sub.planName ?? membershipDisplayName(g.sub.planName, 0), reason, dueDate: fmtDate(due) },
     });
 
-    return NextResponse.json({ ok: true, subscription, feeInvoice, earlyCancelFee });
+    return NextResponse.json({ ok: true, subscription, feeInvoice, earlyCancelFee, clearedInvoices });
   } catch (e) {
     return apiError(e);
   }

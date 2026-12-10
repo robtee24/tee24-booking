@@ -562,6 +562,11 @@ export async function updateMember(memberId: string, patch: UpdateMemberInput, a
       before: { status: before.status },
       after: { status: patch.status },
     });
+    // Marking a member cancelled by hand clears what they owe, same as cancelling their membership.
+    if (patch.status === "CANCELLED") {
+      const { clearOpenInvoicesOnCancel } = await import("./billing.service");
+      await clearOpenInvoicesOnCancel({ memberId, reason: "Member marked cancelled", actorId }).catch((e) => console.warn("[member] could not clear invoices for cancelled member", memberId, e));
+    }
     const desired = await computeDesiredAccessState(memberId);
     void applyAccessState(memberId, desired);
   }

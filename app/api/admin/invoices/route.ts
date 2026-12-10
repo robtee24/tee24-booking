@@ -1,6 +1,7 @@
 /**
  * GET  /api/admin/invoices?locationSlug=&tab=&q=&number=&txn=&last4=&memberId=&memberStatus=&scheduledFrom=&scheduledTo=&paidFrom=&paidTo=[&format=csv]
- *        → filtered invoice list (billing.view). `format=csv` streams a CSV export.
+ *        → filtered invoice list (billing.view). `q` matches member name, email or phone, card last 4, or invoice #.
+ *          `format=csv` streams a CSV export of every match.
  * POST /api/admin/invoices { locationSlug, memberId, description, dueDate, lines:[{description, unitCents, quantity}], applyTax?, discountCode? }
  *        → create a one-off invoice (billing.edit-invoice)
  */
@@ -33,7 +34,9 @@ export async function GET(req: NextRequest) {
     scheduledTo: parseDate(sp.get("scheduledTo")),
     paidFrom: parseDate(sp.get("paidFrom")),
     paidTo: parseDate(sp.get("paidTo")),
-    take: sp.get("format") === "csv" ? 5000 : Math.min(500, Number(sp.get("take") ?? 200) || 200),
+    // The export is the whole filtered list. It used to stop at 5,000 rows, fewer than one location's history.
+    take: sp.get("format") === "csv" ? 50000 : Math.min(500, Number(sp.get("take") ?? 200) || 200),
+    skip: sp.get("format") === "csv" ? 0 : Math.max(0, Math.floor(Number(sp.get("skip") ?? 0)) || 0),
   };
   try {
     const rows = await queryInvoices(filter);

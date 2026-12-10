@@ -22,7 +22,8 @@ export type InvoiceActionsProps = {
     memberEmail: string;
   };
   paymentMethods: Array<{ id: string; brand: string | null; last4: string | null; expMonth: number | null; expYear: number | null; isDefault: boolean; status: string }>;
-  charges: Array<{ id: string; status: string; amountCents: number; refundedCents: number; squarePaymentId: string | null }>;
+  /** `source`: where the money was taken. Only Square payments can be sent back to the card from here. */
+  charges: Array<{ id: string; status: string; amountCents: number; refundedCents: number; squarePaymentId: string | null; source?: "square" | "gymdesk" | "offline" }>;
   creditBalanceCents: number;
   currency: string;
   square: SquarePublicConfig;
@@ -222,7 +223,11 @@ export function InvoiceActions({ invoice, paymentMethods, charges, creditBalance
         open={modal === "refund"}
         onClose={() => setModal(null)}
         title="Refund"
-        description="Refund to the original card via Square, or issue account credit the member can use on future invoices."
+        description={
+          refundTarget && !refundTarget.squarePaymentId
+            ? "Record a refund on this invoice, or issue account credit the member can use on future invoices."
+            : "Refund to the original card via Square, or issue account credit the member can use on future invoices."
+        }
         footer={
           <>
             <Button variant="secondary" onClick={() => setModal(null)}>Cancel</Button>
@@ -230,7 +235,7 @@ export function InvoiceActions({ invoice, paymentMethods, charges, creditBalance
               variant="danger"
               loading={busy}
               disabled={!refundTarget || !amount || Number(amount) <= 0}
-              onClick={() => act("refund", { chargeId: refundChargeId, amountCents: Math.round(Number(amount) * 100), reason: note, asCredit }, "Refund issued").catch(() => {})}
+              onClick={() => act("refund", { chargeId: refundChargeId, amountCents: Math.round(Number(amount) * 100), reason: note, asCredit }, asCredit ? "Credit issued" : refundTarget?.squarePaymentId ? "Refund issued" : "Refund recorded").catch(() => {})}
             >
               Refund {amount ? formatMoney(Math.round(Number(amount) * 100), currency) : ""}
             </Button>
@@ -260,7 +265,11 @@ export function InvoiceActions({ invoice, paymentMethods, charges, creditBalance
             Issue as account credit instead of refunding the card
           </label>
           {!asCredit && refundTarget && !refundTarget.squarePaymentId && (
-            <p className="text-apple-xs text-apple-orange">This was an offline payment — the refund will be recorded for accounting, but you must return the money manually.</p>
+            <p className="text-apple-xs text-apple-orange">
+              {refundTarget.source === "gymdesk"
+                ? "This payment was taken in GymDesk, so no money moves from here. Refund the card in GymDesk as well. This records the refund on the invoice and emails the member."
+                : "This was an offline payment — the refund will be recorded for accounting, but you must return the money manually."}
+            </p>
           )}
           <Textarea label="Reason (optional)" rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
         </div>

@@ -5,7 +5,8 @@ import { AreaChart, DonutChart, KpiCard } from "@/components/ui/charts";
 import { billingRevenueByMonth } from "@/lib/chart-data";
 import { adminRoutes } from "@/lib/admin/routes";
 import { OVERDUE_STATUSES, queryInvoices } from "@/services/billing.service";
-import { InvoiceTable, toInvoiceTableRow } from "@/components/admin/billing/InvoiceTable";
+import { InvoiceTable } from "@/components/admin/billing/InvoiceTable";
+import { toInvoiceTableRow } from "@/components/admin/billing/invoice-row";
 import { SquareConnectCallout } from "@/components/admin/billing/SquareConnectCallout";
 import { squareStatusPayload } from "@/app/api/admin/billing/_shared";
 
@@ -99,7 +100,7 @@ export default async function BillingOverviewPage({ params }: { params: Promise<
         </div>
         <InvoiceTable
           slug={slug}
-          rows={overdueRows.map(toInvoiceTableRow)}
+          rows={overdueRows.map((r) => toInvoiceTableRow(r))}
           currency={location.currency}
           squareConfigured={square.configured}
           showDeclineReason

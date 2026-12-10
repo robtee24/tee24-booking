@@ -6,24 +6,9 @@ import { useRouter } from "next/navigation";
 import { Button, Card, DataTable, EmptyState, Modal, Money, Select, StatusBadge, Textarea, useToast, type Column } from "@/components/ui";
 import { adminRoutes } from "@/lib/admin/routes";
 import { Receipt, RefreshCw, Banknote, Ban } from "lucide-react";
+import type { InvoiceTableRow } from "./invoice-row";
 
-export type InvoiceTableRow = {
-  id: string;
-  number: number;
-  status: string;
-  description: string | null;
-  totalCents: number;
-  refundedCents: number;
-  dueDate: string;
-  paidAt: string | null;
-  attemptCount: number;
-  nextRetryAt: string | null;
-  lastFailureReason: string | null;
-  member: { id: string; firstName: string; lastName: string; email: string; status: string };
-  planName: string | null;
-  card: string | null; // "VISA •••• 4242"
-  squarePaymentId: string | null;
-};
+export type { InvoiceTableRow } from "./invoice-row";
 
 const OVERDUE = ["PAST_DUE", "FAILED"];
 const OPEN = ["SCHEDULED", "PAST_DUE", "FAILED"];
@@ -96,6 +81,7 @@ export function InvoiceTable({
             {r.member.firstName} {r.member.lastName}
           </Link>
           <div className="truncate text-apple-xs text-apple-text-tertiary">{r.planName ?? r.description ?? ""}</div>
+          {r.member.phone && <div className="truncate text-apple-xs text-apple-text-tertiary">{r.member.phone}</div>}
         </div>
       ),
     },
@@ -120,7 +106,16 @@ export function InvoiceTable({
         </span>
       ),
     },
-    { key: "card", header: "Card", cell: (r) => <span className="text-apple-xs text-apple-text-secondary">{r.card ?? "—"}</span> },
+    {
+      key: "card",
+      header: "Card",
+      cell: (r) => (
+        <span className="whitespace-nowrap text-apple-xs text-apple-text-secondary" title={r.cardOnFile ? "The member's card on file. No card was recorded on this payment." : undefined}>
+          {r.card ?? "—"}
+          {r.cardOnFile && <span className="text-apple-text-tertiary"> · on file</span>}
+        </span>
+      ),
+    },
   ];
   if (showDeclineReason) {
     cols.push({
@@ -207,41 +202,4 @@ export function InvoiceTable({
       </Modal>
     </>
   );
-}
-
-/** Serialize a `queryInvoices()` row for the client table. */
-export function toInvoiceTableRow(r: {
-  id: string;
-  number: number;
-  status: string;
-  description: string | null;
-  totalCents: number;
-  refundedCents: number;
-  dueDate: Date;
-  paidAt: Date | null;
-  attemptCount: number;
-  nextRetryAt: Date | null;
-  lastFailureReason: string | null;
-  member: { id: string; firstName: string; lastName: string; email: string; status: string };
-  subscription: { plan: { name: string } } | null;
-  charges: Array<{ squarePaymentId: string | null; paymentMethod: { brand: string | null; last4: string | null } | null }>;
-}): InvoiceTableRow {
-  const c = r.charges[0];
-  return {
-    id: r.id,
-    number: r.number,
-    status: r.status,
-    description: r.description,
-    totalCents: r.totalCents,
-    refundedCents: r.refundedCents,
-    dueDate: r.dueDate.toISOString(),
-    paidAt: r.paidAt ? r.paidAt.toISOString() : null,
-    attemptCount: r.attemptCount,
-    nextRetryAt: r.nextRetryAt ? r.nextRetryAt.toISOString() : null,
-    lastFailureReason: r.lastFailureReason,
-    member: r.member,
-    planName: r.subscription?.plan.name ?? null,
-    card: c?.paymentMethod?.brand ? `${c.paymentMethod.brand} •••• ${c.paymentMethod.last4 ?? ""}` : null,
-    squarePaymentId: c?.squarePaymentId ?? null,
-  };
 }

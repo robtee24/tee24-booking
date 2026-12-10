@@ -210,9 +210,11 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
                 if (refund && !refundError) return { title: "Cancelled and refunded", description: `$${(refund.amountCents / 100).toFixed(2)} is on the way back to their card.` };
                 if (refundError) return { tone: "error", title: "Cancelled — refund failed", description: refundError };
                 const fee = (r as { earlyCancelFee?: { feeCents: number; charged: boolean; failureReason: string | null; invoiceNumber: number } | null })?.earlyCancelFee;
-                if (!fee) return { title: "Cancellation recorded" };
+                const cleared = (r as { clearedInvoices?: { count: number; totalCents: number } | null })?.clearedInvoices;
+                const clearedNote = cleared?.count ? `${cleared.count} unpaid invoice${cleared.count === 1 ? "" : "s"} ($${(cleared.totalCents / 100).toFixed(2)}) cleared.` : undefined;
+                if (!fee) return { title: "Cancellation recorded", description: clearedNote };
                 return fee.charged
-                  ? { title: "Cancellation recorded", description: `Early-cancellation fee of $${(fee.feeCents / 100).toFixed(2)} charged (invoice #${fee.invoiceNumber}).` }
+                  ? { title: "Cancellation recorded", description: [`Early-cancellation fee of $${(fee.feeCents / 100).toFixed(2)} charged (invoice #${fee.invoiceNumber}).`, clearedNote].filter(Boolean).join(" ") }
                   : { tone: "error", title: "Cancelled — fee not collected", description: `Invoice #${fee.invoiceNumber} for $${(fee.feeCents / 100).toFixed(2)} is open: ${fee.failureReason ?? "no card on file"}.` };
               },
             )
@@ -288,10 +290,11 @@ function CancelModal({ sub, busy, onClose, onSubmit }: { sub: Sub; busy: boolean
   const [notes, setNotes] = React.useState("");
   const [waive, setWaive] = React.useState(false);
   const [last, setLast] = React.useState<{ refundableCents: number; amountCents: number; paidAt: string; invoiceNumber: number | null } | null | undefined>(undefined);
+  const [unpaid, setUnpaid] = React.useState<{ count: number; totalCents: number } | null>(null);
   const earlyFee = earlyCancelFeeDue(sub);
   React.useEffect(() => {
-    api<{ lastPayment: { refundableCents: number; amountCents: number; paidAt: string; invoiceNumber: number | null } | null }>(`/api/admin/memberships/${sub.id}/cancel`)
-      .then((r) => setLast(r.lastPayment))
+    api<{ lastPayment: { refundableCents: number; amountCents: number; paidAt: string; invoiceNumber: number | null } | null; unpaid?: { count: number; totalCents: number } }>(`/api/admin/memberships/${sub.id}/cancel`)
+      .then((r) => { setLast(r.lastPayment); setUnpaid(r.unpaid ?? null); })
       .catch(() => setLast(null));
   }, [sub.id]);
   const canRefund = mode === "now" && last && last.refundableCents > 0;
@@ -312,6 +315,11 @@ function CancelModal({ sub, busy, onClose, onSubmit }: { sub: Sub; busy: boolean
         {mode === "now" && last === undefined && <p className="text-apple-xs text-apple-text-tertiary">Looking up their last payment…</p>}
         {mode === "now" && last && <p className="rounded-apple bg-apple-fill-secondary p-3 text-apple-sm text-apple-text">Last payment: <Money cents={last.amountCents} />{last.invoiceNumber ? ` · invoice #${last.invoiceNumber}` : ""} · {fmtDate(last.paidAt)}. Refundable now: <Money cents={last.refundableCents} />.</p>}
         {mode === "now" && last === null && <p className="rounded-apple bg-apple-orange/10 p-3 text-apple-sm text-apple-orange">No refundable card payment on file. Cancelling now will still end access; refund a specific charge from Payments if needed.</p>}
+        {unpaid && unpaid.count > 0 && (
+          <p className="rounded-apple bg-apple-fill-secondary p-3 text-apple-sm text-apple-text">
+            They have {unpaid.count} unpaid invoice{unpaid.count === 1 ? "" : "s"} totalling <Money cents={unpaid.totalCents} />. Cancelling clears {unpaid.count === 1 ? "it" : "them"}: nothing further is collected.
+          </p>
+        )}
         {earlyFee > 0 && mode === "renewal" && (
           <div className="rounded-apple border border-apple-orange/40 bg-apple-orange/5 p-3 text-apple-sm text-apple-text">
             <p className="font-medium text-apple-orange">Inside promotional minimum term</p>
