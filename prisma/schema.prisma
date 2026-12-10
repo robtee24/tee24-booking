@@ -156,6 +156,9 @@ model Location {
   squareAccessTokenEnc         String?
   squareWebhookSignatureKeyEnc String?
   squareMerchantName           String? // cached from the last successful connection test
+  // Square's id for the business (account) this location is connected to. Cards on
+  // file and customers belong to an account, not to a Square location inside it.
+  squareMerchantId             String?
   squareConnectedAt            DateTime?
 
   bays                    Bay[]
@@ -706,6 +709,11 @@ model PaymentMethod {
   memberId       String
   // Square card on file token
   squareCardId   String?  @unique
+  // The Square account (merchant id) that holds this token, and the customer that
+  // owns the card inside that account. A token can only be charged through its own
+  // account, which is normally — but not always — the member's location's account.
+  squareMerchantId String?
+  squareCustomerId String?
   // SOURCE: CARD | ACH
   source         String   @default("CARD")
   brand          String?
@@ -722,6 +730,7 @@ model PaymentMethod {
   charges Charge[]
 
   @@index([memberId, isDefault])
+  @@index([squareMerchantId])
 }
 
 model Invoice {
@@ -795,6 +804,9 @@ model Charge {
   amountCents     Int
   currency        String  @default("USD")
   squarePaymentId String? @unique
+  // The Square account (merchant id) the payment was taken through. Refunds must go
+  // back through the same account. Null on charges made before this was recorded.
+  squareMerchantId String?
   failureReason   String?
   attempt         Int     @default(1)
   idempotencyKey  String? @unique

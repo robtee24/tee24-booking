@@ -41,6 +41,13 @@ export type SquareCreds = {
   env: SquareEnv;
   webhookSignatureKey: string | null;
   source: "location" | "env";
+  /**
+   * Square's id for the business these credentials belong to. Cards on file and
+   * customers live in an account, so this decides which cards the credentials can
+   * charge. Null when not known yet (env fallback, or a connection saved before it
+   * was recorded — `listSquareAccounts()` fills it in).
+   */
+  merchantId: string | null;
 };
 
 export function normalizeSquareEnv(v: string | null | undefined): SquareEnv {
@@ -59,6 +66,7 @@ export function envSquareCreds(): SquareCreds | null {
     env: normalizeSquareEnv(process.env.SQUARE_ENV ?? "sandbox"),
     webhookSignatureKey: process.env.SQUARE_WEBHOOK_SIGNATURE_KEY ?? null,
     source: "env",
+    merchantId: null,
   };
 }
 
@@ -69,6 +77,7 @@ const LOCATION_SQUARE_SELECT = {
   squareAccessTokenEnc: true,
   squareWebhookSignatureKeyEnc: true,
   squareMerchantName: true,
+  squareMerchantId: true,
   squareConnectedAt: true,
 } as const;
 
@@ -79,6 +88,7 @@ type LocationSquareRow = {
   squareAccessTokenEnc: string | null;
   squareWebhookSignatureKeyEnc: string | null;
   squareMerchantName?: string | null;
+  squareMerchantId?: string | null;
   squareConnectedAt?: Date | null;
 };
 
@@ -93,6 +103,7 @@ export function credsFromLocationRow(row: LocationSquareRow | null | undefined):
     env: normalizeSquareEnv(row.squareEnv),
     webhookSignatureKey: decryptSecret(row.squareWebhookSignatureKeyEnc) ?? null,
     source: "location",
+    merchantId: row.squareMerchantId ?? null,
   };
 }
 
@@ -104,6 +115,7 @@ const credsCache = new Map<string, { at: number; creds: SquareCreds | null }>();
 export function invalidateSquareCreds(locationId?: string) {
   if (locationId) credsCache.delete(locationId);
   else credsCache.clear();
+  accountsCache = null;
 }
 
 /** Credentials for a Tee24 location: its own Square connection, else the env fallback. */
@@ -132,6 +144,135 @@ export async function requireSquare(locationId: string, message = "Square is not
 /** True when the server can charge cards on file for this location. */
 export async function isSquareConfigured(locationId: string): Promise<boolean> {
   return Boolean(await getSquareCreds(locationId));
+}
+
+// ---------------------------------------------------------------------------
+// Accounts — which Square business holds a card
+// ---------------------------------------------------------------------------
+//
+// A card on file belongs to one Square account (merchant) and can only be charged
+// through it. That is normally the member's own location's account, but not for
+// members who joined at the other location, moved, or were merged across
+// locations. Every connected location's account is therefore a candidate, and the
+// card's own account always wins over the invoice's location.
+
+/** One connected Square account, reached through the location it is connected to. */
+export type SquareAccount = {
+  /** The Tee24 location whose Square connection this is. */
+  locationId: string;
+  slug: string;
+  name: string;
+  merchantId: string | null;
+  merchantName: string | null;
+  creds: SquareCreds;
+};
+
+let accountsCache: { at: number; accounts: SquareAccount[] } | null = null;
+
+/**
+ * Every location that has its own Square connection. Connections saved before the
+ * account id was recorded are completed here (one call to Square, then stored).
+ */
+export async function listSquareAccounts(): Promise<SquareAccount[]> {
+  if (accountsCache && Date.now() - accountsCache.at < CACHE_TTL_MS) return accountsCache.accounts;
+  const prisma = getPrisma();
+  const rows = await prisma.location.findMany({
+    where: { squareAccessTokenEnc: { not: null } },
+    select: { id: true, slug: true, name: true, ...LOCATION_SQUARE_SELECT },
+    orderBy: { slug: "asc" },
+  });
+  const accounts: SquareAccount[] = [];
+  for (const row of rows) {
+    let creds: SquareCreds | null = null;
+    try {
+      creds = credsFromLocationRow(row);
+    } catch (e) {
+      console.error(`[square] could not decrypt credentials for location ${row.id}`, e);
+    }
+    if (!creds) continue;
+    if (!creds.merchantId) {
+      try {
+        const locations = await squareListLocations(creds);
+        const merchantId = (locations.find((l) => l.id === creds!.locationId) ?? locations[0])?.merchantId ?? null;
+        if (merchantId) {
+          await prisma.location.update({ where: { id: row.id }, data: { squareMerchantId: merchantId } });
+          creds = { ...creds, merchantId };
+          credsCache.delete(row.id);
+        }
+      } catch (e) {
+        console.warn(`[square] could not read the account id for location ${row.id}`, e);
+      }
+    }
+    accounts.push({ locationId: row.id, slug: row.slug, name: row.name, merchantId: creds.merchantId, merchantName: row.squareMerchantName ?? null, creds });
+  }
+  accountsCache = { at: Date.now(), accounts };
+  return accounts;
+}
+
+export type CardAccountRoute =
+  | { ok: true; creds: SquareCreds; /** True when the card is charged through another location's account. */ viaOtherAccount: boolean }
+  | { ok: false; reason: string };
+
+export const SQUARE_NOT_CONNECTED = "Square is not connected for this location";
+export const SQUARE_CARD_ACCOUNT_GONE = "This card is stored in a Square account that is no longer connected — ask the member to add the card again";
+
+/**
+ * Which credentials can charge a card. Pure: the caller supplies the home
+ * location's credentials and the connected accounts.
+ *
+ *  - Account unknown (card saved before it was recorded) → the home location, as before.
+ *  - Card is in the home location's account → the home location.
+ *  - Card is in another connected account → that account (the backup).
+ *  - Card's account is not connected any more → refuse, rather than fail at Square
+ *    and mark a good card as declined.
+ */
+export function routeCardToAccount(input: {
+  homeLocationId: string;
+  home: SquareCreds | null;
+  cardMerchantId: string | null | undefined;
+  accounts: Pick<SquareAccount, "locationId" | "merchantId" | "creds">[];
+}): CardAccountRoute {
+  const { home, cardMerchantId } = input;
+  if (!cardMerchantId) return home ? { ok: true, creds: home, viaOtherAccount: false } : { ok: false, reason: SQUARE_NOT_CONNECTED };
+  const homeMerchantId = home?.merchantId ?? input.accounts.find((a) => a.locationId === input.homeLocationId)?.merchantId ?? null;
+  if (home && homeMerchantId === cardMerchantId) return { ok: true, creds: home, viaOtherAccount: false };
+  const other = input.accounts.find((a) => a.merchantId === cardMerchantId);
+  if (other) return { ok: true, creds: other.creds, viaOtherAccount: other.locationId !== input.homeLocationId };
+  // We can't tell which account the home credentials are (env fallback): behave as before.
+  if (home && !homeMerchantId) return { ok: true, creds: home, viaOtherAccount: false };
+  return { ok: false, reason: home ? SQUARE_CARD_ACCOUNT_GONE : SQUARE_NOT_CONNECTED };
+}
+
+/** Credentials that can charge (or refund, or disable) something held in `merchantId`'s account. */
+export async function getSquareCredsForAccount(homeLocationId: string, merchantId: string | null | undefined): Promise<CardAccountRoute> {
+  const home = await getSquareCreds(homeLocationId);
+  // The common case needs no extra lookups.
+  if (!merchantId || (home?.merchantId && home.merchantId === merchantId)) return routeCardToAccount({ homeLocationId, home, cardMerchantId: merchantId, accounts: [] });
+  return routeCardToAccount({ homeLocationId, home, cardMerchantId: merchantId, accounts: await listSquareAccounts() });
+}
+
+/**
+ * Find which connected account holds a card whose account was never recorded:
+ * the home location's account first, then every other one. Returns null when no
+ * connected account has it.
+ */
+export async function locateSquareCard(cardId: string, homeLocationId: string): Promise<{ account: SquareAccount; card: SquareCard } | null> {
+  const accounts = await listSquareAccounts();
+  const ordered = [...accounts.filter((a) => a.locationId === homeLocationId), ...accounts.filter((a) => a.locationId !== homeLocationId)];
+  const tried = new Set<string>();
+  for (const account of ordered) {
+    const key = account.merchantId ?? account.locationId;
+    if (tried.has(key)) continue;
+    tried.add(key);
+    try {
+      const card = await squareGetCard(account.creds, cardId);
+      return { account, card };
+    } catch (e) {
+      if (e instanceof SquareApiError && (e.status === 404 || e.status === 403)) continue;
+      throw e;
+    }
+  }
+  return null;
 }
 
 /** True when the browser card form can also be rendered (needs the application id). */
@@ -274,7 +415,7 @@ export type SquareLocationInfo = { id: string; name: string; businessName: strin
 
 /** List the locations visible to an access token. Used to validate a token and pick the Square location. */
 export async function squareListLocations(creds: Pick<SquareCreds, "accessToken" | "env">): Promise<SquareLocationInfo[]> {
-  const data = await squareFetch({ ...creds, applicationId: null, locationId: "", webhookSignatureKey: null, source: "location" }, "/v2/locations");
+  const data = await squareFetch({ ...creds, applicationId: null, locationId: "", webhookSignatureKey: null, source: "location", merchantId: null }, "/v2/locations");
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return ((data.locations ?? []) as any[]).map((l) => ({
     id: l.id,
@@ -309,7 +450,20 @@ export async function squareCreateCustomer(creds: SquareCreds, input: {
 }
 
 // ---------- Cards on file ----------
-export type SquareCard = { id: string; brand: string; last4: string; expMonth: number; expYear: number; enabled: boolean };
+export type SquareCard = {
+  id: string;
+  brand: string;
+  last4: string;
+  expMonth: number;
+  expYear: number;
+  enabled: boolean;
+  /** The customer that owns the card, and the account (merchant) that holds it. */
+  customerId?: string | null;
+  merchantId?: string | null;
+  cardholderName?: string | null;
+  /** Same physical card → same fingerprint, within one account. */
+  fingerprint?: string | null;
+};
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function mapCard(c: any): SquareCard {
@@ -320,6 +474,10 @@ function mapCard(c: any): SquareCard {
     expMonth: Number(c.exp_month ?? 0),
     expYear: Number(c.exp_year ?? 0),
     enabled: c.enabled !== false,
+    customerId: c.customer_id ?? null,
+    merchantId: c.merchant_id ?? null,
+    cardholderName: c.cardholder_name ?? null,
+    fingerprint: c.fingerprint ?? null,
   };
 }
 
@@ -360,6 +518,61 @@ export async function squareGetCard(creds: SquareCreds, cardId: string): Promise
 
 export async function squareDisableCard(creds: SquareCreds, cardId: string): Promise<void> {
   await squareFetch(creds, `/v2/cards/${encodeURIComponent(cardId)}/disable`, { method: "POST" });
+}
+
+// ---------- Whole-account listings (linking cards that already exist in Square) ----------
+export type SquareCustomerRecord = {
+  id: string;
+  email: string | null;
+  phone: string | null;
+  givenName: string | null;
+  familyName: string | null;
+  referenceId: string | null;
+};
+
+/** Follow Square's cursor to the end of a list, waiting out rate limits. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function squareListAll(creds: SquareCreds, path: string, key: string): Promise<any[]> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const out: any[] = [];
+  let cursor: string | undefined;
+  let waits = 0;
+  for (let page = 0; page < 2000; page++) {
+    const url = cursor ? `${path}${path.includes("?") ? "&" : "?"}cursor=${encodeURIComponent(cursor)}` : path;
+    let data;
+    try {
+      data = await squareFetch(creds, url);
+    } catch (e) {
+      if (e instanceof SquareApiError && e.status === 429 && waits < 20) {
+        waits++;
+        await new Promise((r) => setTimeout(r, 1500));
+        page--;
+        continue;
+      }
+      throw e;
+    }
+    out.push(...(data[key] ?? []));
+    cursor = data.cursor;
+    if (!cursor) break;
+  }
+  return out;
+}
+
+/** Every enabled card on file in the account. */
+export async function squareListAllCards(creds: SquareCreds): Promise<SquareCard[]> {
+  return (await squareListAll(creds, "/v2/cards?include_disabled=false", "cards")).map(mapCard);
+}
+
+/** Every customer in the account. */
+export async function squareListAllCustomers(creds: SquareCreds): Promise<SquareCustomerRecord[]> {
+  return (await squareListAll(creds, "/v2/customers?limit=100", "customers")).map((c) => ({
+    id: c.id,
+    email: c.email_address ?? null,
+    phone: c.phone_number ?? null,
+    givenName: c.given_name ?? null,
+    familyName: c.family_name ?? null,
+    referenceId: c.reference_id ?? null,
+  }));
 }
 
 // ---------- Charges (Payments) ----------

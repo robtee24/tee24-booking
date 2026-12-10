@@ -626,7 +626,7 @@ export async function createSale(loc: LocationFull, req: CreateSaleRequest, acto
       const square = await getSquareCreds(loc.id);
       if (!square) throw new PosError("Square is not connected for this location", 409);
       const sq = await squareCreatePayment(square, { amountCents: totals.totalCents, currency: loc.currency, sourceId: payment.sourceId, idempotencyKey, note: `POS sale at ${loc.name}` });
-      await prisma.charge.update({ where: { id: charge.id }, data: { status: sq.status === "COMPLETED" ? "SUCCEEDED" : sq.status, squarePaymentId: sq.id } });
+      await prisma.charge.update({ where: { id: charge.id }, data: { status: sq.status === "COMPLETED" ? "SUCCEEDED" : sq.status, squarePaymentId: sq.id, squareMerchantId: square.merchantId } });
       if (sq.status !== "COMPLETED" && sq.status !== "APPROVED") throw new PosError(`Card payment ${sq.status.toLowerCase()}`, 402);
     } catch (e) {
       await prisma.charge.update({ where: { id: charge.id }, data: { status: "FAILED", failureReason: e instanceof Error ? e.message.slice(0, 500) : "failed" } }).catch(() => {});

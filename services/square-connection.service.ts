@@ -72,6 +72,8 @@ export async function saveSquareConnection(input: SaveSquareConnectionInput) {
     squareApplicationId: (input.applicationId ?? "").trim() || null,
     squareLocationId,
     squareMerchantName: chosen.businessName ?? chosen.name,
+    // The account itself. Cards on file belong to it, not to the Square location above.
+    squareMerchantId: chosen.merchantId ?? null,
     squareConnectedAt: new Date(),
   };
   if (newToken) data.squareAccessTokenEnc = encryptSecret(newToken);
@@ -107,6 +109,7 @@ export async function disconnectSquare(locationId: string, actorId?: string | nu
       squareAccessTokenEnc: null,
       squareWebhookSignatureKeyEnc: null,
       squareMerchantName: null,
+      squareMerchantId: null,
       squareConnectedAt: null,
     },
   });

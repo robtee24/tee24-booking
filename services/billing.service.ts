@@ -9,6 +9,10 @@
  * Square interactions:
  *  - Credentials are resolved per location (`getSquareCreds(locationId)`); when a
  *    location has no Square connection only manual (cash/other) collection is possible.
+ *  - A card on file is charged through the Square account that holds it
+ *    (`PaymentMethod.squareMerchantId`), which is not always the invoice's location:
+ *    the other connected accounts are the backup. Refunds follow the account the
+ *    payment went through (`Charge.squareMerchantId`).
  *  - All charges/refunds carry an idempotency key derived from invoice/charge id + attempt
  *  - Payment / refund IDs are stored to reconcile against Square webhook events
  *
@@ -27,7 +31,8 @@ import { emitMemberEvent } from "@/lib/events";
 import { sendEmail } from "@/lib/notify";
 import { adminRoutes } from "@/lib/admin/routes";
 import {
-  getSquareCreds,
+  getSquareCredsForAccount,
+  locateSquareCard,
   requireSquare,
   squareCreateCardOnFile,
   squareCreateCustomer,
@@ -35,7 +40,10 @@ import {
   squareCreateRefund,
   squareDisableCard,
   squareFailureReason,
+  SQUARE_NOT_CONNECTED,
+  type SquareCreds,
 } from "@/lib/square";
+import { isMigrationFrozen } from "@/lib/migration-freeze";
 import type { Invoice, Location, Prisma } from "@prisma/client";
 import { memberBaseUrl } from "@/lib/public-url";
 import { isRecurringMembership, oneTimeEndDate } from "@/lib/membership-pricing";
@@ -522,6 +530,45 @@ export async function onInvoiceChargeFailed(
 // Charges
 // ---------------------------------------------------------------------------
 
+const SQUARE_MANUAL_ONLY = "Square is not connected for this location — collect this payment manually (cash/other).";
+
+/**
+ * The Square credentials that can charge a card on file, and the customer that
+ * owns it there.
+ *
+ * A card belongs to one Square account. When we know which (`squareMerchantId`)
+ * we charge through that account even if the invoice belongs to another location.
+ * When it was never recorded we look the card up — the invoice's location first,
+ * then every other connected account — and remember the answer. A card that no
+ * connected account holds is left to fail at Square exactly as before, so it is
+ * recorded as a declined payment and the member is asked for a new card.
+ */
+async function cardChargeRoute(
+  homeLocationId: string,
+  pm: { id: string; squareCardId: string | null; squareMerchantId: string | null; squareCustomerId: string | null },
+  memberCustomerId: string | null,
+): Promise<{ creds: SquareCreds; customerId: string | undefined; viaOtherAccount: boolean }> {
+  let merchantId = pm.squareMerchantId;
+  let customerId = pm.squareCustomerId;
+  if (!merchantId && pm.squareCardId) {
+    try {
+      const found = await locateSquareCard(pm.squareCardId, homeLocationId);
+      if (found?.account.merchantId) {
+        merchantId = found.account.merchantId;
+        customerId = customerId ?? found.card.customerId ?? null;
+        await getPrisma().paymentMethod.update({ where: { id: pm.id }, data: { squareMerchantId: merchantId, squareCustomerId: customerId } });
+      }
+    } catch (e) {
+      // Square can't be asked right now — charge through the invoice's location as before.
+      console.warn(`[billing] could not look up which Square account holds card ${pm.id}`, e);
+    }
+  }
+  const route = await getSquareCredsForAccount(homeLocationId, merchantId);
+  if (!route.ok) throw new Error(route.reason === SQUARE_NOT_CONNECTED ? SQUARE_MANUAL_ONLY : route.reason);
+  // The member's own customer id belongs to their home account: never send it to another one.
+  return { creds: route.creds, viaOtherAccount: route.viaOtherAccount, customerId: customerId ?? (route.viaOtherAccount ? undefined : (memberCustomerId ?? undefined)) };
+}
+
 export type RunChargeInput = {
   invoiceId: string;
   paymentMethodId: string;
@@ -545,7 +592,6 @@ export async function runCharge(input: RunChargeInput) {
     include: { member: { select: { id: true, firstName: true, lastName: true, email: true, organizationId: true, locationId: true, squareCustomerId: true } } },
   });
   if (!inv) throw new Error("Invoice not found");
-  const square = await requireSquare(inv.locationId, "Square is not connected for this location — collect this payment manually (cash/other).");
   if ((PAID_STATUSES as readonly string[]).includes(inv.status)) throw new Error("Invoice already paid");
   if (inv.status === "CANCELLED") throw new Error("Invoice was written off");
 
@@ -556,6 +602,9 @@ export async function runCharge(input: RunChargeInput) {
 
   const amountCents = input.amountCents ?? invoiceRemainingCents(inv);
   if (amountCents <= 0) throw new Error("Nothing to charge");
+
+  // The card's own Square account, which is not always the invoice's location.
+  const { creds: square, customerId, viaOtherAccount } = await cardChargeRoute(inv.locationId, pm, inv.member.squareCustomerId);
 
   const attemptCount = await prisma.charge.count({ where: { invoiceId: inv.id } });
   const idempotencyKey = `inv_${inv.id}_attempt_${attemptCount + 1}`;
@@ -569,6 +618,7 @@ export async function runCharge(input: RunChargeInput) {
       paymentMethodId: pm.id,
       organizationId: inv.organizationId,
       locationId: inv.locationId,
+      squareMerchantId: square.merchantId,
       amountCents,
       status: "PENDING",
       idempotencyKey,
@@ -580,7 +630,7 @@ export async function runCharge(input: RunChargeInput) {
     const result = await squareCreatePayment(square, {
       amountCents,
       sourceId: pm.squareCardId,
-      customerId: inv.member.squareCustomerId ?? undefined,
+      customerId,
       idempotencyKey,
       note: input.note ?? `Invoice #${inv.number}`,
       referenceId: inv.id,
@@ -603,6 +653,7 @@ export async function runCharge(input: RunChargeInput) {
       entityType: "Charge",
       entityId: charge.id,
       after: updated,
+      metadata: viaOtherAccount ? { viaOtherSquareAccount: square.merchantId } : undefined,
     });
 
     if (succeeded) {
@@ -675,6 +726,7 @@ export async function chargeInvoiceWithSource(input: {
       subscriptionId: inv.subscriptionId,
       organizationId: inv.organizationId,
       locationId: inv.locationId,
+      squareMerchantId: square.merchantId,
       amountCents,
       status: "PENDING",
       idempotencyKey,
@@ -901,8 +953,10 @@ export async function refundCharge(input: RefundInput) {
   if (input.asCredit) {
     await addCredit({ memberId: charge.memberId!, amountCents: input.amountCents, type: "REFUND_AS_CREDIT", reason: input.reason ?? `Refund of charge ${charge.id}`, actorId: input.actorId });
   } else if (charge.squarePaymentId) {
-    const square = charge.locationId ? await getSquareCreds(charge.locationId) : null;
-    if (!square) throw new Error("Square is not connected for this location — issue the refund as account credit or record it manually");
+    // A refund goes back through the account that took the payment.
+    const route = charge.locationId ? await getSquareCredsForAccount(charge.locationId, charge.squareMerchantId) : null;
+    if (!route?.ok) throw new Error("Square is not connected for this location — issue the refund as account credit or record it manually");
+    const square = route.creds;
     const idempotencyKey = `refund_${charge.id}_${alreadyRefunded + input.amountCents}`;
     const sq = await squareCreateRefund(square, {
       paymentId: charge.squarePaymentId,
@@ -1065,6 +1119,19 @@ export async function ensureSquareCustomer(memberId: string): Promise<string> {
 }
 
 /**
+ * Should saving a new default card immediately charge the member's overdue invoices?
+ *
+ * Normally yes, unless the caller said no. While the migration freeze is on, the
+ * overdue invoices in the console are copies of ones GymDesk is still collecting,
+ * so charging them here would bill the member twice: then it only happens when
+ * the caller asked for it outright (staff ticking "charge the overdue balance").
+ */
+export function shouldCollectOnCardSave(requested: boolean | undefined, migrationFrozen: boolean): boolean {
+  if (requested !== undefined) return requested;
+  return !migrationFrozen;
+}
+
+/**
  * Vault a tokenized card as a PaymentMethod on the member (admin, portal, signup).
  * The first card (or `setDefault`) becomes the default.
  */
@@ -1078,7 +1145,8 @@ export async function vaultCard(input: {
   /**
    * When the card becomes the default, charge the member's overdue invoices to it
    * straight away. On by default (a member adding a card is fixing a declined
-   * payment); staff adding a card for a member choose explicitly.
+   * payment); staff adding a card for a member choose explicitly. While the
+   * migration freeze is on the default is off — see `shouldCollectOnCardSave`.
    */
   collectOpenInvoices?: boolean;
 }) {
@@ -1105,6 +1173,9 @@ export async function vaultCard(input: {
     create: {
       memberId: input.memberId,
       squareCardId: card.id,
+      // The account the card was just saved into, and its owner there.
+      squareMerchantId: card.merchantId ?? square.merchantId,
+      squareCustomerId: customerId,
       source: "CARD",
       brand: card.brand,
       last4: card.last4,
@@ -1113,13 +1184,13 @@ export async function vaultCard(input: {
       isDefault: false,
       status: "ACTIVE",
     },
-    update: { brand: card.brand, last4: card.last4, expMonth: card.expMonth, expYear: card.expYear, status: "ACTIVE" },
+    update: { squareMerchantId: card.merchantId ?? square.merchantId, squareCustomerId: customerId, brand: card.brand, last4: card.last4, expMonth: card.expMonth, expYear: card.expYear, status: "ACTIVE" },
   });
   if (makeDefault) await setDefaultPaymentMethod(input.memberId, pm.id, input.actorId ?? undefined);
 
   // A fresh default card is the member fixing a declined payment — collect right away
   // instead of waiting for the next dunning retry (which may already be exhausted).
-  if (makeDefault && input.collectOpenInvoices !== false) {
+  if (makeDefault && shouldCollectOnCardSave(input.collectOpenInvoices, isMigrationFrozen())) {
     void keepAlive(retryOpenInvoicesForMember(input.memberId, input.actorId ?? undefined).catch((e) => console.warn("[billing] retry after card add failed", e)));
   }
 
@@ -1167,8 +1238,9 @@ export async function removePaymentMethod(paymentMethodId: string, actorId?: str
   const pm = await prisma.paymentMethod.findUnique({ where: { id: paymentMethodId }, include: { member: { select: { locationId: true } } } });
   if (!pm) throw new Error("Payment method not found");
   if (pm.squareCardId) {
-    const square = await getSquareCreds(pm.member.locationId);
-    if (square) await squareDisableCard(square, pm.squareCardId).catch((e) => console.warn("[billing] square disable card failed", e));
+    // Disable it in the account that holds it (not always the member's location).
+    const route = await getSquareCredsForAccount(pm.member.locationId, pm.squareMerchantId);
+    if (route.ok) await squareDisableCard(route.creds, pm.squareCardId).catch((e) => console.warn("[billing] square disable card failed", e));
   }
   await prisma.paymentMethod.delete({ where: { id: paymentMethodId } });
   if (pm.isDefault) {
