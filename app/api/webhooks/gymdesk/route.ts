@@ -34,7 +34,10 @@ function findField(obj: any, ...keys: string[]): string {
   for (const key of keys) {
     const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "");
     if (lower[normalized] !== undefined && lower[normalized] !== null && lower[normalized] !== "") {
-      return String(lower[normalized]).trim();
+      const value = String(lower[normalized]).trim();
+      // GymDesk sends unresolved template placeholders (e.g. "{membership_title}") when a field is empty.
+      if (/^\{[a-z0-9_ .-]*\}$/i.test(value)) continue;
+      return value;
     }
   }
   return "";
