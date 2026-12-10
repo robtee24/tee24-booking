@@ -295,13 +295,15 @@ The z-order was checked and is not the cause: IDRAMonitor's fullscreen always-on
 
 - `electron tools\repro\toolbar-clicks.js --user-data-dir=<scratch>`: strip up, click, strip down, several times. 1.4.6: first click arrives, the rest do not (`inner=hidden`). 1.4.7: all arrive.
 - `electron tools\repro\strip-modal.js --user-data-dir=<scratch>`: strip up, modal window up and away, click. It turns occlusion tracking off only if `dist/main/index.js` does, so it fails if that line is lost; `--with-occlusion` shows the fault.
-- `tools\repro\clicktest.ps1 -Sessions 3 -Modal [-KioskProc electron]`: the same against real GSPro started through IDRAMonitor, beside a running kiosk. 1.4.7 run from source: 3 sessions, 6 strip clicks each (2 on arrival, 2 after each of two Help modals), all worked.
+- `tools\repro\clicktest.ps1 -Sessions 3 -Modal [-KioskProc electron]`: the same against real GSPro started through IDRAMonitor, beside a running kiosk. 1.4.7 run from source: 3 sessions, 6 strip clicks each (2 on arrival, 2 after each of two Help modals), all worked. The released 1.4.7 passed the same run after the test PC's installed kiosk (registered as Clarksville bay 8) had updated itself to it at its next start.
 
 **Not verified:** a touch screen or a real bay; the league scorecard capture (it now rebuilds the strip mid-session; same code path as a new session, not run); the admin "Back to kiosk" card.
 
 **Seen while testing, not changed:** closing a modal in the first seconds after GSPro's window appears (it is still loading) makes Windows mark GSPro "Not Responding" for a few seconds, because the kiosk hands it the keyboard at that moment. Windows drops scripted input while that lasts, so the test scripts cannot say whether the strip works during those seconds; `clicktest.ps1` reports such clicks as `NO RESULT` rather than as failures. GSPro recovered by itself each time.
 
-**Bays still on 1.4.5 / 1.4.6:** restarting the kiosk gives a working strip until the first modal or the end of the first session, whichever comes first.
+Also seen, not changed: a modal that is still open when the session ends is still open, over the strip, when the next session starts (the strip is not clickable under a modal, by design). It happened when the test script failed to close Help.
+
+**Released 10 Dec 2026** (`kiosk-v1.4.7`). **Bays still on 1.4.5 / 1.4.6** get it at their next kiosk start, or from the 6-hourly check once the bay is free; until then, restarting the kiosk gives a working strip until the first modal or the end of the first session, whichever comes first.
 
 ### Remote-support server (deployed 27 Oct 2026)
 
