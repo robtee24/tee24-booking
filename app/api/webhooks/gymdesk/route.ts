@@ -153,7 +153,11 @@ async function handleNewMember(body: any, locationSlug: string, statusOverride: 
     : "ACTIVE";
 
   const emailKey = { locationId_email: { locationId: location.id, email: fields.email.toLowerCase().trim() } };
-  const previous = memberStatus === "CANCELLED" ? await getPrisma().member.findUnique({ where: emailKey, select: { status: true } }) : null;
+  const existing = await getPrisma().member.findUnique({ where: emailKey, select: { status: true, mergedIntoId: true } });
+  // An account that was merged into another one is history only: GymDesk still
+  // knows the old record, but it must not come back to life (or change) here.
+  if (existing?.mergedIntoId) return NextResponse.json({ ok: true, memberId: existing.mergedIntoId, merged: true });
+  const previous = memberStatus === "CANCELLED" ? existing : null;
 
   const member = await getPrisma().member.upsert({
     where: emailKey,
@@ -221,7 +225,8 @@ async function handleStatusChange(body: any, locationSlug: string, statusOverrid
     );
   }
 
-  const where: any = { email: fields.email.toLowerCase().trim() };
+  // Merged accounts are history only; a status change for the old GymDesk record never touches them.
+  const where: any = { email: fields.email.toLowerCase().trim(), mergedIntoId: null };
 
   if (locationSlug) {
     const location = await getPrisma().location.findUnique({
