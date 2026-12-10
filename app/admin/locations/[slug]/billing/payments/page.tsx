@@ -58,9 +58,9 @@ export default async function PaymentsPage({
   const pages = Math.max(1, Math.ceil(matching / PAGE_SIZE));
   const page = Math.min(pages, Math.max(1, Math.floor(Number(sp.page)) || 1));
 
-  // Renewals still to come this month have no invoice yet; they are listed
-  // under Scheduled and counted in its badge.
-  const renewalScope = { locationId: location.id, timeZone: location.timezone, filter: base };
+  // Renewals that have not been invoiced yet are listed under Scheduled and
+  // counted in its badge: every membership payment due in the coming month.
+  const renewalScope = { locationId: location.id, timeZone: location.timezone, filter: base, span: "next-month" as const };
   const [rows, counts, renewals, renewalCount, member, members] = await Promise.all([
     queryInvoices({ ...filter, take: PAGE_SIZE, skip: (page - 1) * PAGE_SIZE }),
     countInvoicesByTab(location.id, base),

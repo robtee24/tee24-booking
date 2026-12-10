@@ -1,7 +1,7 @@
 // Scheduled payments for the rest of the month: which days count, which
 // memberships count, and how the list is grouped. Pure logic only (no database).
 import { describe, expect, it } from "vitest";
-import { buildRenewalWhere, formatRenewalDay, groupRenewalsByDay, renewalAmountCents, restOfMonthWindow, type UpcomingRenewal } from "@/services/upcoming-renewals.service";
+import { buildRenewalWhere, formatRenewalDay, groupRenewalsByDay, nextMonthWindow, renewalAmountCents, restOfMonthWindow, type UpcomingRenewal } from "@/services/upcoming-renewals.service";
 
 const iso = (d: Date) => d.toISOString();
 const DEC_10 = restOfMonthWindow(new Date("2026-12-10T15:00:00Z"), "America/New_York");
@@ -42,6 +42,29 @@ describe("restOfMonthWindow", () => {
 
   it("falls back to Eastern time when the location's time zone is unusable", () => {
     expect(iso(restOfMonthWindow(new Date("2026-12-11T02:30:00Z"), "Not/AZone").from)).toBe("2026-12-10T00:00:00.000Z");
+  });
+});
+
+describe("nextMonthWindow", () => {
+  it("runs from today through the same day next month, so every monthly membership appears once", () => {
+    const w = nextMonthWindow(new Date("2026-12-10T15:00:00Z"), "America/New_York");
+    expect(iso(w.from)).toBe("2026-12-10T00:00:00.000Z");
+    expect(w.lastDay).toBe("2027-01-10");
+    // Paid on the 9th, next due Jan 9: listed. Charged today and moved on to Jan 10: still listed.
+    for (const stored of ["2026-12-10T12:00:00Z", "2026-12-31T12:00:00Z", "2027-01-09T12:00:00Z", "2027-01-10T12:00:00Z"]) {
+      const d = new Date(stored);
+      expect(d >= w.from && d < w.to, stored).toBe(true);
+    }
+    for (const stored of ["2026-12-09T12:00:00Z", "2027-01-11T00:00:00Z"]) {
+      const d = new Date(stored);
+      expect(d >= w.from && d < w.to, stored).toBe(false);
+    }
+  });
+
+  it("rolls the 29th–31st to the end of a shorter month", () => {
+    expect(nextMonthWindow(new Date("2027-01-31T18:00:00Z"), "America/New_York").lastDay).toBe("2027-02-28");
+    expect(nextMonthWindow(new Date("2028-01-30T18:00:00Z"), "America/New_York").lastDay).toBe("2028-02-29");
+    expect(nextMonthWindow(new Date("2026-12-31T18:00:00Z"), "America/New_York").lastDay).toBe("2027-01-31");
   });
 });
 

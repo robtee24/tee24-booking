@@ -1,6 +1,7 @@
 /**
- * Upcoming membership renewals — payments that are due between today and the
- * end of the month but have no invoice yet.
+ * Upcoming membership renewals — payments that are due soon but have no
+ * invoice yet. The billing overview looks to the end of this month; the
+ * Scheduled tab looks a full month ahead so it lists every paying member.
  *
  * An invoice only exists once a renewal has been billed, so the "Scheduled"
  * invoice list on its own misses almost everything still to come this month.
@@ -72,6 +73,28 @@ export function restOfMonthWindow(now: Date, timeZone: string): RenewalWindow {
   const to = new Date(Date.UTC(y, m + 1, 1));
   return { from: new Date(Date.UTC(y, m, d)), to, lastDay: ymd(new Date(to.getTime() - 86_400_000)) };
 }
+
+/**
+ * Today through the same day next month (inclusive), by the location's calendar.
+ *
+ * A monthly membership renews exactly once in any one-month stretch, so this
+ * window lists every paying member once: the rest of this month plus the
+ * members who already paid this month and are next due early next month.
+ * The 31st rolls to the last day of a shorter month.
+ */
+export function nextMonthWindow(now: Date, timeZone: string): RenewalWindow {
+  const { from } = restOfMonthWindow(now, timeZone);
+  const y = from.getUTCFullYear();
+  const m = from.getUTCMonth();
+  const daysNextMonth = new Date(Date.UTC(y, m + 2, 0)).getUTCDate();
+  const last = new Date(Date.UTC(y, m + 1, Math.min(from.getUTCDate(), daysNextMonth)));
+  return { from, to: new Date(last.getTime() + 86_400_000), lastDay: ymd(last) };
+}
+
+/** How far ahead to look: to the end of this month, or a full month from today. */
+export type RenewalSpan = "month-end" | "next-month";
+
+const windowFor = (span: RenewalSpan | undefined, now: Date, timeZone: string) => (span === "next-month" ? nextMonthWindow(now, timeZone) : restOfMonthWindow(now, timeZone));
 
 /**
  * Which memberships count as an upcoming payment.
@@ -153,8 +176,10 @@ export async function listUpcomingRenewals(input: {
   taxRateBps: number;
   now?: Date;
   filter?: RenewalFilter;
+  /** Defaults to the rest of this month. */
+  span?: RenewalSpan;
 }): Promise<{ window: RenewalWindow; rows: UpcomingRenewal[]; totalCents: number; migrationFrozen: boolean }> {
-  const window = restOfMonthWindow(input.now ?? new Date(), input.timeZone);
+  const window = windowFor(input.span, input.now ?? new Date(), input.timeZone);
   const migrationFrozen = isMigrationFrozen();
   const { phoneDigits } = parseInvoiceSearch(input.filter?.q);
   const where = buildRenewalWhere({ locationId: input.locationId, window, migrationFrozen, filter: input.filter }, phoneDigits ? await memberIdsMatchingPhone(phoneDigits) : []);
@@ -220,8 +245,8 @@ export async function listUpcomingRenewals(input: {
   return { window, rows, totalCents: rows.reduce((sum, r) => sum + r.amountCents, 0), migrationFrozen };
 }
 
-/** How many renewals are still to come this month (same rules as the list). */
-export async function countUpcomingRenewals(input: { locationId: string; timeZone: string; now?: Date; filter?: RenewalFilter }): Promise<number> {
+/** How many payments the list above would show (same rules, including dropping complimentary memberships). */
+export async function countUpcomingRenewals(input: { locationId: string; timeZone: string; now?: Date; filter?: RenewalFilter; span?: RenewalSpan }): Promise<number> {
   return (await listUpcomingRenewals({ ...input, taxRateBps: 0 })).rows.length;
 }
 

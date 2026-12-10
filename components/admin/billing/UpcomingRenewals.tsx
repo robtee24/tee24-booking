@@ -4,7 +4,7 @@ import { adminRoutes } from "@/lib/admin/routes";
 import { formatRenewalDay, groupRenewalsByDay, type UpcomingRenewal } from "@/services/upcoming-renewals.service";
 
 /**
- * Every membership payment still to come this month, day by day.
+ * Every membership payment still to come in the window shown, day by day.
  * These have no invoice yet, so each row opens the member rather than an invoice.
  */
 export function UpcomingRenewals({
@@ -22,7 +22,7 @@ export function UpcomingRenewals({
   totalCents: number;
   /** Today, YYYY-MM-DD, by the location's calendar. */
   today: string;
-  /** Last day of the month, YYYY-MM-DD. */
+  /** Last day listed, YYYY-MM-DD. */
   lastDay: string;
   currency?: string;
   migrationFrozen: boolean;
@@ -38,8 +38,8 @@ export function UpcomingRenewals({
           <h2 className="text-apple-lg font-semibold text-apple-text">Membership renewals through {through}</h2>
           <p className="text-apple-sm text-apple-text-secondary">
             {migrationFrozen
-              ? "Memberships due to renew between today and the end of the month. GymDesk collects these; each one moves to Paid once its payment is brought into the console."
-              : "Memberships due to renew between today and the end of the month. Each one is invoiced and charged to the card on file on its renewal date."}
+              ? `Every membership payment due from today through ${through}. GymDesk collects these; each one moves to Paid once its payment is brought into the console.`
+              : `Every membership payment due from today through ${through}. Each one is invoiced and charged to the card on file on its renewal date.`}
           </p>
         </div>
         <div className="shrink-0 sm:text-right">
