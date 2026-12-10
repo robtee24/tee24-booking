@@ -257,6 +257,31 @@ export function planCardLinks(input: {
   return rows;
 }
 
+/** One of a member's cards as it stands once the links are stored. */
+export type DefaultCandidate = {
+  id: string;
+  isDefault: boolean;
+  status: string;
+  /** Has a Square token. */
+  chargeable: boolean;
+  /** Linked in this run: in the member's own location's account, in another account, or not at all. */
+  linkedNow: "HOME" | "OTHER" | null;
+};
+
+/**
+ * Which card should become the member's default after linking, or null to leave
+ * things as they are. Only when the default card cannot be charged and a card
+ * linked in this run can: the home-account card first, then one in another account.
+ * A default that can be charged is never replaced.
+ */
+export function pickDefaultAfterLinking(cards: DefaultCandidate[]): string | null {
+  const live = cards.filter((c) => c.status !== "EXPIRED");
+  if (live.some((c) => c.isDefault && c.chargeable)) return null;
+  const linked = live.filter((c) => c.linkedNow && c.chargeable);
+  if (!linked.length) return null;
+  return [...linked].sort((a, b) => Number(b.linkedNow === "HOME") - Number(a.linkedNow === "HOME") || a.id.localeCompare(b.id))[0].id;
+}
+
 export type CardLinkSummary = Record<CardLinkOutcome, number> & { total: number; alsoInOtherAccount: number; byMatch: Record<MatchedBy, number> };
 
 /** Counts for a set of plan rows; `byMatch` counts links by their strongest evidence. */

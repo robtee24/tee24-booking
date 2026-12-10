@@ -8,8 +8,10 @@
  *   npx tsx --env-file=.env.local scripts/link-square-cards.ts --undo <undo.json>
  *                                                                              take back one --write run
  *
- * Options: --out <dir>   where the files go (default ~/Tee24-backups/square-card-link-<timestamp>)
- *          --no-files    dry run without writing review files
+ * Options: --out <dir>          where the files go (default ~/Tee24-backups/square-card-link-<timestamp>)
+ *          --no-files           dry run without writing review files
+ *          --switch-defaults    with --write: for active members whose default card cannot be
+ *                               charged, make a card linked in this run their default
  *
  * A dry run reads Square and the database and changes neither. --write stores
  * which Square card backs each card row; it never charges anything. It needs the
@@ -100,7 +102,7 @@ async function main() {
   if (value("--undo")) {
     const undo = JSON.parse(fs.readFileSync(value("--undo")!, "utf8")) as CardLinkUndo;
     const r = await undoCardLinks(undo);
-    console.log(`undone: ${r.paymentMethods} card rows unlinked, ${r.members} member customer ids cleared, ${r.locations} location account ids cleared`);
+    console.log(`undone: ${r.paymentMethods} card rows unlinked, ${r.defaults} default cards put back, ${r.members} member customer ids cleared, ${r.locations} location account ids cleared`);
     return;
   }
 
@@ -108,10 +110,11 @@ async function main() {
     const planFile = value("--plan");
     if (!planFile) throw new Error("--write needs --plan <plan.json> from a dry run you have reviewed");
     const plan = JSON.parse(fs.readFileSync(planFile, "utf8")) as CardLinkPlan;
-    const result = await applyCardLinkPlan(plan);
+    const result = await applyCardLinkPlan(plan, { switchDefaults: flag("--switch-defaults") });
     fs.mkdirSync(outDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(outDir, "undo.json"), JSON.stringify(result.undo, null, 1), { mode: 0o600 });
     console.log(`linked ${result.linked} cards; skipped ${result.skipped.length}`);
+    if (flag("--switch-defaults")) console.log(`default card moved to a linked card for ${result.defaultsSwitched} active members`);
     const why = new Map<string, number>();
     for (const s of result.skipped) why.set(s.why, (why.get(s.why) ?? 0) + 1);
     for (const [k, n] of why) console.log(`   ${n} skipped: ${k}`);

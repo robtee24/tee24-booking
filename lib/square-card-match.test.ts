@@ -3,7 +3,7 @@
 // cases that must NOT link matter as much as the ones that do.
 import { describe, expect, it } from "vitest";
 import type { SquareCard, SquareCustomerRecord } from "@/lib/square";
-import { identityMatch, isCardExpired, normalizeName, normalizePhone, planCardLinks, summarizeCardLinks, type MatchAccount, type MatchMember, type MatchPaymentMethod } from "@/lib/square-card-match";
+import { identityMatch, isCardExpired, normalizeName, normalizePhone, pickDefaultAfterLinking, planCardLinks, summarizeCardLinks, type DefaultCandidate, type MatchAccount, type MatchMember, type MatchPaymentMethod } from "@/lib/square-card-match";
 
 const NOW = new Date("2026-12-10T12:00:00Z");
 const LOU = "loc_louisville";
@@ -161,6 +161,33 @@ describe("planCardLinks", () => {
   it("looks only in other accounts when the member's location has no Square connection", () => {
     const [row] = plan({ accounts: [account(CLK, [card({ merchantId: "M_CLK" })], [customer()])] });
     expect(row).toMatchObject({ outcome: "LINK_OTHER", accountLocationId: CLK });
+  });
+});
+
+describe("pickDefaultAfterLinking", () => {
+  const c = (id: string, over: Partial<DefaultCandidate> = {}): DefaultCandidate => ({ id, isDefault: false, status: "ACTIVE", chargeable: false, linkedNow: null, ...over });
+
+  it("leaves a default card that can be charged alone", () => {
+    expect(pickDefaultAfterLinking([c("a", { isDefault: true, chargeable: true, linkedNow: "HOME" }), c("b", { chargeable: true, linkedNow: "HOME" })])).toBeNull();
+    expect(pickDefaultAfterLinking([c("a", { isDefault: true, chargeable: true }), c("b", { chargeable: true, linkedNow: "HOME" })])).toBeNull();
+  });
+
+  it("moves the default to a card linked in this run when the default cannot be charged", () => {
+    expect(pickDefaultAfterLinking([c("a", { isDefault: true }), c("b", { chargeable: true, linkedNow: "HOME" })])).toBe("b");
+  });
+
+  it("prefers the card in the member's own location's account", () => {
+    expect(pickDefaultAfterLinking([c("a", { isDefault: true }), c("b", { chargeable: true, linkedNow: "OTHER" }), c("c", { chargeable: true, linkedNow: "HOME" })])).toBe("c");
+  });
+
+  it("picks a linked card when the member has no default, or only an expired one", () => {
+    expect(pickDefaultAfterLinking([c("a"), c("b", { chargeable: true, linkedNow: "OTHER" })])).toBe("b");
+    expect(pickDefaultAfterLinking([c("a", { isDefault: true, status: "EXPIRED", chargeable: true }), c("b", { chargeable: true, linkedNow: "HOME" })])).toBe("b");
+  });
+
+  it("does nothing when no card was linked in this run", () => {
+    expect(pickDefaultAfterLinking([c("a", { isDefault: true }), c("b", { chargeable: true })])).toBeNull();
+    expect(pickDefaultAfterLinking([c("a", { isDefault: true }), c("b", { chargeable: true, linkedNow: "HOME", status: "EXPIRED" })])).toBeNull();
   });
 });
 

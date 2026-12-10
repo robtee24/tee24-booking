@@ -16,7 +16,7 @@
 import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
 import { credsFromLocationRow, invalidateSquareCreds, squareListAllCards, squareListAllCustomers, squareListLocations } from "@/lib/square";
-import { planCardLinks, type CardLinkPlanRow, type MatchAccount } from "@/lib/square-card-match";
+import { pickDefaultAfterLinking, planCardLinks, type CardLinkPlanRow, type MatchAccount } from "@/lib/square-card-match";
 
 export type LinkAccount = MatchAccount & { name: string; env: string; merchantName: string | null };
 
@@ -105,9 +105,11 @@ export type CardLinkUndo = {
   memberIds: string[];
   /** Locations whose Square account id was filled in (it was empty before). */
   locationIds: string[];
+  /** Members whose default card was moved to a card linked in this run. */
+  defaults?: { memberId: string; previousDefaultIds: string[]; newDefaultId: string }[];
 };
 
-export type CardLinkResult = { linked: number; skipped: { paymentMethodId: string; why: string }[]; undo: CardLinkUndo };
+export type CardLinkResult = { linked: number; defaultsSwitched: number; skipped: { paymentMethodId: string; why: string }[]; undo: CardLinkUndo };
 
 /** True once the migration that adds the account columns has been applied. */
 export async function cardAccountColumnsExist(): Promise<boolean> {
@@ -121,11 +123,15 @@ export async function cardAccountColumnsExist(): Promise<boolean> {
  * Store the links a plan decided on. Only LINK_HOME / LINK_OTHER rows are
  * written; each is re-checked first, so a row that changed since the plan was
  * made is skipped rather than overwritten. Charges nothing.
+ *
+ * `switchDefaults`: for current (ACTIVE) members whose default card cannot be
+ * charged, make a card linked in this run their default, so the card shown as
+ * the default is the one that is billed.
  */
-export async function applyCardLinkPlan(plan: CardLinkPlan, opts: { actorId?: string | null } = {}): Promise<CardLinkResult> {
+export async function applyCardLinkPlan(plan: CardLinkPlan, opts: { actorId?: string | null; switchDefaults?: boolean } = {}): Promise<CardLinkResult> {
   if (!(await cardAccountColumnsExist())) throw new Error("The database does not have the Square account columns yet — deploy the migration first.");
   const prisma = getPrisma();
-  const undo: CardLinkUndo = { appliedAt: new Date().toISOString(), paymentMethodIds: [], memberIds: [], locationIds: [] };
+  const undo: CardLinkUndo = { appliedAt: new Date().toISOString(), paymentMethodIds: [], memberIds: [], locationIds: [], defaults: [] };
   const skipped: CardLinkResult["skipped"] = [];
 
   for (const a of plan.accounts) {
@@ -161,28 +167,61 @@ export async function applyCardLinkPlan(plan: CardLinkPlan, opts: { actorId?: st
 
   invalidateSquareCreds();
   const linkedSet = new Set(undo.paymentMethodIds);
+  const linkedRows = plan.rows.filter((r) => linkedSet.has(r.paymentMethodId));
+
+  if (opts.switchDefaults) {
+    const linkedNow = new Map(linkedRows.map((r) => [r.paymentMethodId, r.outcome === "LINK_HOME" ? ("HOME" as const) : ("OTHER" as const)]));
+    const members = await prisma.member.findMany({
+      where: { id: { in: [...new Set(linkedRows.map((r) => r.memberId))] }, status: "ACTIVE" },
+      select: { id: true, paymentMethods: { select: { id: true, isDefault: true, status: true, squareCardId: true } } },
+    });
+    for (const m of members) {
+      const pick = pickDefaultAfterLinking(m.paymentMethods.map((p) => ({ id: p.id, isDefault: p.isDefault, status: p.status, chargeable: Boolean(p.squareCardId), linkedNow: linkedNow.get(p.id) ?? null })));
+      if (!pick) continue;
+      await prisma.$transaction([
+        prisma.paymentMethod.updateMany({ where: { memberId: m.id }, data: { isDefault: false } }),
+        prisma.paymentMethod.update({ where: { id: pick }, data: { isDefault: true } }),
+      ]);
+      undo.defaults!.push({ memberId: m.id, previousDefaultIds: m.paymentMethods.filter((p) => p.isDefault).map((p) => p.id), newDefaultId: pick });
+    }
+  }
+
+  const homeOf = new Map(plan.rows.map((r) => [r.memberId, r.homeLocationId]));
   for (const a of plan.accounts) {
-    const mine = plan.rows.filter((r) => linkedSet.has(r.paymentMethodId) && r.accountLocationId === a.locationId);
-    if (!mine.length) continue;
+    const mine = linkedRows.filter((r) => r.accountLocationId === a.locationId);
+    const defaultsSwitched = undo.defaults!.filter((d) => homeOf.get(d.memberId) === a.locationId).length;
+    if (!mine.length && !defaultsSwitched) continue;
     await audit({
       actorId: opts.actorId ?? undefined,
       action: "billing.payment-method-link",
       entityType: "Location",
       entityId: a.locationId,
-      after: { squareMerchantId: a.merchantId, cardsLinked: mine.length, forMembersOfOtherLocations: mine.filter((r) => r.outcome === "LINK_OTHER").length },
+      after: { squareMerchantId: a.merchantId, cardsLinked: mine.length, forMembersOfOtherLocations: mine.filter((r) => r.outcome === "LINK_OTHER").length, defaultCardsSwitchedForOwnMembers: defaultsSwitched },
     });
   }
-  return { linked: undo.paymentMethodIds.length, skipped, undo };
+  return { linked: undo.paymentMethodIds.length, defaultsSwitched: undo.defaults!.length, skipped, undo };
 }
 
 /** Take back exactly what one `applyCardLinkPlan` run stored. */
-export async function undoCardLinks(undo: CardLinkUndo): Promise<{ paymentMethods: number; members: number; locations: number }> {
+export async function undoCardLinks(undo: CardLinkUndo): Promise<{ paymentMethods: number; members: number; locations: number; defaults: number }> {
   const prisma = getPrisma();
+  // Defaults first, while the linked cards still exist as they were. A default
+  // that staff or the member has changed since is left alone.
+  let defaults = 0;
+  for (const d of undo.defaults ?? []) {
+    const still = await prisma.paymentMethod.findFirst({ where: { id: d.newDefaultId, memberId: d.memberId, isDefault: true }, select: { id: true } });
+    if (!still) continue;
+    await prisma.$transaction([
+      prisma.paymentMethod.updateMany({ where: { memberId: d.memberId }, data: { isDefault: false } }),
+      prisma.paymentMethod.updateMany({ where: { memberId: d.memberId, id: { in: d.previousDefaultIds } }, data: { isDefault: true } }),
+    ]);
+    defaults++;
+  }
   const [pm, m, l] = await prisma.$transaction([
     prisma.paymentMethod.updateMany({ where: { id: { in: undo.paymentMethodIds } }, data: { squareCardId: null, squareMerchantId: null, squareCustomerId: null } }),
     prisma.member.updateMany({ where: { id: { in: undo.memberIds } }, data: { squareCustomerId: null } }),
     prisma.location.updateMany({ where: { id: { in: undo.locationIds } }, data: { squareMerchantId: null } }),
   ]);
   invalidateSquareCreds();
-  return { paymentMethods: pm.count, members: m.count, locations: l.count };
+  return { paymentMethods: pm.count, members: m.count, locations: l.count, defaults };
 }
