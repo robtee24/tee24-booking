@@ -356,12 +356,14 @@ export async function computeDesiredAccessState(memberId: string): Promise<Desir
     }
   }
 
-  // Enabled — collect Kisi groups from all active subscriptions
+  // Enabled — collect Kisi groups from all active subscriptions. Doors follow the
+  // subscription's location (a merged account can hold memberships at both clubs).
   const groupIds: number[] = [];
   for (const sub of member.membershipSubscriptions) {
     const groups = (sub.plan.kisiDoorGroups as Record<string, number[]> | null) ?? null;
-    if (groups && member.locationId in groups) {
-      groupIds.push(...groups[member.locationId]);
+    const locId = sub.locationId ?? member.locationId;
+    if (groups && locId in groups) {
+      groupIds.push(...groups[locId]);
     }
   }
 

@@ -84,7 +84,13 @@ export async function findDuplicateGroups(locationId: string): Promise<Duplicate
   return groups;
 }
 
-export async function mergeMembers(opts: { survivorId: string; loserIds: string[]; actorId?: string }) {
+export async function mergeMembers(opts: {
+  survivorId: string;
+  loserIds: string[];
+  actorId?: string;
+  /** Fold an account from another location into the survivor. Child rows keep their own locationId. */
+  allowCrossLocation?: boolean;
+}) {
   const prisma = getPrisma();
   const losers = opts.loserIds.filter((id) => id !== opts.survivorId);
   if (losers.length === 0) throw new Error("Nothing to merge");
@@ -98,7 +104,7 @@ export async function mergeMembers(opts: { survivorId: string; loserIds: string[
   for (const loserId of losers) {
     const loser = await prisma.member.findUnique({ where: { id: loserId }, include: { memberTags: true, customFieldValues: true, family: true, paypalAccount: true } });
     if (!loser) continue;
-    if (loser.locationId !== survivor.locationId) throw new Error("Members must belong to the same location");
+    if (loser.locationId !== survivor.locationId && !opts.allowCrossLocation) throw new Error("Members must belong to the same location");
     if (loser.status === "MERGED") continue;
 
     await prisma.$transaction(async (tx) => {
@@ -189,7 +195,7 @@ export async function mergeMembers(opts: { survivorId: string; loserIds: string[
         where: { id: loserId },
         data: { status: "MERGED", mergedIntoId: survivor.id, familyAccountId: null, kisiAccessEnabled: false, kisiAccessReason: `Merged into ${survivor.id}` },
       });
-    });
+    }, { maxWait: 15_000, timeout: 120_000 }); // members with years of visits/messages exceed the 5s default
 
     void audit({
       organizationId: survivor.organizationId,
