@@ -9,6 +9,7 @@ const LABELS: Record<(typeof MEMBER_PROFILE_TABS)[number], string> = {
   payments: "Payments",
   documents: "Documents",
   attendance: "Attendance",
+  activity: "Activity",
   messaging: "Messaging",
   family: "Family",
   notes: "Notes",

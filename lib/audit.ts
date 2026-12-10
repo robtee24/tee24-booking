@@ -7,6 +7,7 @@
  * Failures here MUST NOT block the underlying business operation. We swallow and log.
  */
 import { getPrisma } from "@/lib/db";
+import { keepAlive } from "@/lib/background";
 
 export type AuditAction =
   // Member
@@ -66,7 +67,22 @@ export type AuditEntry = {
   userAgent?: string | null;
 };
 
-export async function audit(entry: AuditEntry): Promise<void> {
+/**
+ * Write one entry. Safe to call without awaiting (`void audit(...)`): the
+ * write is kept alive until it has finished even after the response is sent.
+ */
+export function audit(entry: AuditEntry): Promise<void> {
+  return keepAlive(writeAudit(entry));
+}
+
+async function writeAudit(input: AuditEntry): Promise<void> {
+  // The log's actor column points at an admin. When a member did this (the app,
+  // the portal), passing their id there is rejected by the database and the
+  // entry was silently lost — keep who it was in the metadata instead.
+  const byMember = input.actorRole === "MEMBER" && !!input.actorId;
+  const entry: AuditEntry = byMember
+    ? { ...input, actorId: null, metadata: { ...(input.metadata && typeof input.metadata === "object" ? input.metadata : {}), memberId: input.actorId } }
+    : input;
   try {
     await getPrisma().auditLog.create({
       data: {

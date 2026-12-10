@@ -21,6 +21,7 @@ export const MEMBER_PROFILE_TABS = [
   "payments",
   "documents",
   "attendance",
+  "activity",
   "messaging",
   "family",
   "notes",

@@ -17,6 +17,7 @@ import { kisiConfigured, kisiGetLock, kisiUnlockLock } from "@/lib/kisi";
 import { isMigrationFrozen } from "@/lib/migration-freeze";
 import { MobileError } from "@/services/mobile-auth.service";
 import { getVisitAllowance } from "@/services/visit-allowance.service";
+import { logDoorUnlock } from "@/services/attendance.service";
 
 export type GeoFix = { lat: number; lng: number; accuracy?: number | null };
 
@@ -202,6 +203,7 @@ export async function unlockDoorForMember(memberId: string, input: { locationId?
   const prisma = getPrisma();
   const status = await getDoorStatus(memberId, input);
   if (!status.canUnlock) {
+    await logDoorUnlock({ memberId, locationId: status.location.id, doorId: null, source: "MOBILE_APP", result: "DENIED", reason: status.blockedCode ?? "FORBIDDEN", occurredAt: new Date() });
     void audit({ actorId: memberId, actorRole: "MEMBER", action: "door.mobile-unlock-denied", entityType: "Location", entityId: status.location.id, metadata: { code: status.blockedCode, distanceMeters: status.distanceMeters } });
     throw new MobileError(status.blockedReason ?? "Unlock not allowed right now", 403, status.blockedCode ?? "FORBIDDEN", { status });
   }
@@ -287,6 +289,7 @@ export async function unlockDoorForMember(memberId: string, input: { locationId?
     }
   }
 
+  await logDoorUnlock({ memberId, locationId: status.location.id, doorId: door.id, visitId, source: "MOBILE_APP", occurredAt: now });
   void audit({ actorId: memberId, actorRole: "MEMBER", action: "door.mobile-unlock", entityType: "Door", entityId: door.id, after: { kisi: kisiMessage, visitId }, metadata: { locationId: status.location.id, distanceMeters: status.distanceMeters, newVisit } });
 
   const allowance = await getVisitAllowance(memberId, { timezone: status.location.timezone });

@@ -136,12 +136,12 @@ model Location {
   unlockRadiusMeters Int    @default(150)
 
   // Billing settings
-  currency         String @default("USD")
-  taxRateBps       Int    @default(0) // basis points, 825 = 8.25%
-  cardSurchargeBps Int    @default(0)
-  dunningRetryDays Json? // e.g. [3, 5, 7, 7] → 5 attempts inside a month
-  lateFeeCents     Int    @default(0)
-  overdueBlockDays Int? // null = never block access for overdue invoices
+  currency            String @default("USD")
+  taxRateBps          Int    @default(0) // basis points, 825 = 8.25%
+  cardSurchargeBps    Int    @default(0)
+  dunningRetryDays    Json? // e.g. [3, 5, 7, 7] → 5 attempts inside a month
+  lateFeeCents        Int    @default(0)
+  overdueBlockDays    Int? // null = never block access for overdue invoices
   // What happens when an invoice is still unpaid at the next renewal:
   // CANCEL    → void the invoice and end the membership (no stacked invoices)
   // KEEP_OPEN → leave it open and issue the next period's invoice as well
@@ -469,9 +469,10 @@ model Member {
   bookingCompanions       BookingCompanion[]
   leaguePlayers           LeaguePlayer[]
 
-  family        FamilyMember?
-  visitorRecord Visitor?         @relation("VisitorMemberLink")
-  kisiLinks     MemberKisiLink[]
+  family              FamilyMember?
+  visitorRecord       Visitor?                 @relation("VisitorMemberLink")
+  kisiLinks           MemberKisiLink[]
+  doorUnlocks         DoorUnlock[]
   // Family add-on subscriptions this member pays for.
   billedSubscriptions MembershipSubscription[] @relation("BilledSubscriptions")
 
@@ -683,9 +684,9 @@ model MembershipSubscription {
   invoices Invoice[]
   charges  Charge[]
 
-  billedTo       Member?                  @relation("BilledSubscriptions", fields: [billedToMemberId], references: [id], onDelete: SetNull)
-  familyOf       MembershipSubscription?  @relation("FamilySubscriptions", fields: [familyOfSubscriptionId], references: [id], onDelete: SetNull)
-  familyMembers  MembershipSubscription[] @relation("FamilySubscriptions")
+  billedTo      Member?                  @relation("BilledSubscriptions", fields: [billedToMemberId], references: [id], onDelete: SetNull)
+  familyOf      MembershipSubscription?  @relation("FamilySubscriptions", fields: [familyOfSubscriptionId], references: [id], onDelete: SetNull)
+  familyMembers MembershipSubscription[] @relation("FamilySubscriptions")
 
   @@index([memberId, status])
   @@index([planId])
@@ -1963,10 +1964,39 @@ model Door {
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  location Location? @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  location Location?    @relation(fields: [locationId], references: [id], onDelete: SetNull)
   visits   Visit[]
+  unlocks  DoorUnlock[]
 
   @@index([locationId])
+}
+
+/// One row per door unlock by a member (or a refused attempt from the app).
+/// A Visit rolls several unlocks into one check-in; this keeps each of them,
+/// so the member activity log can show every time the door was opened.
+model DoorUnlock {
+  id          String   @id @default(cuid())
+  memberId    String
+  locationId  String?
+  doorId      String?
+  visitId     String?
+  // SOURCE: KISI (Kisi app / fob / link) | MOBILE_APP (Tee24 app)
+  source      String
+  // RESULT: UNLOCKED | DENIED
+  result      String   @default("UNLOCKED")
+  /// Why a DENIED attempt was refused (blocked code from the app, e.g. OUT_OF_RANGE)
+  reason      String?
+  /// Kisi's id for the event. Unique, so re-reading the same event never counts twice.
+  kisiEventId String?  @unique
+  occurredAt  DateTime
+  createdAt   DateTime @default(now())
+
+  member Member @relation(fields: [memberId], references: [id], onDelete: Cascade)
+  door   Door?  @relation(fields: [doorId], references: [id], onDelete: SetNull)
+
+  @@index([memberId, occurredAt])
+  @@index([visitId])
+  @@index([locationId, source, occurredAt])
 }
 
 /// Generic key/value state for integrations (e.g. Kisi event sync cursor).

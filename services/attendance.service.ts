@@ -52,6 +52,11 @@ export async function ingestKisiUnlock(input: IngestKisiUnlockInput, opts?: { si
   // Idempotency: if we already processed this kisiEventId, no-op
   const existing = await prisma.visit.findUnique({ where: { kisiEventId: input.kisiEventId } });
   if (existing) return { visitId: existing.id, deduped: false };
+  // Repeat unlocks within a visit don't get their own Visit row, so the check
+  // above can't see them. The sync re-reads the last few minutes on every run:
+  // without this, the same unlock would be added to the visit's count each time.
+  const seen = await prisma.doorUnlock.findUnique({ where: { kisiEventId: input.kisiEventId }, select: { visitId: true } });
+  if (seen) return { visitId: seen.visitId, deduped: true };
 
   // Door: look up (or auto-register) the Kisi lock so admins can assign it to a location.
   const lockId = input.kisiDoorId && /^\d+$/.test(input.kisiDoorId) ? Number(input.kisiDoorId) : null;
@@ -103,6 +108,30 @@ export async function ingestKisiUnlock(input: IngestKisiUnlockInput, opts?: { si
   // user as the actor. The app already wrote a MOBILE_APP visit for the member a
   // moment earlier — attach this event to it instead of creating an unmatched row.
   if (!member) {
+    const near = { gte: addMinutes(input.unlockedAt, -3), lte: addMinutes(input.unlockedAt, 3) };
+    // The app logs each of its unlocks; tie this Kisi event to the one it reports.
+    const appUnlock = await prisma.doorUnlock.findFirst({
+      where: {
+        locationId,
+        source: "MOBILE_APP",
+        result: "UNLOCKED",
+        kisiEventId: null,
+        occurredAt: near,
+        ...(door ? { OR: [{ doorId: door.id }, { doorId: null }] } : {}),
+      },
+      orderBy: { occurredAt: "desc" },
+      select: { id: true, visitId: true },
+    });
+    if (appUnlock) {
+      const claimed = await prisma.doorUnlock.updateMany({ where: { id: appUnlock.id, kisiEventId: null }, data: { kisiEventId: input.kisiEventId } }).catch(() => ({ count: 0 }));
+      if (claimed.count) {
+        if (appUnlock.visitId) {
+          await prisma.visit.updateMany({ where: { id: appUnlock.visitId, kisiEventId: null }, data: { kisiEventId: input.kisiEventId } }).catch(() => {});
+        }
+        if (door && !opts?.silent) await prisma.door.update({ where: { id: door.id }, data: { lastUnlockAt: input.unlockedAt } }).catch(() => {});
+        return { visitId: appUnlock.visitId, deduped: true };
+      }
+    }
     const appVisit = await prisma.visit.findFirst({
       where: {
         locationId,
@@ -151,6 +180,10 @@ export async function ingestKisiUnlock(input: IngestKisiUnlockInput, opts?: { si
       orderBy: { enteredAt: "desc" },
     });
     if (recent) {
+      // Log the unlock first: its unique Kisi id is what stops a second copy of
+      // this event (a retry, an overlapping sync run) from being counted again.
+      const logged = await logDoorUnlock({ memberId: member.id, locationId, doorId: door?.id ?? null, visitId: recent.id, source: "KISI", kisiEventId: input.kisiEventId, occurredAt: input.unlockedAt });
+      if (!logged) return { visitId: recent.id, deduped: true };
       const earlier = input.unlockedAt < recent.enteredAt;
       await prisma.visit.update({
         where: { id: recent.id },
@@ -224,6 +257,10 @@ export async function ingestKisiUnlock(input: IngestKisiUnlockInput, opts?: { si
     },
   });
 
+  if (member) {
+    await logDoorUnlock({ memberId: member.id, locationId, doorId: door?.id ?? null, visitId: visit.id, source: "KISI", kisiEventId: input.kisiEventId, occurredAt: input.unlockedAt });
+  }
+
   // Door unlocks are how nearly every visit is recorded at a 24/7 facility, so they must
   // drive the same "visit.checked-in" automations as a front-desk check-in. Only the first
   // unlock of a visit gets here (later unlocks are deduped above), so this fires once per visit.
@@ -238,6 +275,44 @@ export async function ingestKisiUnlock(input: IngestKisiUnlockInput, opts?: { si
   }
 
   return { visitId: visit.id, deduped: false };
+}
+
+/**
+ * Record one door unlock (or a refused attempt) for the member activity log.
+ * Returns false when this Kisi event was already recorded — the caller should
+ * then leave the visit's unlock count alone. Never throws.
+ */
+export async function logDoorUnlock(input: {
+  memberId: string;
+  locationId: string | null;
+  doorId: string | null;
+  visitId?: string | null;
+  source: "KISI" | "MOBILE_APP";
+  result?: "UNLOCKED" | "DENIED";
+  reason?: string | null;
+  kisiEventId?: string | null;
+  occurredAt: Date;
+}): Promise<boolean> {
+  try {
+    await getPrisma().doorUnlock.create({
+      data: {
+        memberId: input.memberId,
+        locationId: input.locationId,
+        doorId: input.doorId,
+        visitId: input.visitId ?? null,
+        source: input.source,
+        result: input.result ?? "UNLOCKED",
+        reason: input.reason ?? null,
+        kisiEventId: input.kisiEventId ?? null,
+        occurredAt: input.occurredAt,
+      },
+    });
+    return true;
+  } catch (e) {
+    if ((e as { code?: string })?.code === "P2002") return false; // this Kisi event is already on file
+    console.warn("[attendance] door unlock log failed", input.memberId, e);
+    return true;
+  }
 }
 
 /**
