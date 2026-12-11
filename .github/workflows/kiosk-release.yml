@@ -8,10 +8,13 @@ name: Kiosk release
 #
 # 1. Build:    git tag kiosk-v1.2.3 && git push origin kiosk-v1.2.3
 #              (or run this workflow manually with a version)
-# 2. Try it on the test PC first. The installer is unsigned, and Windows Smart
-#    App Control refuses some builds and not others (it refused 1.5.1); a kiosk
-#    that is offered a refused installer quits and does not come back. See
-#    "Releasing a kiosk build" in docs/kiosk-handoff.md.
+# 2. Try it on the test PC first:
+#      scripts\kiosk-try-installer.ps1 -Version 1.2.3 -Install
+#    The build is unsigned, and Windows Smart App Control refuses some builds
+#    and not others: the 1.5.1, 1.5.4 and 1.5.5 installers, and the kiosk that
+#    the 1.5.3 installer installed. A kiosk older than 1.5.4 that is offered a
+#    refused installer quits and does not come back. See "Releasing a kiosk
+#    build" in docs/kiosk-handoff.md.
 # 3. Promote:  gh release edit kiosk-v1.2.3 --prerelease=false --latest
 #              (or on github.com: edit the release, untick "Set as a pre-release",
 #              tick "Set as the latest release")
