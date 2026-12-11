@@ -5,6 +5,7 @@ import { assertCan } from "@/lib/permissions";
 import { emitMemberEvent } from "@/lib/events";
 import { subscribeMember } from "@/services/membership.service";
 import { updateMember } from "@/services/member.service";
+import { findRecurringDiscountsForMember, stackedDiscountCents } from "@/services/discount.service";
 import { apiError, parseDate, readJson, requireMemberApi } from "../../_shared";
 import { guestCentsFor, isRecurringMembership, maxGuestsFor, membershipDisplayName, oneTimeEndDate, promoTagLabel } from "@/lib/membership-pricing";
 
@@ -33,12 +34,24 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
   const pendingIds = [...new Set(subscriptions.map((s) => s.pendingPlanId).filter((x): x is string => !!x))];
   const pendingPlans = pendingIds.length ? await prisma.membershipPlan.findMany({ where: { id: { in: pendingIds } }, select: { id: true, name: true, productType: true } }) : [];
   const pendingById = new Map(pendingPlans.map((p) => [p.id, p]));
+  // Ongoing discounts on each live membership (signup promos, ones added on a switch) and what renewals come to with them.
+  const LIVE = new Set(["ACTIVE", "PENDING", "FROZEN", "FREEZE_SCHEDULED", "CANCEL_SCHEDULED"]);
+  const standingBySub = new Map<string, { discounts: { id: string; code: string; name: string; label: string }[]; netPriceCents: number }>();
+  await Promise.all(subscriptions.filter((s) => LIVE.has(s.status) && isRecurringMembership(s.billingCadence, s.plan.productType)).map(async (s) => {
+    const found = await findRecurringDiscountsForMember(id, s.planId);
+    if (!found.length) return;
+    standingBySub.set(s.id, {
+      discounts: found.map((d) => ({ id: d.id, code: d.code, name: d.name, label: promoTagLabel(d) })),
+      netPriceCents: Math.max(0, s.priceCents - stackedDiscountCents(found, s.priceCents)),
+    });
+  }));
   return NextResponse.json({
     subscriptions: subscriptions.map((s) => {
       const pp = s.pendingPlanId ? pendingById.get(s.pendingPlanId) : null;
       return {
         ...s,
         promo: (s.promoDiscountId && promoById.get(s.promoDiscountId)) || null,
+        standing: standingBySub.get(s.id) ?? null,
         pendingChange: pp && s.pendingChangeAt && s.pendingGuestCount != null && s.pendingPriceCents != null
           ? { displayName: membershipDisplayName(pp.name, s.pendingGuestCount, pp.productType), priceCents: s.pendingPriceCents, effectiveAt: s.pendingChangeAt }
           : null,

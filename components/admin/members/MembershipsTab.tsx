@@ -17,6 +17,8 @@ type Sub = {
   freezeStartDate: string | null; freezeResumeDate: string | null; freezeReason: string | null; freezeFeeCents: number | null; autoRenew: boolean;
   guestCount: number; guestCents: number; promoDiscountId: string | null; commitmentMonths: number | null; commitmentEndsAt: string | null; earlyCancelFeeCents: number | null;
   promo?: { id: string; code: string; name: string; label: string } | null;
+  /** Ongoing discounts renewals are billed with, and the price after them. */
+  standing?: { discounts: { id: string; code: string; name: string; label: string }[]; netPriceCents: number } | null;
   pendingChange?: { displayName: string; priceCents: number; effectiveAt: string } | null;
   plan: Plan;
 };
@@ -100,13 +102,16 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
                   <StatusBadge status={s.status} size="sm" />
                   {!s.autoRenew && <Badge tone="muted" size="sm">No auto-renew</Badge>}
                   {s.guestCount > 0 && <Badge tone="info" size="sm"><Users className="mr-1 inline h-3 w-3" />{s.guestCount} guest{s.guestCount === 1 ? "" : "s"} per visit</Badge>}
-                  {s.promo && <span title={s.promo.name}><Badge tone="success" size="sm">{s.promo.label}</Badge></span>}
+                  {s.standing
+                    ? s.standing.discounts.map((d) => <span key={d.id} title={`Ongoing discount: ${d.name}`}><Badge tone="success" size="sm">{d.label}</Badge></span>)
+                    : s.promo && <span title={s.promo.name}><Badge tone="success" size="sm">{s.promo.label}</Badge></span>}
                   {s.pendingChange && <span title={`Member scheduled this change in the clubhouse. Applies at the next renewal.`}><Badge tone="warn" size="sm">→ {s.pendingChange.displayName} · ${(s.pendingChange.priceCents / 100).toFixed(2)} from {fmtDate(s.pendingChange.effectiveAt)}</Badge></span>}
                   {earlyCancelFeeDue(s) > 0 && <Badge tone="warn" size="sm">Min. term through {fmtDate(s.commitmentEndsAt)}</Badge>}
                 </div>
                 <div className="text-apple-sm text-apple-text-secondary">
                   <Money cents={s.priceCents} /> / {s.billingCadence.toLowerCase()}
                   {s.guestCents > 0 && <span className="text-apple-text-tertiary"> (incl. <Money cents={s.guestCents} /> guests)</span>}
+                  {s.standing && s.standing.netPriceCents !== s.priceCents && <span className="text-apple-green"> · <Money cents={s.standing.netPriceCents} /> after ongoing discounts</span>}
                 </div>
                 <dl className="grid grid-cols-2 gap-x-6 gap-y-1 pt-1 text-apple-xs text-apple-text-tertiary sm:grid-cols-4">
                   <Item label="Started" value={fmtDate(s.startDate)} />
@@ -395,23 +400,63 @@ type Preview = {
   hasCard: boolean;
   periodDiscount: { label: string; savedCents: number; fullCents: number } | null;
   proration: { remainingDays: number; totalDays: number } | null;
+  /** Every ongoing discount on the new price: the ones they already have plus the ones being added. */
+  discount?: { label: string; name: string } | null;
+  /** What the discounts added to this switch do. */
+  adjustments?: {
+    ongoing: { label: string; name: string; custom: boolean; perPeriodCents: number }[];
+    signup: { label: string; name: string; custom: boolean; savedCents: number }[];
+    proratedCents: number;
+    signupSavedCents: number;
+    signupUnused: boolean;
+  } | null;
 };
+type DiscountOption = { id: string; code: string; name: string; label: string; terms: string; oneTime: boolean; planIds: string[] };
+type DiscountRow = { key: number; kind: "standard" | "custom"; discountId: string; type: "PERCENT" | "FIXED"; amount: string; label: string; timing: "signup" | "ongoing" };
+const MAX_SWITCH_DISCOUNTS = 8;
+
+/** A row as the server expects it, or null while it is still being filled in. */
+function discountPayload(r: DiscountRow): Record<string, unknown> | null {
+  if (r.kind === "standard") return r.discountId ? { kind: "standard", discountId: r.discountId, timing: r.timing } : null;
+  const n = Number(r.amount);
+  if (!r.amount || !Number.isFinite(n) || n <= 0) return null;
+  if (r.type === "PERCENT") return Number.isInteger(n) && n <= 100 ? { kind: "custom", type: "PERCENT", value: n, label: r.label.trim() || null, timing: r.timing } : null;
+  return { kind: "custom", type: "FIXED", value: Math.round(n * 100), label: r.label.trim() || null, timing: r.timing };
+}
+
 function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; plans: Plan[]; busy: boolean; onClose: () => void; onSubmit: (b: Record<string, unknown>) => void }) {
   const list = (plans.length ? plans : [sub.plan]).filter((p) => p.productType === "RECURRING" || p.id === sub.plan.id);
   const [newPlanId, setNewPlanId] = React.useState(sub.plan.id);
   const [guests, setGuests] = React.useState(sub.guestCount);
   const [preview, setPreview] = React.useState<Preview | null>(null);
+  const [previewError, setPreviewError] = React.useState<string | null>(null);
+  const [options, setOptions] = React.useState<DiscountOption[]>([]);
+  const [canDiscount, setCanDiscount] = React.useState(false);
+  const [rows, setRows] = React.useState<DiscountRow[]>([]);
+  const nextKey = React.useRef(1);
   const newPlan = list.find((p) => p.id === newPlanId) ?? sub.plan;
   const maxG = maxGuestsFor(newPlan);
   const guestCount = Math.min(guests, maxG);
+  const payloads = rows.map(discountPayload);
+  const incomplete = payloads.some((p) => p === null);
+  const discounts = payloads.filter((p): p is Record<string, unknown> => p !== null);
+  const discountsKey = JSON.stringify(discounts);
   React.useEffect(() => {
     const t = setTimeout(() => {
-      api<{ preview: Preview }>(`/api/admin/memberships/${sub.id}/change-plan?planId=${encodeURIComponent(newPlanId)}&guestCount=${guestCount}`)
-        .then((r) => setPreview(r.preview))
-        .catch(() => setPreview(null));
-    }, 200);
+      const extra = discountsKey !== "[]" ? `&discounts=${encodeURIComponent(discountsKey)}` : "";
+      api<{ preview: Preview; canDiscount?: boolean; discountOptions?: DiscountOption[] }>(`/api/admin/memberships/${sub.id}/change-plan?planId=${encodeURIComponent(newPlanId)}&guestCount=${guestCount}${extra}`)
+        .then((r) => { setPreview(r.preview); setPreviewError(null); setCanDiscount(!!r.canDiscount); if (r.discountOptions) setOptions(r.discountOptions); })
+        .catch((e) => { setPreview(null); setPreviewError(errMsg(e)); });
+    }, 250);
     return () => clearTimeout(t);
-  }, [sub.id, newPlanId, guestCount]);
+  }, [sub.id, newPlanId, guestCount, discountsKey]);
+
+  const patch = (key: number, change: Partial<DiscountRow>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...change } : r)));
+  const addRow = () => setRows((rs) => [...rs, { key: nextKey.current++, kind: options.length ? "standard" : "custom", discountId: "", type: "PERCENT", amount: "", label: "", timing: "signup" }]);
+  const optionById = new Map(options.map((o) => [o.id, o]));
+  const adj = preview?.adjustments ?? null;
+  const cadence = preview?.target.billingCadence.toLowerCase().replace("ly", "") ?? "month";
+
   const label = preview?.kind === "upgrade" && preview.dueTodayCents > 0
     ? `Charge $${(preview.dueTodayCents / 100).toFixed(2)} & switch`
     : preview?.kind === "downgrade"
@@ -420,19 +465,91 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
         ? "Switch today"
         : "Switch membership";
   return (
-    <Modal open onClose={onClose} title="Switch membership" description="An upgrade (including adding a guest) starts today and the prorated difference is charged to the card on file. A downgrade starts at the next renewal date." footer={<Footer onClose={onClose} busy={busy} label={label} disabled={!preview || preview.kind === "none"} onSubmit={() => onSubmit({ newPlanId, guestCount })} />}>
+    <Modal open onClose={onClose} title="Switch membership" description="An upgrade (including adding a guest) starts today and the prorated difference is charged to the card on file. A downgrade starts at the next renewal date." footer={<Footer onClose={onClose} busy={busy} label={label} disabled={!preview || preview.kind === "none" || incomplete} onSubmit={() => onSubmit({ newPlanId, guestCount, discounts })} />}>
       <div className="space-y-3">
         <Select label="Plan" value={newPlanId} onChange={(e) => { setNewPlanId(e.target.value); setGuests(0); }}>
           {list.map((p) => <option key={p.id} value={p.id}>{p.name} — {(p.priceCents / 100).toFixed(2)} / {p.billingCadence.toLowerCase()}{p.id === sub.plan.id ? " (current)" : ""}</option>)}
         </Select>
         {maxG > 0 && <GuestSelect plan={newPlan} value={guestCount} onChange={setGuests} />}
+
+        {canDiscount && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-apple-sm font-medium text-apple-text">Discounts</div>
+                <p className="text-apple-xs text-apple-text-tertiary">Signup: off today&apos;s charge, once. Ongoing: off every renewal, which lowers today&apos;s prorated charge too.</p>
+              </div>
+              <Button size="sm" variant="secondary" className="shrink-0 whitespace-nowrap" iconLeft={<Plus className="h-3.5 w-3.5" />} disabled={rows.length >= MAX_SWITCH_DISCOUNTS} onClick={addRow}>Add discount</Button>
+            </div>
+            {rows.map((r, i) => {
+              const opt = r.kind === "standard" ? optionById.get(r.discountId) : undefined;
+              return (
+                <div key={r.key} className="space-y-2 rounded-apple border border-apple-border p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-apple-xs font-medium uppercase tracking-wide text-apple-text-tertiary">Discount {i + 1}</span>
+                    <button type="button" aria-label={`Remove discount ${i + 1}`} className="text-apple-text-tertiary hover:text-apple-red" onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))}><XCircle className="h-4 w-4" /></button>
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <Select label="Type" value={r.kind} onChange={(e) => patch(r.key, { kind: e.target.value as DiscountRow["kind"] })}>
+                      <option value="standard" disabled={!options.length}>Standard (from Discounts)</option>
+                      <option value="custom">Custom</option>
+                    </Select>
+                    <Select label="Applies" value={r.timing} onChange={(e) => patch(r.key, { timing: e.target.value as DiscountRow["timing"] })}>
+                      <option value="signup">Signup: today&apos;s charge only</option>
+                      <option value="ongoing" disabled={!!opt?.oneTime}>Ongoing: every renewal</option>
+                    </Select>
+                  </div>
+                  {r.kind === "standard" ? (
+                    <Select
+                      label="Discount"
+                      value={r.discountId}
+                      onChange={(e) => { const o = optionById.get(e.target.value); patch(r.key, { discountId: e.target.value, ...(o?.oneTime ? { timing: "signup" as const } : {}) }); }}
+                      hint={opt?.oneTime ? "A first-payment discount: it can only be a signup discount." : undefined}
+                    >
+                      <option value="">Choose a discount…</option>
+                      {options.map((o) => {
+                        const wrongPlan = o.planIds.length > 0 && !o.planIds.includes(newPlanId);
+                        const taken = rows.some((x) => x.key !== r.key && x.kind === "standard" && x.discountId === o.id);
+                        return <option key={o.id} value={o.id} disabled={wrongPlan || taken}>{o.name} — {o.terms}{wrongPlan ? " (not for this plan)" : ""}</option>;
+                      })}
+                    </Select>
+                  ) : (
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      <Select label="Amount in" value={r.type} onChange={(e) => patch(r.key, { type: e.target.value as DiscountRow["type"], amount: "" })}>
+                        <option value="PERCENT">Percent (%)</option>
+                        <option value="FIXED">Dollars ($)</option>
+                      </Select>
+                      <Input label={r.type === "PERCENT" ? "Percent off" : "Dollars off"} type="number" min={0} max={r.type === "PERCENT" ? 100 : undefined} step={r.type === "PERCENT" ? 1 : 0.01} value={r.amount} onChange={(e) => patch(r.key, { amount: e.target.value })} placeholder={r.type === "PERCENT" ? "50" : "10.00"} />
+                      <Input label="Label (optional)" value={r.label} maxLength={80} onChange={(e) => patch(r.key, { label: e.target.value })} placeholder="Why they get it" />
+                    </div>
+                  )}
+                  {r.kind === "custom" && r.timing === "ongoing" && <p className="text-apple-xs text-apple-text-tertiary">Saved on the Discounts list for this member and this plan, so it can be ended later.</p>}
+                </div>
+              );
+            })}
+            {incomplete && <p className="text-apple-xs text-apple-orange">Finish or remove the discount that isn&apos;t filled in yet{rows.some((r) => r.kind === "custom" && r.type === "PERCENT" && r.amount && !Number.isInteger(Number(r.amount))) ? " (percent must be a whole number)" : ""}.</p>}
+          </div>
+        )}
+
+        {previewError && <p className="rounded-apple bg-apple-red/5 p-3 text-apple-sm text-apple-red">{previewError}</p>}
         {preview && (
           <div className="rounded-apple bg-apple-fill-secondary p-3 text-apple-sm space-y-1">
             <div className="flex justify-between"><span className="text-apple-text-secondary">Now</span><span>{preview.current.displayName} · <Money cents={preview.current.netPriceCents} /> / {preview.current.billingCadence.toLowerCase()}</span></div>
             <div className="flex justify-between"><span className="text-apple-text-secondary">New</span><span className="font-medium text-apple-text">{preview.target.displayName} · <Money cents={preview.target.netPriceCents} /> / {preview.target.billingCadence.toLowerCase()}</span></div>
-            {preview.kind === "upgrade" && <div className="flex justify-between"><span className="text-apple-text-secondary">Due today</span><span className="font-medium"><Money cents={preview.dueTodayCents} /> prorated{preview.proration ? ` (${preview.proration.remainingDays} of ${preview.proration.totalDays} days left)` : ""}{preview.taxCents ? `, incl. $${(preview.taxCents / 100).toFixed(2)} tax` : ""}</span></div>}
-            {preview.kind === "upgrade" && preview.periodDiscount && <p className="text-apple-xs text-apple-green">This period&apos;s discount ({preview.periodDiscount.label}) applies to the upgrade: <Money cents={preview.periodDiscount.fullCents} /> becomes <Money cents={preview.dueTodayCents - (preview.taxCents ?? 0)} />{preview.taxCents ? " before tax" : ""}.</p>}
-            {preview.kind === "downgrade" && <p className="text-apple-xs text-apple-text-secondary">Starts {preview.effectiveAt ? fmtDate(preview.effectiveAt) : "at the next renewal"}. Nothing is charged today.</p>}
+            {preview.kind !== "none" && preview.discount && <p className="text-right text-apple-xs text-apple-text-secondary">New price includes ongoing {preview.discount.label} ({preview.discount.name})</p>}
+            {adj?.ongoing.map((d, i) => <div key={`o${i}`} className="flex justify-between text-apple-xs text-apple-green"><span>Ongoing · {d.name} ({d.label})</span><span>−<Money cents={d.perPeriodCents} /> every {cadence}</span></div>)}
+            {preview.kind === "upgrade" && adj && adj.signup.length > 0 && !adj.signupUnused && (
+              <>
+                <div className="flex justify-between"><span className="text-apple-text-secondary">Prorated{preview.proration ? ` (${preview.proration.remainingDays} of ${preview.proration.totalDays} days left)` : ""}</span><span><Money cents={adj.proratedCents} /></span></div>
+                {adj.signup.map((d, i) => <div key={`s${i}`} className="flex justify-between text-apple-xs text-apple-green"><span>Signup · {d.name} ({d.label})</span><span>−<Money cents={d.savedCents} /></span></div>)}
+                {preview.taxCents ? <div className="flex justify-between text-apple-xs text-apple-text-secondary"><span>Sales tax</span><span><Money cents={preview.taxCents} /></span></div> : null}
+                <div className="flex justify-between"><span className="text-apple-text-secondary">Due today</span><span className="font-medium"><Money cents={preview.dueTodayCents} /></span></div>
+              </>
+            )}
+            {preview.kind === "upgrade" && !(adj && adj.signup.length > 0 && !adj.signupUnused) && <div className="flex justify-between"><span className="text-apple-text-secondary">Due today</span><span className="font-medium"><Money cents={preview.dueTodayCents} /> prorated{preview.proration ? ` (${preview.proration.remainingDays} of ${preview.proration.totalDays} days left)` : ""}{preview.taxCents ? `, incl. $${(preview.taxCents / 100).toFixed(2)} tax` : ""}</span></div>}
+            {preview.kind === "upgrade" && preview.periodDiscount && <p className="text-apple-xs text-apple-green">This period&apos;s discount ({preview.periodDiscount.label}) applies to the upgrade: <Money cents={preview.periodDiscount.fullCents} /> becomes <Money cents={preview.periodDiscount.fullCents - preview.periodDiscount.savedCents} />{adj?.signupSavedCents ? " before signup discounts" : ""}{preview.taxCents ? " before tax" : ""}.</p>}
+            {preview.kind === "downgrade" && <p className="text-apple-xs text-apple-text-secondary">Starts {preview.effectiveAt ? fmtDate(preview.effectiveAt) : "at the next renewal"}. Nothing is charged today.{adj?.ongoing.length ? " Ongoing discounts start with that renewal." : ""}</p>}
+            {adj?.signupUnused && <p className="text-apple-xs text-apple-orange">Nothing is charged today, so the signup discount{adj.signup.length === 1 ? " has" : "s have"} nothing to come off. {preview.kind === "downgrade" ? "Make it ongoing to lower the renewals, or remove it." : "Remove it, or make it ongoing to lower the renewals."}</p>}
             {preview.kind === "none" && <p className="text-apple-xs text-apple-text-tertiary">That&apos;s already their current plan.</p>}
             {preview.requiresCard && !preview.hasCard && <p className="text-apple-xs text-apple-orange">No card on file — add one on the Payments tab first.</p>}
           </div>

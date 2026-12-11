@@ -20,6 +20,11 @@
  *    joined on the new plan with that offer. See `periodDiscountFrom`.
  *  - While MIGRATION_FREEZE is on (GymDesk still bills) nothing is charged or
  *    scheduled: callers fall back to the staff-request flow.
+ *  - A team member switching a plan from the admin can add discounts to it
+ *    (never the member themselves): "signup" discounts come off today's
+ *    prorated charge once; "ongoing" discounts become standing discounts on
+ *    the new price, which lowers every renewal and the prorated charge too.
+ *    See lib/switch-discounts.ts.
  */
 import type { Discount, MembershipPlan, MembershipSubscription } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
@@ -29,7 +34,8 @@ import { emitMemberEvent } from "@/lib/events";
 import { isMigrationFrozen } from "@/lib/migration-freeze";
 import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
 import { addPeriods, guestCentsFor, guestTotalsCents, maxGuestsFor, membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
-import { computeDiscountCents, findRecurringDiscountsForMember, stackedDiscountCents } from "@/services/discount.service";
+import { computeDiscountCents, findRecurringDiscountsForMember, redeemDiscountForMember, stackedDiscountCents } from "@/services/discount.service";
+import { splitDiscountCents, switchDiscountLabel, type SwitchDiscountInput, type SwitchDiscountTerms, type SwitchDiscountTiming } from "@/lib/switch-discounts";
 import { chargeInvoiceWithDefaultCard, createInvoice, writeOffInvoice } from "@/services/billing.service";
 import { computeProrationCents } from "@/services/membership.service";
 import { PortalError } from "@/services/portal.service";
@@ -68,7 +74,37 @@ export type ChangePreview = {
   requiresCard: boolean;
   discount: { label: string; name: string } | null;
   pendingChange: PendingChangeView | null;
+  /** Discounts a team member added to this switch (admin only); null when there are none. */
+  adjustments: SwitchAdjustments | null;
 };
+
+/** What the discounts added to a switch do, for the confirmation shown to the team member. */
+export type SwitchAdjustments = {
+  /** Taken off the new price on every renewal. */
+  ongoing: Array<{ label: string; name: string; custom: boolean; perPeriodCents: number }>;
+  /** Taken off today's charge, once. */
+  signup: Array<{ label: string; name: string; custom: boolean; savedCents: number }>;
+  /** Today's prorated charge before signup discounts and tax (ongoing discounts are already in it). */
+  proratedCents: number;
+  signupSavedCents: number;
+  /** Signup discounts were added but nothing is charged today, so they have nothing to come off. */
+  signupUnused: boolean;
+};
+
+/** A discount added to a switch, checked and ready to price with. */
+export type ResolvedSwitchDiscount = {
+  timing: SwitchDiscountTiming;
+  custom: boolean;
+  terms: SwitchDiscountTerms;
+  /** "50% off" */
+  label: string;
+  /** What the team will recognise it by: the discount's name, or the label typed in. */
+  name: string;
+  /** The Discounts-list entry, for a standard discount. */
+  discount: Discount | null;
+};
+
+type PriceTerms = Pick<Discount, "type" | "value">;
 
 /** One row of the "Switch membership" list: what moving to this plan would mean for this member. */
 export type SwitchOption = {
@@ -181,7 +217,7 @@ async function standingDiscountsOn(memberId: string, sub: SubWithPlan, targetPla
   return targetPlanId === sub.planId ? current : findRecurringDiscountsForMember(memberId, targetPlanId);
 }
 
-function netOf(grossCents: number, d: Discount[] | Discount | null): number {
+function netOf(grossCents: number, d: PriceTerms[] | PriceTerms | null): number {
   if (!d || grossCents <= 0) return Math.max(0, grossCents);
   const list = Array.isArray(d) ? d : [d];
   if (!list.length) return Math.max(0, grossCents);
@@ -197,12 +233,12 @@ function priceFor(
   sub: SubWithPlan,
   target: MembershipPlan,
   guestCount: number,
-  discount: Discount[] | Discount | null,
+  discount: PriceTerms[] | PriceTerms | null,
   legacyPromo: Discount | null,
   /** Standing discounts on the plan being moved to, when they differ (a discount tied to one plan doesn't follow the member to another). */
-  targetDiscount: Discount[] | Discount | null = discount,
+  targetDiscount: PriceTerms[] | PriceTerms | null = discount,
 ) {
-  const has = (d: Discount[] | Discount | null) => Boolean(d && (!Array.isArray(d) || d.length));
+  const has = (d: PriceTerms[] | PriceTerms | null) => Boolean(d && (!Array.isArray(d) || d.length));
   const guestCents = guestCentsFor(target, guestCount);
   if (target.cancelOfferOnly) {
     // Stay-with-us plans are a flat price: no standing discount or legacy rate applies.
@@ -334,12 +370,71 @@ export function upgradeTaxCents(proratedCents: number, taxRateBps: number): numb
   return proratedCents > 0 && taxRateBps > 0 ? Math.round((proratedCents * taxRateBps) / 10_000) : 0;
 }
 
+/**
+ * Check the discounts a team member added to a switch against the plan being moved to.
+ * Throws a PortalError that says which discount is the problem and why.
+ */
+async function resolveSwitchDiscounts(
+  inputs: SwitchDiscountInput[],
+  ctx: { memberId: string; target: MembershipPlan; held: Discount[]; legacyPromo: Discount | null; now: Date },
+): Promise<ResolvedSwitchDiscount[]> {
+  if (!inputs.length) return [];
+  const prisma = getPrisma();
+  const { target, now } = ctx;
+  const ids = inputs.flatMap((i) => (i.kind === "standard" ? [i.discountId] : []));
+  const [rows, member] = await Promise.all([
+    ids.length ? prisma.discount.findMany({ where: { id: { in: ids } }, include: { planRestrictions: { select: { planId: true } } } }) : [],
+    ids.length ? prisma.member.findUnique({ where: { id: ctx.memberId }, select: { organizationId: true } }) : null,
+  ]);
+  const byId = new Map(rows.map((d) => [d.id, d]));
+  const heldIds = new Set(ctx.held.map((d) => d.id));
+
+  return inputs.map((input): ResolvedSwitchDiscount => {
+    if (input.timing === "ongoing") {
+      if (target.cancelOfferOnly) throw new PortalError(`${target.name} is a flat price: ongoing discounts don't apply to it. Add a signup discount instead.`);
+      if (ctx.legacyPromo) throw new PortalError("This member's rate is built into their price (a carried-over rate), so an ongoing discount can't be added here. Use Edit to set their price, or add signup discounts only.");
+    }
+    if (input.kind === "custom") {
+      const terms = { type: input.type, value: input.value };
+      return { timing: input.timing, custom: true, terms, label: switchDiscountLabel(terms), name: input.label || "Custom discount", discount: null };
+    }
+    const d = byId.get(input.discountId);
+    if (!d || !d.active) throw new PortalError("One of the discounts is no longer available. Remove it and choose again.");
+    if (d.organizationId && member?.organizationId && d.organizationId !== member.organizationId) throw new PortalError(`${d.name} isn't valid for this member's club`);
+    if (d.startsAt && d.startsAt > now) throw new PortalError(`${d.name} isn't active yet`);
+    if (d.endsAt && d.endsAt < now) throw new PortalError(`${d.name} has ended`);
+    if (d.planRestrictions.length && !d.planRestrictions.some((r) => r.planId === target.id)) throw new PortalError(`${d.name} doesn't apply to ${target.name}. Use a custom discount instead.`);
+    if (input.timing === "ongoing") {
+      if (d.scope === "ONE_TIME") throw new PortalError(`${d.name} is a first-payment discount. Add it as a signup discount, or use a custom ongoing discount.`);
+      if (heldIds.has(d.id)) throw new PortalError(`They already have ${d.name} as an ongoing discount`);
+    }
+    const terms: SwitchDiscountTerms = { type: d.type === "PERCENT" ? "PERCENT" : "FIXED", value: d.value };
+    return { timing: input.timing, custom: false, terms, label: switchDiscountLabel(terms), name: d.name, discount: d };
+  });
+}
+
+type ChangeOptions = {
+  allowCancelOffer?: boolean;
+  /** Discounts added by a team member (admin only). */
+  adjustments?: SwitchDiscountInput[];
+};
+
 export async function previewChange(
   memberId: string,
   input: { planId?: string | null; guestCount: number },
   now = new Date(),
-  opts: { allowCancelOffer?: boolean } = {},
+  opts: ChangeOptions = {},
 ): Promise<ChangePreview> {
+  return (await computeChange(memberId, input, now, opts)).preview;
+}
+
+/** The preview plus what applying it needs: the stored price and the checked discounts. */
+async function computeChange(
+  memberId: string,
+  input: { planId?: string | null; guestCount: number },
+  now: Date,
+  opts: ChangeOptions = {},
+) {
   const prisma = getPrisma();
   const sub = await loadSub(memberId);
   if (!sub) throw new PortalError("You don't have an active membership");
@@ -354,7 +449,12 @@ export async function previewChange(
 
   const { discounts, legacyPromo } = await standingDiscount(memberId, sub);
   const targetDiscounts = await standingDiscountsOn(memberId, sub, target.id, discounts);
-  const price = priceFor(sub, target, guestCount, discounts, legacyPromo, targetDiscounts);
+  const extras = await resolveSwitchDiscounts(opts.adjustments ?? [], { memberId, target, held: targetDiscounts, legacyPromo, now });
+  const ongoingExtras = extras.filter((x) => x.timing === "ongoing");
+  const signupExtras = extras.filter((x) => x.timing === "signup");
+  // Ongoing discounts added to the switch join the standing ones on the new plan.
+  const targetTerms: PriceTerms[] = [...targetDiscounts, ...ongoingExtras.map((x) => x.terms)];
+  const price = priceFor(sub, target, guestCount, discounts, legacyPromo, targetTerms);
   const delta = price.netPriceCents - price.currentNetCents;
   const kind: ChangePreview["kind"] =
     target.id === sub.planId && guestCount === sub.guestCount
@@ -392,6 +492,22 @@ export async function previewChange(
       }
     }
   }
+  // Discounts a team member added: signup ones come off today's charge, once.
+  let adjustments: SwitchAdjustments | null = null;
+  if (extras.length) {
+    const proratedCents = dueTodayCents;
+    const signupSplit = splitDiscountCents(signupExtras.map((x) => x.terms), proratedCents);
+    const signupSavedCents = signupSplit.reduce((a, b) => a + b, 0);
+    dueTodayCents -= signupSavedCents;
+    const perPeriod = splitDiscountCents(targetTerms.map((t) => ({ type: t.type === "PERCENT" ? "PERCENT" as const : "FIXED" as const, value: t.value })), price.storedPriceCents);
+    adjustments = {
+      ongoing: ongoingExtras.map((x, i) => ({ label: x.label, name: x.name, custom: x.custom, perPeriodCents: perPeriod[targetDiscounts.length + i] ?? 0 })),
+      signup: signupExtras.map((x, i) => ({ label: x.label, name: x.name, custom: x.custom, savedCents: signupSplit[i] ?? 0 })),
+      proratedCents,
+      signupSavedCents,
+      signupUnused: signupExtras.length > 0 && proratedCents <= 0,
+    };
+  }
   // Sales tax where the club charges it (Louisville). No card fee is added to an upgrade.
   let taxCents = 0;
   if (dueTodayCents > 0) {
@@ -402,9 +518,11 @@ export async function previewChange(
   const effectiveAt = kind === "upgrade" ? now.toISOString() : kind === "downgrade" ? (sub.nextInvoiceDate ?? sub.paidThroughDate)?.toISOString() ?? null : null;
   const hasCard = await hasCardOnFile(memberId);
   const pendingPlan = sub.pendingPlanId ? await prisma.membershipPlan.findUnique({ where: { id: sub.pendingPlanId } }) : null;
-  const all = targetDiscounts.length ? targetDiscounts : legacyPromo ? [legacyPromo] : [];
+  const standing = targetDiscounts.length ? targetDiscounts : legacyPromo ? [legacyPromo] : [];
+  // Every ongoing discount on the new price: the ones the member already has plus the ones being added.
+  const all = [...standing.map((d) => ({ label: promoTagLabel(d), name: d.name })), ...ongoingExtras.map((x) => ({ label: x.label, name: x.name }))];
 
-  return {
+  const preview: ChangePreview = {
     mode: requestReason ? "request" : "self-service",
     requestReason,
     current: { planId: sub.planId, planName: sub.plan.name, displayName: membershipDisplayName(sub.plan.name, sub.guestCount, sub.plan.productType), guestCount: sub.guestCount, netPriceCents: price.currentNetCents, billingCadence: sub.billingCadence },
@@ -418,9 +536,11 @@ export async function previewChange(
     effectiveAt,
     hasCard,
     requiresCard: kind === "upgrade" && dueTodayCents > 0,
-    discount: all.length ? { label: all.map((d) => promoTagLabel(d)).join(" + "), name: all.map((d) => d.name).join(", ") } : null,
+    discount: all.length ? { label: all.map((d) => d.label).join(" + "), name: all.map((d) => d.name).join(", ") } : null,
     pendingChange: pendingView(sub, pendingPlan),
+    adjustments,
   };
+  return { preview, extras, price, sub, target };
 }
 
 /**
@@ -512,43 +632,47 @@ function emitPlanChangeEvent(opts: {
 export async function applyChange(
   memberId: string,
   input: { planId?: string | null; guestCount: number },
-  opts?: { force?: boolean; actorId?: string },
+  opts?: { force?: boolean; actorId?: string; /** Discounts added by a team member: only honoured with `force` (the admin). */ adjustments?: SwitchDiscountInput[] },
 ): Promise<ApplyResult> {
   const prisma = getPrisma();
   const now = new Date();
-  const preview = await previewChange(memberId, input, now, { allowCancelOffer: Boolean(opts?.force) });
+  const { preview, extras, price, sub, target } = await computeChange(memberId, input, now, { allowCancelOffer: Boolean(opts?.force), adjustments: opts?.force ? opts.adjustments : undefined });
   if (preview.mode === "request" && !opts?.force) throw new PortalError(preview.requestReason ?? "This change needs a team member", 409);
   if (preview.kind === "none") throw new PortalError("That's already your current plan");
 
-  const sub = (await loadSub(memberId))!;
-  const target = (await prisma.membershipPlan.findUnique({ where: { id: preview.target.planId } }))!;
   const member = await prisma.member.findUnique({ where: { id: memberId }, select: { id: true, firstName: true, lastName: true, organizationId: true, locationId: true, location: { select: { slug: true } } } });
   if (!member) throw new PortalError("Member not found", 404);
-  const { discounts, legacyPromo } = await standingDiscount(memberId, sub);
-  const price = priceFor(sub, target, preview.target.guestCount, discounts, legacyPromo, await standingDiscountsOn(memberId, sub, target.id, discounts));
   const displayName = preview.target.displayName;
   const name = `${member.firstName} ${member.lastName}`.trim();
+  const adj = preview.adjustments;
+  const ongoingNote = adj?.ongoing.length ? ` Ongoing discount${adj.ongoing.length === 1 ? "" : "s"} added: ${adj.ongoing.map((d) => `${d.name} (${d.label})`).join(", ")}.` : "";
+  const signupNote = adj?.signup.length && adj.signupSavedCents > 0 ? ` Signup discount${adj.signup.length === 1 ? "" : "s"} on today's charge: ${adj.signup.map((d) => `${d.name} (${d.label}, −${fmtMoney(d.savedCents)})`).join(", ")}.` : "";
+  const saveDiscounts = (invoiceId: string | null) => saveSwitchDiscounts({ extras, preview, memberId, memberName: name, organizationId: member.organizationId, subscriptionId: sub.id, target, invoiceId, actorId: opts?.actorId ?? null });
 
   if (preview.kind === "downgrade") {
     const effectiveAt = preview.effectiveAt ? new Date(preview.effectiveAt) : null;
     if (!effectiveAt) {
       // No renewal date on file: apply immediately (nothing to protect).
       await applySubscriptionChange(sub, target, preview.target.guestCount, price.storedPriceCents, price.guestCents, memberId);
+      await saveDiscounts(null);
       emitPlanChangeEvent({ preview, applied: "now", memberId, locationId: member.locationId, organizationId: member.organizationId, subscriptionId: sub.id, chargedCents: 0, actorAdminId: opts?.actorId ?? null });
-      await notifyStaff(member, sub.id, `Plan change · ${name}`, `${name} switched from ${preview.current.displayName} to ${displayName} (${fmtMoney(price.netPriceCents)}/${sub.billingCadence.toLowerCase()})${opts?.force ? "" : " via the clubhouse"}.`);
+      await notifyStaff(member, sub.id, `Plan change · ${name}`, `${name} switched from ${preview.current.displayName} to ${displayName} (${fmtMoney(price.netPriceCents)}/${sub.billingCadence.toLowerCase()})${opts?.force ? "" : " via the clubhouse"}.${ongoingNote}`);
       return { applied: "now", displayName, chargedCents: 0, invoiceId: null };
     }
     await prisma.membershipSubscription.update({
       where: { id: sub.id },
       data: { pendingPlanId: target.id, pendingGuestCount: preview.target.guestCount, pendingPriceCents: price.storedPriceCents, pendingChangeAt: effectiveAt },
     });
+    // Ongoing discounts are saved now; the next invoice is the first on the new plan, so that is where they start.
+    await saveDiscounts(null);
     void audit({ organizationId: member.organizationId, actorId: opts?.actorId, actorRole: opts?.force ? "ADMIN" : "MEMBER", action: "membership.plan-change", entityType: "MembershipSubscription", entityId: sub.id, metadata: { via: opts?.force ? "admin" : "portal", memberId, scheduled: true, effectiveAt, planId: target.id, guestCount: preview.target.guestCount, priceCents: price.storedPriceCents } });
     emitPlanChangeEvent({ preview, applied: "scheduled", memberId, locationId: member.locationId, organizationId: member.organizationId, subscriptionId: sub.id, chargedCents: 0, actorAdminId: opts?.actorId ?? null });
-    await notifyStaff(member, sub.id, `Scheduled plan change · ${name}`, `${name} scheduled a change from ${preview.current.displayName} to ${displayName} (${fmtMoney(price.netPriceCents)}/${sub.billingCadence.toLowerCase()}) effective ${effectiveAt.toLocaleDateString("en-US")}${opts?.force ? "" : " via the clubhouse"}.`);
+    await notifyStaff(member, sub.id, `Scheduled plan change · ${name}`, `${name} scheduled a change from ${preview.current.displayName} to ${displayName} (${fmtMoney(price.netPriceCents)}/${sub.billingCadence.toLowerCase()}) effective ${effectiveAt.toLocaleDateString("en-US")}${opts?.force ? "" : " via the clubhouse"}.${ongoingNote}`);
     return { applied: "scheduled", displayName, effectiveAt: effectiveAt.toISOString() };
   }
 
   // Upgrade: collect the prorated difference first, then switch.
+  const signupSavedCents = adj?.signupSavedCents ?? 0;
   let invoiceId: string | null = null;
   let charged = 0;
   if (preview.dueTodayCents > 0) {
@@ -562,12 +686,13 @@ export async function applyChange(
         // Deliberately not linked to the subscription so paying it doesn't extend paidThroughDate.
         description: `Upgrade to ${displayName} — prorated for the rest of your current period`,
         dueDate: now,
-        // A discount on the current period (e.g. half off the first month) carries over to the upgrade.
-        lines: [{ description: `Prorated upgrade: ${preview.current.displayName} → ${displayName} (${preview.proration?.remainingDays ?? 0} of ${preview.proration?.totalDays ?? 0} days)`, unitCents: preview.periodDiscount?.fullCents ?? preview.dueTodayCents - preview.taxCents }],
-        discountCents: preview.periodDiscount?.savedCents,
+        // A discount on the current period (e.g. half off the first month) carries over to the upgrade,
+        // and signup discounts a team member added to the switch come off as well.
+        lines: [{ description: `Prorated upgrade: ${preview.current.displayName} → ${displayName} (${preview.proration?.remainingDays ?? 0} of ${preview.proration?.totalDays ?? 0} days)`, unitCents: preview.periodDiscount?.fullCents ?? preview.dueTodayCents - preview.taxCents + signupSavedCents }],
+        discountCents: (preview.periodDiscount?.savedCents ?? 0) + signupSavedCents || undefined,
         // Sales tax as on every other membership charge at this club; no card fee on an upgrade.
         taxRateBps: upgradeLocation?.taxRateBps ?? 0,
-        adminNotes: `${opts?.force ? "Upgrade applied by a team member." : "Self-service upgrade from the clubhouse portal."}${preview.periodDiscount ? ` This period's discount (${preview.periodDiscount.label}) applied to the upgrade.` : ""}`,
+        adminNotes: `${opts?.force ? "Upgrade applied by a team member." : "Self-service upgrade from the clubhouse portal."}${preview.periodDiscount ? ` This period's discount (${preview.periodDiscount.label}) applied to the upgrade.` : ""}${signupNote}`,
       },
       undefined,
     );
@@ -583,10 +708,80 @@ export async function applyChange(
   }
 
   await applySubscriptionChange(sub, target, preview.target.guestCount, price.storedPriceCents, price.guestCents, memberId);
+  await saveDiscounts(charged > 0 ? invoiceId : null);
 
   emitPlanChangeEvent({ preview, applied: "now", memberId, locationId: member.locationId, organizationId: member.organizationId, subscriptionId: sub.id, chargedCents: charged, invoiceId, actorAdminId: opts?.actorId ?? null });
-  await notifyStaff(member, sub.id, `Plan upgrade · ${name}`, `${name} upgraded from ${preview.current.displayName} to ${displayName} (${fmtMoney(price.netPriceCents)}/${sub.billingCadence.toLowerCase()})${opts?.force ? "" : " via the clubhouse"}${charged ? ` and paid ${fmtMoney(charged)} prorated` : ""}.`);
+  await notifyStaff(member, sub.id, `Plan upgrade · ${name}`, `${name} upgraded from ${preview.current.displayName} to ${displayName} (${fmtMoney(price.netPriceCents)}/${sub.billingCadence.toLowerCase()})${opts?.force ? "" : " via the clubhouse"}${charged ? ` and paid ${fmtMoney(charged)} prorated` : ""}.${ongoingNote}${signupNote}`);
   return { applied: "now", displayName, chargedCents: charged, invoiceId };
+}
+
+/**
+ * Record the discounts a team member added to a switch, once the switch itself has gone through.
+ *  - Ongoing: the member is enrolled in the discount, so renewals take it off from here on. A custom
+ *    one gets its own entry on the Discounts list (tied to this plan, for this member) so it can be
+ *    seen and ended like any other.
+ *  - Signup: what each standard discount took off today's invoice is recorded against that invoice.
+ *    A custom signup discount is only on the invoice itself (its discount amount and note).
+ */
+async function saveSwitchDiscounts(opts: {
+  extras: ResolvedSwitchDiscount[];
+  preview: ChangePreview;
+  memberId: string;
+  memberName: string;
+  organizationId: string | null;
+  subscriptionId: string;
+  target: MembershipPlan;
+  invoiceId: string | null;
+  actorId: string | null;
+}) {
+  const { extras, preview, memberId } = opts;
+  if (!extras.length) return;
+  const prisma = getPrisma();
+  for (const x of extras.filter((e) => e.timing === "ongoing")) {
+    let discountId = x.discount?.id ?? null;
+    if (!discountId) {
+      const created = await prisma.discount.create({
+        data: {
+          organizationId: opts.organizationId,
+          code: `CUSTOM-${crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()}`,
+          name: `${x.name} · ${opts.memberName}`.slice(0, 120),
+          type: x.terms.type,
+          value: x.terms.value,
+          scope: "FOREVER",
+          maxRedemptions: 1,
+          planRestrictions: { create: [{ planId: opts.target.id }] },
+        },
+      });
+      discountId = created.id;
+    }
+    await redeemDiscountForMember(discountId, memberId, opts.actorId);
+  }
+  const signup = extras.filter((e) => e.timing === "signup");
+  if (opts.invoiceId) {
+    for (const [i, x] of signup.entries()) {
+      const amountCents = preview.adjustments?.signup[i]?.savedCents ?? 0;
+      if (!x.discount || amountCents <= 0) continue;
+      await prisma.discountApplication.create({ data: { discountId: x.discount.id, memberId, invoiceId: opts.invoiceId, amountCents } });
+      await prisma.discount.update({ where: { id: x.discount.id }, data: { totalRedemptions: { increment: 1 } } });
+    }
+  }
+  void audit({
+    organizationId: opts.organizationId,
+    actorId: opts.actorId ?? undefined,
+    actorRole: "ADMIN",
+    action: "billing.discount-apply",
+    entityType: "MembershipSubscription",
+    entityId: opts.subscriptionId,
+    metadata: {
+      via: "admin-switch",
+      memberId,
+      planId: opts.target.id,
+      invoiceId: opts.invoiceId,
+      ongoing: preview.adjustments?.ongoing ?? [],
+      signup: preview.adjustments?.signup ?? [],
+      signupUnused: preview.adjustments?.signupUnused ?? false,
+    },
+  });
 }
 
 export async function cancelPendingChange(memberId: string) {
