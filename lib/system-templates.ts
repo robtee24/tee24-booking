@@ -317,9 +317,9 @@ export const SYSTEM_TEMPLATES: SystemTemplateDef[] = [
     eventKey: "access.enabled",
     group: "Attendance",
     label: "Door access turned on",
-    description: "Sent when 24/7 door access is granted or restored. Kisi separately emails the mobile-key invite.",
-    email: { defaultOn: true, subject: "Your door access is active", body: `Hi {first_name},<br><br>Your 24/7 door access at {location_name} is active ({reason}). Use the Tee24 app or your Kisi mobile key to unlock the door.<br><br>If you haven't set up your key yet, look for an email from Kisi with your invitation.` },
-    sms: { defaultOn: true, body: `Your door access at {location_name} is active. Unlock with the Tee24 app or your Kisi key.` },
+    description: "Sent when 24/7 door access is granted or restored. Points the member to the Tee24 app, which is their door key.",
+    email: { defaultOn: true, subject: "Your door access is active", body: `Hi {first_name},<br><br>Your 24/7 door access at {location_name} is active ({reason}). <strong>The Tee24 app is your door key.</strong> Open the app when you're at the door and tap Unlock.<br><br>Don't have the app yet? Download it and sign in with your mobile number (no password).<br><br>${appDownloadLinks}` },
+    sms: { defaultOn: true, body: `Your door access at {location_name} is active. The Tee24 app is your door key: open it at the door and tap Unlock.` },
   },
   {
     eventKey: "access.disabled",

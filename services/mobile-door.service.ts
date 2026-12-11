@@ -80,7 +80,7 @@ async function resolveLocation(memberId: string, locationId: string | null, geo:
 function geofence(loc: { latitude: number | null; longitude: number | null; unlockRadiusMeters: number }, geo: GeoFix | null) {
   if (loc.latitude == null || loc.longitude == null) {
     // Facility has no coordinates yet — fail closed: staff must set them in Location Settings.
-    return { distance: null, inRange: false, reason: "This facility isn't set up for app unlocks yet. Please use the Kisi app or contact us.", code: "GEOFENCE_UNCONFIGURED" as const };
+    return { distance: null, inRange: false, reason: "This facility isn't set up for app unlocks yet. Please contact us and we'll get you in.", code: "GEOFENCE_UNCONFIGURED" as const };
   }
   if (!geo) return { distance: null, inRange: false, reason: "Turn on Location Services so we can confirm you're at the door.", code: "LOCATION_REQUIRED" as const };
   if (geo.accuracy != null && geo.accuracy > MAX_ACCURACY_M) {
@@ -207,7 +207,7 @@ export async function unlockDoorForMember(memberId: string, input: { locationId?
     void audit({ actorId: memberId, actorRole: "MEMBER", action: "door.mobile-unlock-denied", entityType: "Location", entityId: status.location.id, metadata: { code: status.blockedCode, distanceMeters: status.distanceMeters } });
     throw new MobileError(status.blockedReason ?? "Unlock not allowed right now", 403, status.blockedCode ?? "FORBIDDEN", { status });
   }
-  if (!kisiConfigured()) throw new MobileError("Door system is offline. Please use the Kisi app or contact us.", 503, "KISI_UNAVAILABLE");
+  if (!kisiConfigured()) throw new MobileError("The door system is offline right now. Please contact us and we'll get you in.", 503, "KISI_UNAVAILABLE");
 
   const door = await prisma.door.findFirst({
     where: { locationId: status.location.id, hidden: false, ...(input.doorId ? { id: input.doorId } : {}) },
@@ -225,7 +225,7 @@ export async function unlockDoorForMember(memberId: string, input: { locationId?
     kisiMessage = res?.message ?? "Unlocked";
   } catch (err) {
     console.error("[mobile-door] kisi unlock failed", err);
-    throw new MobileError("The door didn't respond. Try again in a moment, or use the Kisi app.", 502, "KISI_UNLOCK_FAILED");
+    throw new MobileError("The door didn't respond. Try again in a moment, or contact us and we'll open it for you.", 502, "KISI_UNLOCK_FAILED");
   }
   const live = (await liveLock(door.kisiLockId)) ?? before;
   await prisma.door.update({ where: { id: door.id }, data: { lastUnlockAt: now, unlocked: live ? live.unlocked : true, lastStatusAt: now, online: live?.online ?? undefined } }).catch(() => {});

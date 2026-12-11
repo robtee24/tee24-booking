@@ -70,7 +70,7 @@ export function DayPassClient({ location, dayPasses, square }: Props) {
           <Card>
             <CardHeader title="You're all set" subtitle="Your day pass is ready." />
             <p className="mt-4 text-apple-sm text-apple-text">
-              Check your email and texts for your Kisi door access credential. It&apos;s good for the next 24 hours at {location.name}.
+              The Tee24 app is your door key. Download it, sign in with your mobile number and tap Unlock when you&apos;re at the door. Your pass is good for the next 24 hours at {location.name}.
             </p>
             <Button onClick={() => (window.location.href = "/")} className="mt-6">Done</Button>
           </Card>
