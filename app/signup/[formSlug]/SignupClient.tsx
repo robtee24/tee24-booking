@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import Link from "next/link";
 import { Button, Card, CardHeader, Input, Money, Select } from "@/components/ui";
 import { CardForm } from "@/components/payments/CardForm";
 import { SignaturePad, type SignaturePadHandle } from "@/components/portal/SignaturePad";
@@ -149,7 +148,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   const [discountError, setDiscountError] = useState<string | null>(null);
   const [appliedCodes, setAppliedCodes] = useState<Array<{ code: string; text: string; amountCents: number; scope: string }>>([]);
   const [checkingCode, setCheckingCode] = useState(false);
-  const [smsConsent, setSmsConsent] = useState(false);
+  // Required and on by default: reservation notices and bay-availability updates go out by text.
+  const [smsConsent, setSmsConsent] = useState(true);
   const [emailConsent, setEmailConsent] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -338,7 +338,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   const profileValid =
     !!profile.firstName.trim() && !!profile.lastName.trim() && emailOk && phoneVerified &&
     !!profile.dob && age !== null && age >= 0 && age < 120 && !!profile.gender &&
-    addressOk && photoOk && docsOk && ecOk && familyOk &&
+    addressOk && photoOk && docsOk && ecOk && familyOk && smsConsent &&
     customFields.every((f) => !f.required || Boolean(custom[f.id]));
 
   function set<K extends keyof typeof profile>(k: K, v: (typeof profile)[K]) {
@@ -1085,13 +1085,13 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                   <span className="text-apple-text">Email me about events, news, and offers (unsubscribe anytime)</span>
                 </label>
                 <label className="flex items-start gap-2">
-                  <input type="checkbox" checked={smsConsent} onChange={(e) => setSmsConsent(e.target.checked)} className="mt-0.5 h-4 w-4 rounded accent-apple-blue" />
+                  <input type="checkbox" required checked={smsConsent} onChange={(e) => setSmsConsent(e.target.checked)} className="mt-0.5 h-4 w-4 rounded accent-apple-blue" />
                   <span className="text-apple-text">
-                    Text me reminders & offers. Reply STOP to opt out. Msg & data rates may apply. Up to 4 msgs/month.
-                    See our <Link href="/privacy" className="text-apple-blue hover:underline">privacy policy</Link>.
+                    Text me about my reservations and important updates such as bay availability <span className="text-apple-text-tertiary">(required)</span>.
+                    We don&apos;t send promotional texts. Message frequency varies. Msg & data rates may apply. Reply STOP to opt out.
+                    See our <a href="https://tee24.golf/privacy" target="_blank" rel="noopener" className="text-apple-blue hover:underline">privacy policy</a>.
                   </span>
                 </label>
-                <p className="text-apple-xs text-apple-text-tertiary">Account and booking texts (codes, confirmations, receipts) are sent regardless.</p>
               </div>
               <div className="mt-6 flex justify-between">
                 <Button variant="secondary" onClick={() => setStep(1)}>Back</Button>
@@ -1101,7 +1101,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
               </div>
               {!profileValid && (
                 <p className="mt-2 text-right text-apple-xs text-apple-text-tertiary">
-                  {!phoneVerified ? "Verify your mobile number to continue." : !docsOk ? "Sign the waiver to continue." : familyProblem ? `Family: ${familyProblem}.` : "Complete the required fields to continue."}
+                  {!phoneVerified ? "Verify your mobile number to continue." : !docsOk ? "Sign the waiver to continue." : !smsConsent ? "Agree to text notifications to continue." : familyProblem ? `Family: ${familyProblem}.` : "Complete the required fields to continue."}
                 </p>
               )}
             </Card>

@@ -162,6 +162,9 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // Reservation notices and bay-availability updates go out by text, so agreeing to them is part of signing up.
+    if (smsConsent !== true) return NextResponse.json({ error: "Please agree to text notifications to continue." }, { status: 400 });
+
     const plan = await prisma.membershipPlan.findUnique({ where: { id: planId } });
     if (!plan) return NextResponse.json({ error: "Plan not found" }, { status: 404 });
     const allowed = (form.allowedPlanIds as string[] | null) ?? null;
