@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getPrisma } from '@/lib/db';
+import { kioskSwitches } from '@/lib/kiosk-switches';
 
 export const runtime = 'nodejs';
 
@@ -40,10 +41,12 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Device not registered' }, { status: 404 });
     }
 
-    if (!registration.location.bayAppEnabled) {
+    // The switches only apply to kiosks on 1.5.1 or later (version from the kiosk's last status poll).
+    const switches = kioskSwitches(registration.location, registration.appVersion);
+    if (!switches.bayAppEnabled) {
       return NextResponse.json({ ok: true, cancelled: false, reason: 'kiosk disabled for location' });
     }
-    if (!registration.location.bayAppAutoCancelOnTimeout) {
+    if (!switches.bayAppAutoCancelOnTimeout) {
       return NextResponse.json({ ok: true, cancelled: false, reason: 'auto-cancel disabled' });
     }
 

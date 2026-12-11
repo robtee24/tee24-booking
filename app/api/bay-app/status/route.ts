@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getPrisma } from '@/lib/db';
 import { kioskHeartbeatDue, recordKioskHeartbeat } from '@/lib/kiosk-heartbeat';
+import { kioskSwitches } from '@/lib/kiosk-switches';
 import { remoteInfoForKiosk, normalizeNodeId } from '@/lib/remote/meshcentral';
 import { getPlayerAllowance } from '@/services/bay-players.service';
 import { sessionForStatus } from '@/services/bay-session.service';
@@ -64,7 +65,9 @@ export async function GET(req: Request) {
       return NextResponse.json({ error: 'Device not registered' }, { status: 404 });
     }
 
-    const { location, bayNumber, locationId } = registration;
+    const { bayNumber, locationId } = registration;
+    // The kiosk switches only apply to kiosks on 1.5.1 or later; an older one sees them all off.
+    const location = kioskSwitches(registration.location, appVersion ?? registration.appVersion);
     const now = new Date();
 
     // Heartbeat. Waited for (below) so it is finished before the response goes out — a write

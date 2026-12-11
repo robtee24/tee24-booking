@@ -54,7 +54,7 @@ export function BayKioskSettings({
   return (
     <SettingsSection
       title="Kiosk behavior"
-      description="Controls the Tee24 Bay Kiosk app running on each bay computer."
+      description="Controls the Tee24 Bay Kiosk app running on each bay computer. These switches apply to bays whose kiosk is on version 1.5.1 or later; a bay on an older version works as if they were all off. Each bay's version is listed under Bay computers below."
       editing={editing}
       onEdit={() => setEditing(true)}
       onCancel={() => {
@@ -119,7 +119,7 @@ export function BayKioskSettings({
             checked={draft.bayAppWalkInBooking}
             onChange={(v) => setDraft((d) => ({ ...d, bayAppWalkInBooking: v }))}
             label="Sign in at Play"
-            hint="Off by default. When on, pressing Play asks for the member's phone number while GSPro loads. Only active members, pass holders and admins get in, and a member can be signed in on one bay at a time. On a free bay the member picks how long they want (up to 3 hours, or until the next reservation) and the bay is reserved for them from now; Sign Out or the inactivity close ends it. Kiosks older than 1.5 ask for a duration and any phone number instead."
+            hint="Off by default. When on, pressing Play asks for the member's phone number while GSPro loads. Only active members, pass holders and admins get in, and a member can be signed in on one bay at a time. On a free bay the member picks how long they want (up to 3 hours, or until the next reservation) and the bay is reserved for them from now; Sign Out or the inactivity close ends it."
           />
         </div>
       )}

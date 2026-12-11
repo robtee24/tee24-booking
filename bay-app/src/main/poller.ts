@@ -115,6 +115,8 @@ let state: KioskState = {
 const acceptedUpcoming = new Set<string>();
 const dismissedUnlock = new Set<string>();
 const cancelRequested = new Set<string>();
+/** Reservations this kiosk has put the lock up for. Only those can time out as a no-show. */
+const lockOffered = new Set<string>();
 type UserMode = Exclude<OverlayMode, 'signin' | 'upcoming' | 'idle' | 'players' | 'restart'>;
 let userMode: UserMode = 'none';
 
@@ -848,9 +850,12 @@ function evaluate() {
       if (now >= deadline) {
         if (!dismissedUnlock.has(cur.id)) {
           dismissedUnlock.add(cur.id);
-          log.info(`[poller] unlock window passed for ${cur.id}`);
+          log.info(`[poller] unlock window passed for ${cur.id}${lockOffered.has(cur.id) ? '' : ' (the lock was never shown for it, so it is left alone)'}`);
         }
-        if (!cancelRequested.has(cur.id)) {
+        // A no-show is a reservation the lock was shown for and nobody signed in to. One that was
+        // already past its window when this kiosk started (an update or a restart part-way through),
+        // or when the locks were switched on, may have its holder playing: it is never cancelled.
+        if (lockOffered.has(cur.id) && !cancelRequested.has(cur.id)) {
           cancelRequested.add(cur.id);
           // Server enforces every rule (opt-in flag, timing, device match). This is a request, not a command.
           cancelTimeout(cur.id)
@@ -860,6 +865,7 @@ function evaluate() {
       } else if (!dismissedUnlock.has(cur.id)) {
         // The reservation has started: the screen locks until its holder signs
         // in. A round on screen stays open behind the lock.
+        lockOffered.add(cur.id);
         overlay = { mode: 'signin', booking: cur, deadline: new Date(deadline).toISOString() };
         signin = { reason: 'lock', stage: 'phone', result: null };
         countdown = { label: 'Sign in by', until: new Date(deadline).toISOString() };

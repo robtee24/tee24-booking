@@ -167,10 +167,11 @@ const LAPSED = "9315550104"; // a member record with no active membership
 const STAFF = "9315550199"; // admin
 const STRANGER = "9315550000";
 
-function register(deviceId: string, bayNumber: number, location: Row = {}) {
+function register(deviceId: string, bayNumber: number, location: Row = {}, appVersion: string | null = "1.5.1") {
   registrations[deviceId] = {
     locationId: "loc1",
     bayNumber,
+    appVersion,
     location: { timezone: "America/Chicago", organizationId: "org1", bayAppEnabled: true, bayAppWalkInBooking: true, maxBookingMinutes: 180, ...location },
   };
 }
@@ -252,6 +253,16 @@ describe("signIn on a free bay", () => {
     register("dev11", 11, { bayAppEnabled: true, bayAppWalkInBooking: false });
     await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 409, code: "SIGN_IN_OFF" });
     await expect(signIn({ deviceId: "nope", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 404, code: "DEVICE_NOT_REGISTERED" });
+  });
+
+  it("is off for a kiosk older than 1.5.1 even with the location's switches on", async () => {
+    for (const v of ["1.5.0", "1.4.7", null]) {
+      register("dev11", 11, {}, v);
+      await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 409, code: "SIGN_IN_OFF" });
+    }
+    register("dev11", 11, {}, "1.5.1");
+    await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).resolves.toMatchObject({ step: "duration" });
+    expect(tables.baySession).toHaveLength(0);
   });
 
   it("asks an active member how long they want, without reserving anything yet", async () => {

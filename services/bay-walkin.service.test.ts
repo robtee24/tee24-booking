@@ -32,10 +32,11 @@ function matches(b: Row, where: Where) {
   return true;
 }
 
-function register(location: Partial<{ bayAppWalkInBooking: boolean; maxBookingMinutes: number; timezone: string }> = {}) {
+function register(location: Partial<{ bayAppWalkInBooking: boolean; maxBookingMinutes: number; timezone: string }> = {}, appVersion: string | null = "1.5.1") {
   db.bayAppRegistration.findUnique.mockResolvedValue({
     locationId: "loc1",
     bayNumber: 11,
+    appVersion,
     location: { timezone: "America/Chicago", bayAppWalkInBooking: true, maxBookingMinutes: 180, ...location },
   });
 }
@@ -80,6 +81,14 @@ describe("getWalkInPlan", () => {
   it("launches without asking when the location has walk-ins switched off", async () => {
     register({ bayAppWalkInBooking: false });
     expect(await getWalkInPlan("dev1", NOW)).toMatchObject({ mode: "launch", reason: "DISABLED" });
+    expect(db.booking.findFirst).not.toHaveBeenCalled();
+  });
+
+  it("launches without asking on a kiosk older than 1.5.1, whatever the location's switch says", async () => {
+    for (const v of ["1.5.0", "1.4.7", null]) {
+      register({ bayAppWalkInBooking: true }, v);
+      expect(await getWalkInPlan("dev1", NOW)).toMatchObject({ mode: "launch", reason: "DISABLED" });
+    }
     expect(db.booking.findFirst).not.toHaveBeenCalled();
   });
 

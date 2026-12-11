@@ -15,6 +15,7 @@
  */
 import { getPrisma } from "@/lib/db";
 import { adminNotify } from "@/lib/admin-notify";
+import { kioskSwitches } from "@/lib/kiosk-switches";
 import { findMemberByPhone } from "@/services/mobile-auth.service";
 import { getBookingAccess, UNAUTHORIZED_GUEST_FEE_CENTS } from "@/services/mobile-booking-access.service";
 
@@ -139,11 +140,11 @@ export async function recordGuestViolation(input: {
   const prisma = getPrisma();
   const reg = await prisma.bayAppRegistration.findUnique({
     where: { deviceId: input.deviceId },
-    select: { locationId: true, bayNumber: true, location: { select: { slug: true, name: true, organizationId: true, timezone: true, bayAppGuestEnforcement: true } } },
+    select: { locationId: true, bayNumber: true, appVersion: true, location: { select: { slug: true, name: true, organizationId: true, timezone: true, bayAppGuestEnforcement: true } } },
   });
   if (!reg) throw new BayPlayersError(404, "DEVICE_NOT_REGISTERED", "Device not registered");
-  // No charges or alerts while the location has enforcement switched off (e.g. a kiosk on an older build).
-  if (!reg.location.bayAppGuestEnforcement) throw new BayPlayersError(409, "ENFORCEMENT_OFF", "Guest enforcement is turned off for this location");
+  // No charges or alerts while the location has enforcement switched off, or from a kiosk older than 1.5.1.
+  if (!kioskSwitches(reg.location, reg.appVersion).bayAppGuestEnforcement) throw new BayPlayersError(409, "ENFORCEMENT_OFF", "Guest enforcement is turned off for this location");
 
   let booking: { id: string; memberId: string | null; firstName: string; lastName: string } | null = null;
   if (input.bookingId) {

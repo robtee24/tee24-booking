@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getPrisma } from '@/lib/db';
+import { kioskSwitches } from '@/lib/kiosk-switches';
 import { addCompanionByPhone, BayPlayersError, getPlayerAllowance } from '@/services/bay-players.service';
 
 export const runtime = 'nodejs';
@@ -19,10 +20,10 @@ async function bookingForDevice(deviceId: string, bookingId: string) {
   const prisma = getPrisma();
   const reg = await prisma.bayAppRegistration.findUnique({
     where: { deviceId },
-    select: { locationId: true, bayNumber: true, location: { select: { bayAppGuestEnforcement: true } } },
+    select: { locationId: true, bayNumber: true, appVersion: true, location: { select: { bayAppGuestEnforcement: true } } },
   });
   if (!reg) throw new BayPlayersError(404, 'DEVICE_NOT_REGISTERED', 'Device not registered');
-  if (!reg.location.bayAppGuestEnforcement) throw new BayPlayersError(409, 'ENFORCEMENT_OFF', 'Guest enforcement is turned off for this location');
+  if (!kioskSwitches(reg.location, reg.appVersion).bayAppGuestEnforcement) throw new BayPlayersError(409, 'ENFORCEMENT_OFF', 'Guest enforcement is turned off for this location');
   const booking = await prisma.booking.findFirst({ where: { id: bookingId, locationId: reg.locationId, bayNumber: reg.bayNumber }, select: { id: true } });
   if (!booking) throw new BayPlayersError(403, 'BOOKING_MISMATCH', 'Booking does not match this bay');
   return booking.id;

@@ -19,6 +19,7 @@
 
 import crypto from "crypto";
 import { getPrisma } from "@/lib/db";
+import { kioskSwitches } from "@/lib/kiosk-switches";
 import { toE164 } from "@/lib/phone";
 
 /** A reservation starting this soon gets a warning instead of a walk-in booking. */
@@ -89,11 +90,14 @@ async function registrationFor(deviceId: string) {
     select: {
       locationId: true,
       bayNumber: true,
+      appVersion: true,
       location: { select: { timezone: true, bayAppWalkInBooking: true, maxBookingMinutes: true } },
     },
   });
   if (!reg) throw new BayWalkInError(404, "DEVICE_NOT_REGISTERED", "Device not registered");
-  return reg;
+  // The switch only applies to kiosks on 1.5.1 or later, and those sign members in instead
+  // (bay-session.service): a kiosk old enough to ask this question always gets "launch".
+  return { ...reg, location: kioskSwitches(reg.location, reg.appVersion) };
 }
 
 type Registration = Awaited<ReturnType<typeof registrationFor>>;

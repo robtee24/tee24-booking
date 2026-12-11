@@ -33,6 +33,7 @@ import crypto from "crypto";
 import { getPrisma } from "@/lib/db";
 import { toE164 } from "@/lib/phone";
 import { emitMemberEvent } from "@/lib/events";
+import { kioskSwitches } from "@/lib/kiosk-switches";
 import { findMemberByPhone } from "@/services/mobile-auth.service";
 import { getBookingAccess, GUEST_PLAY_FEE_CENTS, UNAUTHORIZED_GUEST_FEE_CENTS } from "@/services/mobile-booking-access.service";
 import { addCompanionByPhone, BayPlayersError, getPlayerAllowance } from "@/services/bay-players.service";
@@ -171,11 +172,13 @@ async function registrationFor(deviceId: string) {
     select: {
       locationId: true,
       bayNumber: true,
+      appVersion: true,
       location: { select: { timezone: true, organizationId: true, bayAppEnabled: true, bayAppWalkInBooking: true, maxBookingMinutes: true } },
     },
   });
   if (!reg) throw new BaySessionError(404, "DEVICE_NOT_REGISTERED", "Device not registered");
-  return reg;
+  // Sign-in and the locks only apply to kiosks on 1.5.1 or later (the version from the kiosk's last status poll).
+  return { ...reg, location: kioskSwitches(reg.location, reg.appVersion) };
 }
 
 type Registration = Awaited<ReturnType<typeof registrationFor>>;
