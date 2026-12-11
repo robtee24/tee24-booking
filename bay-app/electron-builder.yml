@@ -28,6 +28,11 @@ publish:
   releaseType: release
   vPrefixedTagName: false
 
+# Puts the unmodified Electron .exe back after packaging, so the kiosk's .exe is the
+# same file in every release. Smart App Control judges each new unsigned .exe on its
+# own and refused the 1.5.3 one; see build/after-pack.js.
+afterPack: build/after-pack.js
+
 win:
   # Add build/icon.ico (256x256) to brand the installer; electron-builder falls back to the default icon.
   target:

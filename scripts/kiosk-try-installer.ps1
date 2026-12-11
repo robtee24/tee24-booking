@@ -13,11 +13,22 @@
 # create the process suspended (which is where it decides) and the process is
 # ended at once.
 #
-# Exit code 0 = allowed, 1 = refused, 2 = could not tell.
+# With -Install (test PC only) it then installs the build the way the kiosk's
+# own updater does and checks that the installed kiosk starts:
+#
+#   powershell -ExecutionPolicy Bypass -File scripts\kiosk-try-installer.ps1 -Version 1.5.4 -Install
+#
+# That second check matters as much as the first. Windows judges the installed
+# kiosk .exe separately from the installer: for 1.5.3 it allowed the installer
+# and refused the kiosk, which leaves a PC with no kiosk at all. If that
+# happens, run the previous version's installer to put it back.
+#
+# Exit code 0 = allowed (and, with -Install, running), 1 = refused, 2 = could not tell.
 param(
   [string]$Version,
   [string]$Path,
-  [string]$Repo = 'robtee24/tee24-booking'
+  [string]$Repo = 'robtee24/tee24-booking',
+  [switch]$Install
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -71,7 +82,41 @@ $err = [Tee24InstallerProbe]::Try($Path)
 if ($err -eq 0) {
   Write-Output 'ALLOWED: Windows would start this installer.'
   if ($sac -ne 1) { Write-Output 'Note: Smart App Control is not enforced here, so this says nothing about a PC where it is.' }
-  exit 0
+  if (-not $Install) { exit 0 }
+
+  # Install it as the kiosk's updater would, then see whether the installed kiosk comes up.
+  $appDir = Join-Path $env:LOCALAPPDATA 'Programs\tee24-bay-kiosk'
+  $appExe = Join-Path $appDir 'Tee24 Bay Kiosk.exe'
+  $uninstaller = Join-Path $appDir 'Uninstall Tee24 Bay Kiosk.exe'
+  $was = (Get-Item $uninstaller -ErrorAction SilentlyContinue).VersionInfo.ProductVersion
+  $kiosk = { @(Get-Process | Where-Object { $_.Path -eq $appExe }) }
+  Write-Output "Installing over $(if ($was) { "kiosk $was" } else { 'no kiosk' }) ..."
+  & $kiosk | Stop-Process -Force -ErrorAction SilentlyContinue
+  $started = Get-Date
+  Start-Process $Path -ArgumentList '--updated', '/S', '--force-run'
+  $now = $null
+  $up = $false
+  for ($i = 0; $i -lt 45 -and -not $up; $i++) {
+    Start-Sleep -Seconds 2
+    $now = (Get-Item $uninstaller -ErrorAction SilentlyContinue).VersionInfo.ProductVersion
+    # The same version being put back shows as the uninstaller having been rewritten.
+    $replaced = (Get-Item $uninstaller -ErrorAction SilentlyContinue).LastWriteTime -ge $started
+    $up = $replaced -and (& $kiosk).Count -ge 3
+  }
+  if ($up) { Start-Sleep -Seconds 8; $up = (& $kiosk).Count -ge 3 } # still there a moment later
+  $exeErr = [Tee24InstallerProbe]::Try($appExe)
+  Write-Output ("Installed kiosk: version {0}, .exe sha256 {1}" -f $now, (Get-FileHash $appExe -Algorithm SHA256).Hash)
+  if ($up -and $exeErr -eq 0) {
+    Write-Output 'RUNNING: the installed kiosk started. (It is on screen now; close it from its Settings if this PC should not show it.)'
+    exit 0
+  }
+  if ($exeErr -eq 4551) {
+    Write-Output 'REFUSED: the installer ran, but Smart App Control blocks the installed kiosk (error 4551). Do not promote this build.'
+  } else {
+    Write-Output "NOT RUNNING: the installer ran, but the kiosk did not come up (starting it gives error $exeErr). Do not promote this build."
+  }
+  Write-Output "This PC has no working kiosk now. Put the previous one back:  scripts\kiosk-try-installer.ps1 -Version $(if ($was) { $was } else { '<previous>' }) -Install"
+  exit 1
 }
 if ($err -eq 4551) {
   Write-Output 'REFUSED: an Application Control policy (Smart App Control) blocked this file (error 4551). Do not promote this build.'
