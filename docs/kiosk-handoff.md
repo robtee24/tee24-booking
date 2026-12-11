@@ -345,13 +345,29 @@ Committed on top of `c0fc0bf` (11 commits had landed on `main` since the work be
 
 **Before switching on — read these**
 
-1. Order: deploy the server, release the kiosk, wait until every bay has updated, then turn the switches on. A 1.4.7 kiosk with the switches on has the old check-in lock and no sign-in.
+1. ~~Order: deploy the server, release the kiosk, wait until every bay has updated, then turn the switches on.~~ Superseded: the switches are on and only apply to kiosks on 1.5.1 or later, see the next section.
 2. The test PC's installed kiosk is registered as the real **Clarksville bay 8**. With auto-cancel on, a real bay 8 reservation that nobody unlocks on that PC is cancelled after 10 minutes. The owner was told and answered "No action needed for bay 8" (11 Dec), so nothing was changed there.
 3. By the owner's choice nothing happens when a reservation's time runs out: the group plays on until the next reservation's lock. Once their reservation has ended the bay shows as free in the booking app, so someone can book it for "now" and the lock then appears with little or no 5-minute warning. The heads-up also waits for the next status poll, so it showed about 10 seconds after the 5-minute mark.
 4. The phone number is the only credential, and it can put $25 charges on a member's account.
 5. One kiosk per member also stops a member unlocking a second bay they reserved (for friends).
 6. With auto-cancel off, a no-show reservation keeps the bay refusing other members until it ends.
 7. GSPro crashing or being closed from inside the game ends the member's running reservation; they sign in again and pick a new duration.
+
+### The switches come on with kiosk 1.5.1 (11 Dec 2026)
+
+The owner's instruction: "make the login, lock and guest switches automatically enabled as 1.5.1; if we have any issues, we will roll back all machines to 1.5.0." Point 1 above (wait for every bay, then flip the switches by hand) no longer applies.
+
+- **The switches are on in the database at both locations** (migration `20261211100000_kiosk_switches_on`: enable, sign in at Play, player-count check, auto-cancel; sign-in window 10 minutes, heads-up 5).
+- **The server applies them only to a bay whose kiosk reports 1.5.1 or later** (`lib/kiosk-switches.ts`, used by the status route, `bay-session.service`, `bay-players.service`, the players route, cancel-timeout and `bay-walkin.service`). The version is the `v=` the kiosk sends on its status poll, stored on its registration for the other routes. A bay on 1.5.0 or 1.4.x is treated as if every switch were off, so it works as before until it updates, and a bay put back on 1.5.0 has it all off. The old walk-in question (kiosks 1.4.4 to 1.4.7) can no longer be switched on: those kiosks always get "launch".
+- The gate was deployed first (`c608aba`), the migration in a second push, so no older kiosk ever saw a switch on.
+- Kiosk 1.5.1 is 1.5.0 plus one rule in `poller.ts` (`lockOffered`): a reservation is cancelled as a no-show only if this kiosk actually showed its lock. Without it, a bay that updated part-way through a reservation (its holder playing since before the update, never asked to sign in) would have cancelled that reservation the moment it came up on 1.5.1. Such a reservation is now left alone and its holder signs in to it at Play. Tested from source both ways: started 12 minutes into a reservation → `unlock window passed … (the lock was never shown for it, so it is left alone)`, not cancelled, holder signed in to it; lock shown and ignored → `cancel-timeout … "cancelled":true`.
+- `api-test.js` is now 83 checks (the added ones: a 1.5.0 and a 1.4.7 kiosk with the switches on get nothing; the same bay reporting 1.5.1 gets everything).
+
+**Turning it off again**
+
+- Fastest, no bay touched: Admin → location → Settings → Bay app → Kiosk behavior, switch off what is causing trouble (or all four). Kiosks pick it up on their next status poll.
+- Everything at once, from the server: set the Vercel env var `KIOSK_SWITCHES_MIN_VERSION` to a version no kiosk has (e.g. `9.9.9`) and redeploy. Every kiosk then behaves like 1.5.0.
+- **Kiosks never install an older version by themselves** (electron-updater: "downgrade is disallowed"). Deleting the 1.5.1 release does not move a 1.5.1 bay back. Putting 1.5.0 back on a bay means running the 1.5.0 installer on it, or releasing 1.5.0's code under a higher number. The two options above have the same effect without that.
 
 ### Remote-support server (deployed 27 Oct 2026)
 
