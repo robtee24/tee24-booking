@@ -13,6 +13,8 @@ export type PlanFormValues = {
   familyBundle: boolean;
   visitsPerPeriod: string;
   visitPeriod: string;
+  extraVisit: string; // dollars charged for each visit beyond the allowance ("" = door locks at the limit)
+  cancelOfferOnly: boolean;
   // Guests
   guestAddon: string; // dollars per guest per period (recurring)
   maxGuests: string;
@@ -33,6 +35,8 @@ export const EMPTY_PLAN: PlanFormValues = {
   familyBundle: false,
   visitsPerPeriod: "",
   visitPeriod: "ROLLING_MONTH",
+  extraVisit: "",
+  cancelOfferOnly: false,
   guestAddon: "",
   maxGuests: "0",
   dayPassGuestPrices: ["", "", ""],
@@ -56,6 +60,8 @@ export function planToFormValues(p: {
   familyBundle: boolean;
   visitsPerPeriod: number | null;
   visitPeriod: string;
+  extraVisitCents?: number | null;
+  cancelOfferOnly?: boolean;
   guestAddonCents: number | null;
   maxGuests: number;
   dayPassGuestPricing: unknown;
@@ -76,6 +82,8 @@ export function planToFormValues(p: {
     familyBundle: p.familyBundle,
     visitsPerPeriod: p.visitsPerPeriod?.toString() ?? "",
     visitPeriod: p.visitPeriod || "ROLLING_MONTH",
+    extraVisit: dollars(p.extraVisitCents),
+    cancelOfferOnly: !!p.cancelOfferOnly,
     guestAddon: dollars(p.guestAddonCents),
     maxGuests: String(p.maxGuests ?? 0),
     dayPassGuestPrices: tiers,

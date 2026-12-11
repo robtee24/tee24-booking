@@ -8,6 +8,10 @@
  *    least one check-in. Several unlocks on one day count once.
  *  - A day that already has a visit never blocks further unlocks that day.
  *  - Plans with `visitsPerPeriod = null` are unlimited.
+ *  - Plans with `extraVisitCents` (The Gilmore Plus) never lock the door: visits
+ *    beyond the allowance are billed per visit day instead
+ *    (services/extra-visit.service.ts). Only visits made since the member moved
+ *    onto the plan count, so nothing from their previous plan is ever billed.
  */
 import { fromZonedTime, toZonedTime } from "date-fns-tz";
 import { getPrisma } from "@/lib/db";
@@ -27,7 +31,33 @@ export type VisitAllowance = {
   canUnlock: boolean;
   blockedReason: string | null;
   blockedCode: "NO_MEMBERSHIP" | "FROZEN" | "PENDING" | "QUOTA_EXCEEDED" | null;
+  /** Price of each visit beyond `limit` (null = the door locks at the limit instead). */
+  extraVisitCents: number | null;
+  /** Visit days beyond the allowance this period (billed at `extraVisitCents` each). */
+  extraVisits: number;
 };
+
+/** Visit days beyond a plan's allowance, oldest allowance first: the first `limit` days are included. */
+export function daysBeyondAllowance(visitDays: string[], limit: number): string[] {
+  return [...new Set(visitDays)].sort().slice(Math.max(0, limit));
+}
+
+/** The rolling period a plan's allowance runs over, anchored on the subscription's start day. */
+export function allowancePeriod(visitPeriod: string | null | undefined, anchor: Date, now: Date, tz: string): { start: Date; end: Date } {
+  return visitPeriod === "ROLLING_WEEK" ? rollingWeekPeriod(anchor, now, tz) : rollingMonthPeriod(anchor, now, tz);
+}
+
+/** Distinct local calendar days with a check-in in [from, to). */
+export async function visitDaysBetween(memberId: string, from: Date, to: Date, tz: string): Promise<string[]> {
+  if (from.getTime() >= to.getTime()) return [];
+  const visits = await getPrisma().visit.findMany({ where: { memberId, enteredAt: { gte: from, lt: to } }, select: { enteredAt: true } });
+  return Array.from(new Set(visits.map((v) => ymd(v.enteredAt, tz)))).sort();
+}
+
+/** Local calendar day (YYYY-MM-DD) of an instant in `tz`. */
+export function localDay(d: Date, tz: string): string {
+  return ymd(d, tz);
+}
 
 const ACTIVE_STATUSES = ["ACTIVE", "CANCEL_SCHEDULED", "COMP"];
 
@@ -101,7 +131,7 @@ export async function getVisitAllowance(memberId: string, opts: { timezone?: str
 
   const sub = await prisma.membershipSubscription.findFirst({
     where: { memberId, status: { in: [...ACTIVE_STATUSES, "FROZEN", "PENDING"] } },
-    include: { plan: { select: { name: true, visitsPerPeriod: true, visitPeriod: true } } },
+    include: { plan: { select: { name: true, visitsPerPeriod: true, visitPeriod: true, extraVisitCents: true } } },
     orderBy: [{ status: "asc" }, { startDate: "desc" }],
   });
 
@@ -120,6 +150,8 @@ export async function getVisitAllowance(memberId: string, opts: { timezone?: str
     canUnlock: true,
     blockedReason: null,
     blockedCode: null,
+    extraVisitCents: null,
+    extraVisits: 0,
   };
 
   if (!sub) {
@@ -134,18 +166,18 @@ export async function getVisitAllowance(memberId: string, opts: { timezone?: str
   if (limit == null) return base;
 
   const anchor = sub.startDate ?? member?.membershipStartDate ?? member?.joinDate ?? member?.createdAt ?? now;
-  const period = sub.plan.visitPeriod === "ROLLING_WEEK" ? rollingWeekPeriod(anchor, now, tz) : rollingMonthPeriod(anchor, now, tz);
+  const period = allowancePeriod(sub.plan.visitPeriod, anchor, now, tz);
+  const extraVisitCents = sub.plan.extraVisitCents != null && sub.plan.extraVisitCents > 0 ? sub.plan.extraVisitCents : null;
 
-  const visits = await prisma.visit.findMany({
-    where: { memberId, enteredAt: { gte: period.start, lt: period.end } },
-    select: { enteredAt: true },
-  });
-  const days = Array.from(new Set(visits.map((v) => ymd(v.enteredAt, tz)))).sort();
+  // Pay-per-extra-visit plans only count visits made since the member moved onto the plan.
+  const countFrom = extraVisitCents != null && sub.planChangedAt && sub.planChangedAt > period.start ? sub.planChangedAt : period.start;
+  const days = await visitDaysBetween(memberId, countFrom, period.end, tz);
   const today = ymd(now, tz);
   const todayCounted = days.includes(today);
   const used = days.length;
   const remaining = Math.max(0, limit - used);
-  const canUnlock = todayCounted || remaining > 0;
+  // Extra visits are billed, never blocked.
+  const canUnlock = extraVisitCents != null || todayCounted || remaining > 0;
 
   return {
     unlimited: false,
@@ -160,6 +192,8 @@ export async function getVisitAllowance(memberId: string, opts: { timezone?: str
     planName: sub.plan.name,
     subscriptionStatus: sub.status,
     canUnlock,
+    extraVisitCents,
+    extraVisits: extraVisitCents != null ? daysBeyondAllowance(days, limit).length : 0,
     blockedCode: canUnlock ? null : "QUOTA_EXCEEDED",
     blockedReason: canUnlock
       ? null

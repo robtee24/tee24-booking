@@ -18,6 +18,8 @@ export type PlanRow = {
   durationDays: number | null;
   visitsPerPeriod: number | null;
   visitPeriod: string;
+  extraVisitCents: number | null;
+  cancelOfferOnly: boolean;
   guestAddonCents: number | null;
   maxGuests: number;
   dayPassGuestPricing: unknown;
@@ -33,7 +35,10 @@ const guestLabel = (r: PlanRow) => {
   return `+$${(r.guestAddonCents / 100).toFixed(0)} each · up to ${r.maxGuests}`;
 };
 
-const visitLabel = (r: PlanRow) => (r.visitsPerPeriod == null ? "Unlimited" : `${r.visitsPerPeriod} / ${r.visitPeriod === "ROLLING_WEEK" ? "week" : "month"}`);
+const visitLabel = (r: PlanRow) =>
+  r.visitsPerPeriod == null
+    ? "Unlimited"
+    : `${r.visitsPerPeriod} / ${r.visitPeriod === "ROLLING_WEEK" ? "week" : "month"}${r.extraVisitCents ? `, then $${(r.extraVisitCents / 100).toFixed(2).replace(/\.00$/, "")} a visit` : ""}`;
 
 // `editBase` is a string, not a function: the server page renders this client
 // component, and a function prop crashes the page ("Functions cannot be passed
@@ -83,6 +88,7 @@ export function PlansTable({ plans, newHref, editBase }: { plans: PlanRow[]; new
           <Link href={editHref(r.id)} className="font-medium text-apple-text hover:underline">{r.name}</Link>
           <div className="text-apple-xs text-apple-text-tertiary">
             {r.productType.replace("_", " ")} · {r.category}
+            {r.cancelOfferOnly ? " · Cancellation offer only" : ""}
           </div>
         </div>
       ),

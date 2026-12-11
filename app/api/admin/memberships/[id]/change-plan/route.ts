@@ -19,8 +19,8 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
     const planId = sp.get("planId") || null;
     const guestCount = Number(sp.get("guestCount") ?? 0);
     const [{ plans }, preview] = await Promise.all([
-      listSelfServicePlans(g.sub.memberId),
-      previewChange(g.sub.memberId, { planId, guestCount: Number.isFinite(guestCount) ? guestCount : 0 }),
+      listSelfServicePlans(g.sub.memberId, { includeCancelOffer: true }),
+      previewChange(g.sub.memberId, { planId, guestCount: Number.isFinite(guestCount) ? guestCount : 0 }, new Date(), { allowCancelOffer: true }),
     ]);
     return NextResponse.json({ ok: true, preview, plans });
   } catch (e) {

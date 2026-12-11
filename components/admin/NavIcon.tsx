@@ -17,6 +17,7 @@ import {
   Inbox,
   Smartphone,
   Trophy,
+  UserX,
 } from "lucide-react";
 import type { NavIcon as NavIconName } from "@/lib/admin/routes";
 
@@ -39,6 +40,7 @@ const ICONS = {
   inbox: Inbox,
   smartphone: Smartphone,
   trophy: Trophy,
+  "user-x": UserX,
 } as const;
 
 export function NavIcon({ name, className = "h-4 w-4" }: { name: NavIconName; className?: string }) {

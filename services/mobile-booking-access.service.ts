@@ -111,7 +111,7 @@ export async function getBookingAccess(memberId: string, forDate: Date = new Dat
       select: { slug: true, allowedPlanIds: true, locationId: true },
     }),
     prisma.membershipPlan.findMany({
-      where: { archived: false, productType: { in: ["RECURRING", "DAY_PASS", "ONE_OFF", "PUNCH_CARD"] }, OR: [{ organizationId: orgId }, { organizationId: null }] },
+      where: { archived: false, cancelOfferOnly: false, productType: { in: ["RECURRING", "DAY_PASS", "ONE_OFF", "PUNCH_CARD"] }, OR: [{ organizationId: orgId }, { organizationId: null }] },
       orderBy: [{ sortOrder: "asc" }, { priceCents: "asc" }],
       select: { id: true, name: true, description: true, priceCents: true, billingCadence: true, productType: true, allowedLocations: true },
       take: 12,

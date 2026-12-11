@@ -120,7 +120,7 @@ export async function getMembershipOverview(memberId: string) {
     }),
   ]);
   const plans = await prisma.membershipPlan.findMany({
-    where: { archived: false, category: "MEMBER", productType: "RECURRING" },
+    where: { archived: false, category: "MEMBER", productType: "RECURRING", cancelOfferOnly: false },
     orderBy: { priceCents: "asc" },
     select: { id: true, name: true, priceCents: true, billingCadence: true, description: true },
   });
@@ -209,7 +209,8 @@ export async function submitMembershipRequest(memberId: string, kind: RequestKin
     severity: kind === "cancel" ? "WARN" : "INFO",
     title,
     body: body.split("\n")[0],
-    link: profileUrl,
+    // Cancellation requests are worked from their own tab; everything else from the member's profile.
+    link: kind === "cancel" ? adminRoutes.loc.cancellations(member.location.slug) : profileUrl,
     data: { memberId: member.id, subscriptionId: sub.id, taskId: task.id, reason, targetPlanName, resumeDate: input.resumeDate ?? null },
   });
 
@@ -223,7 +224,7 @@ export async function submitMembershipRequest(memberId: string, kind: RequestKin
     metadata: { via: "portal", request: kind, reason, targetPlanName, taskId: task.id, locationId: member.locationId },
   });
 
-  return { taskId: task.id };
+  return { taskId: task.id, subscriptionId: sub.id };
 }
 
 /* ─────────────────────────── Membership card ──────────────────────────── */

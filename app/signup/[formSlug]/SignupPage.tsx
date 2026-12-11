@@ -37,7 +37,8 @@ export async function loadSignupProps({ formSlug, sp, staging = false }: { formS
 
   // Resolve allowed plans (+ location price overrides)
   const allowedPlanIds = (form.allowedPlanIds as string[] | null) ?? null;
-  const planWhere: Record<string, unknown> = { archived: false };
+  // Stay-with-us plans (cancelOfferOnly) are never sold at sign-up, even if a form lists them.
+  const planWhere: Record<string, unknown> = { archived: false, cancelOfferOnly: false };
   if (allowedPlanIds && allowedPlanIds.length > 0) planWhere.id = { in: allowedPlanIds };
 
   const requiredDocIds = (form.requiredDocumentIds as string[] | null) ?? [];

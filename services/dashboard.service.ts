@@ -174,7 +174,8 @@ export async function computeAttentionItems(opts: { locationId: string; location
       select: { id: true, endDate: true, cancelScheduledFor: true, plan: { select: { name: true } }, member: memberSel },
     }),
     prisma.membershipSubscription.findMany({
-      where: { locationId, cancelRequestedAt: { not: null }, cancelledAt: null, status: { notIn: ["CANCELLED"] } },
+      // Open requests only: once the membership is set to end, the request has been handled.
+      where: { locationId, cancelRequestedAt: { not: null }, cancelledAt: null, status: { notIn: ["CANCELLED", "CANCEL_SCHEDULED"] } },
       orderBy: { cancelRequestedAt: "desc" },
       take: limit,
       select: { id: true, cancelRequestedAt: true, cancelRequestReason: true, plan: { select: { name: true } }, member: memberSel },
@@ -320,7 +321,7 @@ export async function computeAttentionItems(opts: { locationId: string; location
       detail: `${s.plan.name}${s.cancelRequestReason ? ` · "${s.cancelRequestReason.slice(0, 80)}"` : ""}`,
       memberId: s.member.id,
       memberName: nameOf(s.member),
-      href: adminRoutes.loc.members.detailTab(slug, s.member.id, "memberships"),
+      href: adminRoutes.loc.cancellations(slug),
       at: s.cancelRequestedAt ?? now,
     });
   }

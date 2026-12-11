@@ -363,6 +363,9 @@ export async function findRecurringDiscountForMember(memberId: string, planId: s
  */
 export async function findRecurringDiscountsForMember(memberId: string, planId: string): Promise<Discount[]> {
   const prisma = getPrisma();
+  // Stay-with-us plans (The Gilmore Plus) are a flat price: no standing discount carries over.
+  const plan = await prisma.membershipPlan.findUnique({ where: { id: planId }, select: { cancelOfferOnly: true } });
+  if (plan?.cancelOfferOnly) return [];
   const markers = await prisma.discountApplication.findMany({
     where: { memberId, invoiceId: null },
     include: { discount: { include: { planRestrictions: { select: { planId: true } } } } },
@@ -400,6 +403,8 @@ export async function findRecurringDiscountsForMembers(memberIds: string[]): Pro
     include: { discount: { include: { planRestrictions: { select: { planId: true } } } } },
     orderBy: { appliedAt: "desc" },
   });
+  // Stay-with-us plans (The Gilmore Plus) are a flat price: no standing discount carries over.
+  const flatPlanIds = new Set((await prisma.membershipPlan.findMany({ where: { cancelOfferOnly: true }, select: { id: true } })).map((p) => p.id));
   // "First N payments" discounts run out; count how many payments each has been used on.
   const limitedIds = [...new Set(markers.filter((m) => m.discount.scope === "RECURRING" && m.discount.recurringMonths != null).map((m) => m.discountId))];
   const usedRows = limitedIds.length
@@ -420,7 +425,7 @@ export async function findRecurringDiscountsForMembers(memberIds: string[]): Pro
     list.push(d);
     byMember.set(m.memberId, list);
   }
-  return (memberId, planId) => (byMember.get(memberId) ?? []).filter((d) => !d.planRestrictions.length || d.planRestrictions.some((r) => r.planId === planId));
+  return (memberId, planId) => (flatPlanIds.has(planId) ? [] : (byMember.get(memberId) ?? []).filter((d) => !d.planRestrictions.length || d.planRestrictions.some((r) => r.planId === planId)));
 }
 
 /** Sum of several discounts on one subtotal, each computed independently, capped at the subtotal. */

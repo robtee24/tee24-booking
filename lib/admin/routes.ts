@@ -38,6 +38,7 @@ export const adminRoutes = {
   franchise: () => "/admin/franchise",
   locations: () => "/admin/locations",
   members: () => "/admin/members",
+  cancellations: () => "/admin/cancellations",
   admins: () => "/admin/admins",
   adminNew: () => "/admin/admins/new",
   adminDetail: (id: string) => `/admin/admins/${enc(id)}`,
@@ -66,6 +67,7 @@ export const adminRoutes = {
     troubleshoot: (slug: string) => `/admin/locations/${enc(slug)}/troubleshoot`,
     bayAlerts: (slug: string) => `/admin/locations/${enc(slug)}/bay-alerts`,
     checkIns: (slug: string) => `/admin/locations/${enc(slug)}/check-ins`,
+    cancellations: (slug: string) => `/admin/locations/${enc(slug)}/cancellations`,
     checkInAnalytics: (slug: string) => `/admin/locations/${enc(slug)}/check-ins/analytics`,
 
     scheduling: {
@@ -158,7 +160,7 @@ export const adminRoutes = {
 export type NavIcon =
   | "dashboard" | "calendar" | "users" | "card" | "megaphone" | "settings"
   | "building" | "map-pin" | "shield" | "app-window" | "bell" | "check-square" | "wrench"
-  | "door-open" | "log-in" | "inbox" | "smartphone" | "trophy";
+  | "door-open" | "log-in" | "inbox" | "smartphone" | "trophy" | "user-x";
 
 export type NavLeaf = {
   label: string;
@@ -221,6 +223,13 @@ export const LOCATION_NAV: NavSection[] = [
       { label: "Custom Fields", href: adminRoutes.loc.members.customFields },
       { label: "Member Settings", href: adminRoutes.loc.members.settings },
     ],
+  },
+  {
+    key: "cancellations",
+    label: "Cancellation Requests",
+    icon: "user-x",
+    href: adminRoutes.loc.cancellations,
+    items: [],
   },
   {
     key: "billing",
@@ -300,6 +309,7 @@ export type OrgNavItem = { label: string; href: string; icon: NavIcon; exact?: b
 export const ORG_NAV: OrgNavItem[] = [
   { label: "Overview", href: adminRoutes.home(), icon: "dashboard", exact: true },
   { label: "Members", href: adminRoutes.members(), icon: "users" },
+  { label: "Cancellation Requests", href: adminRoutes.cancellations(), icon: "user-x" },
   { label: "Messaging", href: adminRoutes.messaging(), icon: "megaphone" },
   { label: "Locations", href: adminRoutes.locations(), icon: "map-pin", exact: true },
   { label: "Check Ins", href: adminRoutes.checkIns(), icon: "log-in" },
@@ -386,6 +396,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   migration: "Migration",
   "churn-model": "Churn Model",
   "check-ins": "Check Ins",
+  cancellations: "Cancellation Requests",
   analytics: "Analytics",
   "door-access": "Door Access",
   sales: "Sales",

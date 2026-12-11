@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { ArrowRightLeft, CalendarClock, PauseCircle, UserPlus, Users, XCircle } from "lucide-react";
 import { Button, Card, CardHeader, Input, Modal, Textarea } from "@/components/ui";
 import { ChangePlanModal } from "./ChangePlanModal";
+import { CancelMembershipModal } from "./CancelMembershipModal";
 import type { PendingChangeView } from "@/services/portal-membership.service";
 
 export type PlanOption = { id: string; name: string; priceCents: number; billingCadence: string; description: string | null };
@@ -61,7 +62,7 @@ export function MembershipActions({
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
-      setDone(open === "cancel" ? "We've received your cancellation request. A team member will confirm your end date shortly." : "Freeze request sent. We'll confirm the dates and any freeze fee with you.");
+      setDone("Freeze request sent. We'll confirm the dates and any freeze fee with you.");
       setOpen(null);
       router.refresh();
     } catch (e: unknown) {
@@ -94,21 +95,8 @@ export function MembershipActions({
 
       {selfServe && <ChangePlanModal open onClose={() => setSelfServe(null)} initial={{ planId: selfServe.planId, guestCount: selfServe.guestCount }} focus={selfServe.focus} />}
 
-      <Modal
-        open={open === "cancel"}
-        onClose={() => setOpen(null)}
-        title="Request cancellation"
-        description="Tell us why you're leaving (optional). A team member will confirm your end date based on your plan's notice period."
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setOpen(null)}>Keep my membership</Button>
-            <Button variant="danger" onClick={() => void submit()} loading={busy}>Send request</Button>
-          </>
-        }
-      >
-        <Textarea label="Reason (optional)" rows={3} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Moving, cost, not using it enough…" />
-        {error && <p className="mt-2 text-apple-sm text-apple-red">{error}</p>}
-      </Modal>
+      {/* Reason first, then the stay-with-us offer. Mounted on open so each attempt starts clean. */}
+      {open === "cancel" && <CancelMembershipModal onClose={() => setOpen(null)} />}
 
       <Modal
         open={open === "freeze"}

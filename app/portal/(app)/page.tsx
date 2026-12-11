@@ -114,6 +114,11 @@ export default async function PortalHome() {
               {allowance?.unlimited && <span className="ml-1.5 text-apple-xs font-medium text-[#16a34a]">unlimited</span>}
             </div>
             {allowance?.periodLabel && <div className="text-apple-xs text-apple-text-tertiary">{allowance.periodLabel}</div>}
+            {allowance?.extraVisitCents != null && (
+              <div className="mt-0.5 text-apple-xs text-apple-text-tertiary">
+                {(allowance.remaining ?? 0) > 0 ? "After that, visits" : "Further visits this period"} are ${(allowance.extraVisitCents / 100).toFixed(2).replace(/\.00$/, "")} each
+              </div>
+            )}
           </div>
         </Card>
         <Card className="flex items-center gap-4">

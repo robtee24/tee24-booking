@@ -12,8 +12,10 @@
  *  - expire-documents            : flip expired signed docs
  *  - build-referral-batch        : build monthly referral payout batch
  *  - reconcile-access            : nightly Kisi access state reconciliation
- *  - sync-kisi-events            : poll Kisi unlock history → check-ins (Visit rows), then visit-quota pass
+ *  - sync-kisi-events            : poll Kisi unlock history → check-ins (Visit rows), then visit-quota pass and
+ *                                  extra-visit charges (plans that bill each visit beyond the allowance)
  *  - enforce-visit-quota         : limited plans — "last visit used" notice; in enforce mode also Kisi group on/off;
+ *                                  extra-visit charges again (covers check-ins that don't come from Kisi);
  *                                  also opens the door for day passes bought ahead whose day has started
  *  - sync-kisi-doors             : refresh door status/placement from Kisi
  *  - generate-invoices           : daily 09:00 UTC — recurring invoices + auto-charge default cards
@@ -41,6 +43,7 @@ import { runLeagueDeadlines } from "@/services/league.service";
 import { runLeagueNotifications } from "@/services/league-notify.service";
 import { checkSwinglabHealth, runSwingRetention } from "@/services/mobile-swing.service";
 import { enforceVisitQuotas } from "@/services/visit-quota.service";
+import { chargeExtraVisits } from "@/services/extra-visit.service";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -111,13 +114,15 @@ async function run(req: NextRequest) {
         if (!process.env.KISI_API_KEY) return NextResponse.json({ ok: true, skipped: "Kisi not configured" });
         const r = await syncKisiUnlockEvents();
         const quota = await enforceVisitQuotas().catch((e) => ({ error: e instanceof Error ? e.message : String(e) }));
-        return NextResponse.json({ ok: true, ...r, visitQuota: quota });
+        const extraVisits = await chargeExtraVisits().catch((e) => ({ error: e instanceof Error ? e.message : String(e) }));
+        return NextResponse.json({ ok: true, ...r, visitQuota: quota, extraVisits });
       }
       case "enforce-visit-quota": {
         const r = await enforceVisitQuotas();
         // Same half-hourly tick: day passes bought ahead for a reservation open the door once their day starts.
         const passes = await openStartedPasses().catch((e) => ({ error: e instanceof Error ? e.message : String(e) }));
-        return NextResponse.json({ ok: true, ...r, startedPasses: passes });
+        const extraVisits = await chargeExtraVisits().catch((e) => ({ error: e instanceof Error ? e.message : String(e) }));
+        return NextResponse.json({ ok: true, ...r, startedPasses: passes, extraVisits });
       }
       case "sync-kisi-doors": {
         if (!process.env.KISI_API_KEY) return NextResponse.json({ ok: true, skipped: "Kisi not configured" });

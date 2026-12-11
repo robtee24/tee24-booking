@@ -568,6 +568,12 @@ model MembershipPlan {
   visitsPerPeriod         Int?
   // VISIT_PERIOD: ROLLING_MONTH | ROLLING_WEEK
   visitPeriod             String        @default("ROLLING_MONTH")
+  // Price charged for each visit beyond the allowance (e.g. $25 on The Gilmore Plus). The member keeps
+  // door access and the card on file is charged per extra visit day. null = access stops at the limit.
+  extraVisitCents         Int?
+  // Stay-with-us plan: never sold at sign-up or listed in the member's change-plan picker; only offered
+  // as the alternative when a member asks to cancel (e.g. The Gilmore Plus).
+  cancelOfferOnly         Boolean       @default(false)
   // Cancellation/freeze policies (free-form JSON, schema enforced in code)
   cancellationPolicy      Json?
   freezePolicy            Json?
@@ -652,6 +658,14 @@ model MembershipSubscription {
   cardSurchargeExempt Boolean   @default(false)
   cancelRequestedAt   DateTime?
   cancelRequestReason String?
+  // The stay-with-us offer shown when the member asked to cancel: when it was answered,
+  // what they chose (ACCEPTED | DECLINED) and the reason they gave for wanting to leave.
+  cancelOfferAt       DateTime?
+  cancelOfferOutcome  String?
+  cancelOfferReason   String?
+  // When the subscription last moved onto its current plan. Extra-visit charges only
+  // count visits from this day on, so visits made on the previous plan are never billed.
+  planChangedAt       DateTime?
 
   // Guest add-on snapshot: priceCents already includes guestCents (per period).
   guestCount          Int       @default(0)
@@ -689,6 +703,7 @@ model MembershipSubscription {
   location Location       @relation(fields: [locationId], references: [id])
   invoices Invoice[]
   charges  Charge[]
+  extraVisitCharges ExtraVisitCharge[]
 
   billedTo      Member?                  @relation("BilledSubscriptions", fields: [billedToMemberId], references: [id], onDelete: SetNull)
   familyOf      MembershipSubscription?  @relation("FamilySubscriptions", fields: [familyOfSubscriptionId], references: [id], onDelete: SetNull)
@@ -700,6 +715,26 @@ model MembershipSubscription {
   @@index([squareSubscriptionId])
   @@index([billedToMemberId])
   @@index([familyOfSubscriptionId])
+}
+
+/// One row per visit day that went beyond a plan's allowance and was billed (plans with
+/// `extraVisitCents`). The unique key means a day can never be charged twice.
+model ExtraVisitCharge {
+  id             String   @id @default(cuid())
+  subscriptionId String
+  memberId       String
+  locationId     String
+  /// The visit day in the location's time zone, YYYY-MM-DD.
+  visitDay       String
+  amountCents    Int
+  /// The invoice raised for it (null only for the instant between claiming the day and raising the invoice).
+  invoiceId      String?
+  createdAt      DateTime @default(now())
+
+  subscription MembershipSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+
+  @@unique([subscriptionId, visitDay])
+  @@index([memberId])
 }
 
 /**

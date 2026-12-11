@@ -424,6 +424,9 @@ export async function undoCancellation(subscriptionId: string, actorId?: string)
       cancellationReason: null,
       cancellationNotes: null,
       endDate: null,
+      // The member's request has been dealt with: it shouldn't reappear as an open cancellation request.
+      cancelRequestedAt: null,
+      cancelRequestReason: null,
     },
   });
 
@@ -630,6 +633,8 @@ export async function changePlan(opts: {
       billingCadence: newPlan.billingCadence,
       guestCount,
       guestCents,
+      // Extra-visit charges only count visits made from here on.
+      ...(newPlan.id !== sub.planId ? { planChangedAt: new Date() } : {}),
     },
   });
   await prisma.member.update({ where: { id: sub.memberId }, data: { membershipType: membershipDisplayName(newPlan.name, guestCount, newPlan.productType) } }).catch(() => undefined);

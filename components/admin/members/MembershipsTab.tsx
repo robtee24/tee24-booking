@@ -38,9 +38,20 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
   const [modal, setModal] = React.useState<ModalKind>(null);
   const [busy, setBusy] = React.useState<string | null>(null);
 
+  // Arriving from Cancellation Requests ("Review & cancel"): open the cancel dialog for that membership once.
+  const autoOpened = React.useRef(false);
   const load = React.useCallback(() => {
     setError(null);
-    api<{ subscriptions: Sub[]; plans: Plan[] }>(`/api/admin/members/${memberId}/subscriptions`).then(setData).catch((e) => setError(errMsg(e)));
+    api<{ subscriptions: Sub[]; plans: Plan[] }>(`/api/admin/members/${memberId}/subscriptions`)
+      .then((d) => {
+        setData(d);
+        if (autoOpened.current) return;
+        autoOpened.current = true;
+        const wanted = new URLSearchParams(window.location.search).get("cancel");
+        const sub = wanted ? d.subscriptions.find((s) => s.id === wanted && CURRENT.has(s.status) && s.status !== "CANCEL_SCHEDULED") : null;
+        if (sub) setModal({ kind: "cancel", sub });
+      })
+      .catch((e) => setError(errMsg(e)));
     api<{ uploads: Upload[] }>(`/api/admin/members/${memberId}/uploads`).then((r) => setUploads(r.uploads)).catch(() => setUploads([]));
   }, [memberId]);
   React.useEffect(load, [load]);

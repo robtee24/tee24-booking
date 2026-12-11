@@ -167,6 +167,7 @@ export async function POST(req: NextRequest) {
 
     const plan = await prisma.membershipPlan.findUnique({ where: { id: planId } });
     if (!plan) return NextResponse.json({ error: "Plan not found" }, { status: 404 });
+    if (plan.cancelOfferOnly) return NextResponse.json({ error: "Plan not available on this form" }, { status: 400 });
     const allowed = (form.allowedPlanIds as string[] | null) ?? null;
     if (allowed && allowed.length && !allowed.includes(plan.id)) return NextResponse.json({ error: "Plan not available on this form" }, { status: 400 });
 

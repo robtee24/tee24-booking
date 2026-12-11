@@ -8,7 +8,8 @@ export async function loadSignupBuilderOptions(location: { id: string; organizat
   const orgFilter = { OR: [{ organizationId: location.organizationId }, { organizationId: null }] };
   const thirtyAgo = new Date(Date.now() - 30 * 86_400_000);
   const [plans, customFields, documents, discounts, tags, automations, signups30d, signupsTotal] = await Promise.all([
-    prisma.membershipPlan.findMany({ where: { ...orgFilter, archived: false }, orderBy: { name: "asc" }, select: { id: true, name: true, category: true } }),
+    // Stay-with-us plans are never sold at sign-up, so they can't be added to a form.
+    prisma.membershipPlan.findMany({ where: { ...orgFilter, archived: false, cancelOfferOnly: false }, orderBy: { name: "asc" }, select: { id: true, name: true, category: true } }),
     prisma.customFieldDefinition.findMany({ where: orgFilter, orderBy: { name: "asc" }, select: { id: true, name: true } }),
     prisma.document.findMany({ where: orgFilter, orderBy: { name: "asc" }, select: { id: true, name: true } }),
     prisma.discount.findMany({ where: { ...orgFilter, active: true }, orderBy: { name: "asc" }, select: { id: true, name: true, code: true } }),

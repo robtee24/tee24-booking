@@ -60,6 +60,9 @@ export async function enforceVisitQuotas(now = new Date()): Promise<QuotaRunResu
       continue;
     }
     if (allowance.unlimited || allowance.limit == null || !allowance.periodStart) continue;
+    // Pay-per-extra-visit plans (The Gilmore Plus) are never told "you're out of visits" or locked
+    // out: visits past the allowance are billed instead (services/extra-visit.service.ts).
+    if (allowance.extraVisitCents != null) continue;
 
     // 1. One heads-up per period when the last visit is used.
     const periodStart = new Date(allowance.periodStart);

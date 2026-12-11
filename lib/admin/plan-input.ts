@@ -19,6 +19,8 @@ export type PlanPatch = {
   familyBundle?: boolean;
   visitsPerPeriod?: number | null;
   visitPeriod?: string;
+  extraVisitCents?: number | null;
+  cancelOfferOnly?: boolean;
   guestAddonCents?: number | null;
   maxGuests?: number;
   dayPassGuestPricing?: number[] | null;
@@ -70,6 +72,11 @@ export function parsePlanBody(body: Record<string, unknown>): PlanPatch {
     if (body.visitPeriod !== "ROLLING_MONTH" && body.visitPeriod !== "ROLLING_WEEK") throw new PlanInputError("visitPeriod must be ROLLING_MONTH or ROLLING_WEEK");
     out.visitPeriod = body.visitPeriod;
   }
+  if ("extraVisitCents" in body) {
+    const v = body.extraVisitCents;
+    out.extraVisitCents = v === null || v === undefined || v === "" || Number(v) === 0 ? null : cents(v, "Extra visit price");
+  }
+  if ("cancelOfferOnly" in body) out.cancelOfferOnly = !!body.cancelOfferOnly;
   if ("guestAddonCents" in body) out.guestAddonCents = body.guestAddonCents === null || body.guestAddonCents === "" ? null : cents(body.guestAddonCents, "Guest add-on price");
   if ("maxGuests" in body) out.maxGuests = intOrNull(body.maxGuests, "Max guests", 0, 10) ?? 0;
   if ("dayPassGuestPricing" in body) {

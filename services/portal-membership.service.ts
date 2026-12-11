@@ -75,7 +75,10 @@ async function loadSub(memberId: string): Promise<SubWithPlan | null> {
 }
 
 /** Plans a member may move between: the location's signup form allow-list, recurring only. */
-export async function listSelfServicePlans(memberId: string): Promise<{ plans: SelfServicePlan[]; discount: Discount | null; legacyPromo: Discount | null }> {
+export async function listSelfServicePlans(
+  memberId: string,
+  opts: { includeCancelOffer?: boolean } = {},
+): Promise<{ plans: SelfServicePlan[]; discount: Discount | null; legacyPromo: Discount | null }> {
   const prisma = getPrisma();
   const member = await prisma.member.findUnique({ where: { id: memberId }, select: { locationId: true, organizationId: true } });
   if (!member) throw new PortalError("Member not found", 404);
@@ -84,12 +87,23 @@ export async function listSelfServicePlans(memberId: string): Promise<{ plans: S
   const forms = await prisma.signupForm.findMany({ where: { locationId: member.locationId }, select: { allowedPlanIds: true } });
   const allowed = new Set<string>(forms.flatMap((f) => ((f.allowedPlanIds as string[] | null) ?? [])));
   if (sub) allowed.add(sub.planId);
+  // Staff can move a member onto a stay-with-us plan from the admin; members only see it in the cancellation flow.
+  if (opts.includeCancelOffer && allowed.size) {
+    const offers = await prisma.membershipPlan.findMany({
+      where: { archived: false, cancelOfferOnly: true, productType: "RECURRING", OR: [{ organizationId: member.organizationId }, { organizationId: null }] },
+      select: { id: true },
+    });
+    for (const o of offers) allowed.add(o.id);
+  }
 
   const where = allowed.size
     ? { id: { in: [...allowed] }, archived: false, productType: "RECURRING" }
     : { archived: false, productType: "RECURRING", category: "MEMBER", OR: [{ organizationId: member.organizationId }, { organizationId: null }] };
   const plans = await prisma.membershipPlan.findMany({ where, orderBy: [{ sortOrder: "asc" }, { priceCents: "asc" }] });
-  const visible = plans.filter((p) => !p.allowedLocations || p.allowedLocations.split(",").map((s) => s.trim()).includes(member.locationId));
+  const visible = plans
+    .filter((p) => !p.allowedLocations || p.allowedLocations.split(",").map((s) => s.trim()).includes(member.locationId))
+    // Stay-with-us plans are only offered in the cancellation flow (a member already on one still sees it).
+    .filter((p) => !p.cancelOfferOnly || p.id === sub?.planId || opts.includeCancelOffer);
 
   const { discount, discounts, legacyPromo } = sub ? await standingDiscount(memberId, sub) : { discount: null, discounts: [], legacyPromo: null };
   return {
@@ -101,7 +115,7 @@ export async function listSelfServicePlans(memberId: string): Promise<{ plans: S
       billingCadence: p.billingCadence,
       guestAddonCents: p.guestAddonCents,
       maxGuests: maxGuestsFor(p),
-      netPriceCents: netOf(p.priceCents, discounts.length ? discounts : legacyPromo),
+      netPriceCents: p.cancelOfferOnly ? p.priceCents : netOf(p.priceCents, discounts.length ? discounts : legacyPromo),
     })),
     discount,
     legacyPromo,
@@ -137,6 +151,12 @@ function netOf(grossCents: number, d: Discount[] | Discount | null): number {
  */
 function priceFor(sub: SubWithPlan, target: MembershipPlan, guestCount: number, discount: Discount[] | Discount | null, legacyPromo: Discount | null) {
   const guestCents = guestCentsFor(target, guestCount);
+  if (target.cancelOfferOnly) {
+    // Stay-with-us plans are a flat price: no standing discount or legacy rate applies.
+    const price = Math.max(0, target.priceCents + guestCents);
+    const hasMarkers = Boolean(discount && (!Array.isArray(discount) || discount.length));
+    return { storedPriceCents: price, guestCents, netPriceCents: price, currentNetCents: hasMarkers ? netOf(sub.priceCents, discount) : sub.priceCents };
+  }
   if (discount && (!Array.isArray(discount) || discount.length)) {
     // Gross stored; marker discounts each invoice.
     const gross = (target.id === sub.planId ? sub.priceCents - sub.guestCents : target.priceCents) + guestCents;
@@ -190,7 +210,12 @@ async function hasCardOnFile(memberId: string): Promise<boolean> {
   return Boolean(pm);
 }
 
-export async function previewChange(memberId: string, input: { planId?: string | null; guestCount: number }, now = new Date()): Promise<ChangePreview> {
+export async function previewChange(
+  memberId: string,
+  input: { planId?: string | null; guestCount: number },
+  now = new Date(),
+  opts: { allowCancelOffer?: boolean } = {},
+): Promise<ChangePreview> {
   const prisma = getPrisma();
   const sub = await loadSub(memberId);
   if (!sub) throw new PortalError("You don't have an active membership");
@@ -198,6 +223,8 @@ export async function previewChange(memberId: string, input: { planId?: string |
   const target = await prisma.membershipPlan.findUnique({ where: { id: targetPlanId } });
   if (!target || target.archived) throw new PortalError("That plan isn't available");
   if (target.productType !== "RECURRING") throw new PortalError("Only monthly memberships can be changed here");
+  // Stay-with-us plans can't be picked from the plan list: only the cancellation flow or a team member applies them.
+  if (target.cancelOfferOnly && target.id !== sub.planId && !opts.allowCancelOffer) throw new PortalError("That plan isn't available");
   const guestCount = Math.max(0, Math.floor(Number(input.guestCount) || 0));
   if (guestCount > maxGuestsFor(target)) throw new PortalError(`${target.name} allows up to ${maxGuestsFor(target)} guest${maxGuestsFor(target) === 1 ? "" : "s"}`);
 
@@ -298,7 +325,7 @@ export async function applyChange(
 ): Promise<ApplyResult> {
   const prisma = getPrisma();
   const now = new Date();
-  const preview = await previewChange(memberId, input, now);
+  const preview = await previewChange(memberId, input, now, { allowCancelOffer: Boolean(opts?.force) });
   if (preview.mode === "request" && !opts?.force) throw new PortalError(preview.requestReason ?? "This change needs a team member", 409);
   if (preview.kind === "none") throw new PortalError("That's already your current plan");
 
@@ -375,7 +402,7 @@ export async function cancelPendingChange(memberId: string) {
   return { ok: true };
 }
 
-async function applySubscriptionChange(sub: SubWithPlan, target: MembershipPlan, guestCount: number, priceCents: number, guestCents: number, memberId: string) {
+export async function applySubscriptionChange(sub: SubWithPlan, target: MembershipPlan, guestCount: number, priceCents: number, guestCents: number, memberId: string) {
   const prisma = getPrisma();
   await prisma.membershipSubscription.update({
     where: { id: sub.id },
@@ -385,6 +412,8 @@ async function applySubscriptionChange(sub: SubWithPlan, target: MembershipPlan,
       guestCount,
       guestCents,
       billingCadence: target.billingCadence,
+      // Extra-visit charges only count visits made from here on.
+      ...(target.id !== sub.planId ? { planChangedAt: new Date() } : {}),
       pendingPlanId: null,
       pendingGuestCount: null,
       pendingPriceCents: null,

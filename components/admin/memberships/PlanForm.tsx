@@ -59,6 +59,8 @@ export function PlanForm({
         familyBundle: form.familyBundle,
         visitsPerPeriod: form.visitsPerPeriod ? Number(form.visitsPerPeriod) : null,
         visitPeriod: form.visitPeriod,
+        extraVisitCents: form.visitsPerPeriod && form.extraVisit.trim() !== "" ? toCents(form.extraVisit) : null,
+        cancelOfferOnly: form.cancelOfferOnly,
         guestAddonCents: !isDayPass && form.guestAddon.trim() !== "" ? toCents(form.guestAddon) : null,
         maxGuests: isDayPass ? tiers.length : form.guestAddon.trim() !== "" ? Number(form.maxGuests) || 0 : 0,
         dayPassGuestPricing: isDayPass && tiers.length ? tiers : null,
@@ -164,7 +166,29 @@ export function PlanForm({
               <option value="ROLLING_MONTH">Rolling month (from signup day)</option>
               <option value="ROLLING_WEEK">Rolling week</option>
             </Select>
+            <Input
+              label="Extra visit price ($)"
+              type="number"
+              min="0"
+              step="0.01"
+              value={form.extraVisit}
+              onChange={(e) => set("extraVisit", e.target.value)}
+              disabled={!form.visitsPerPeriod}
+              placeholder="Door locks at the limit"
+              hint="When set, members keep their access past the allowance and each extra visit day is charged to their card on file."
+            />
           </div>
+        </Card>
+
+        <Card>
+          <CardHeader title="Cancellation offer" subtitle="A stay-with-us plan is offered to members when they ask to cancel, as a cheaper alternative to leaving." />
+          <label className="mt-4 flex items-start gap-2 text-apple-sm text-apple-text">
+            <input type="checkbox" checked={form.cancelOfferOnly} onChange={(e) => set("cancelOfferOnly", e.target.checked)} className="mt-0.5 h-4 w-4 rounded accent-apple-blue" />
+            <span>
+              Only offer this plan in the cancellation flow
+              <span className="block text-apple-xs text-apple-text-tertiary">It is never shown at sign-up or in the member&apos;s change-plan list, and it is a flat price: discounts don&apos;t apply. Staff can still put a member on it.</span>
+            </span>
+          </label>
         </Card>
 
         {isEdit && (
