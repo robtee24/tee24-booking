@@ -4,10 +4,10 @@ import React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRightLeft, CalendarClock, PauseCircle, UserPlus, Users, XCircle } from "lucide-react";
-import { Button, Card, CardHeader, Input, Modal, Textarea } from "@/components/ui";
+import { Badge, Button, Card, CardHeader, Input, Modal, Textarea } from "@/components/ui";
 import { ChangePlanModal } from "./ChangePlanModal";
 import { CancelMembershipModal } from "./CancelMembershipModal";
-import type { PendingChangeView } from "@/services/portal-membership.service";
+import type { PendingChangeView, SwitchOption } from "@/services/portal-membership.service";
 
 export type PlanOption = { id: string; name: string; priceCents: number; billingCadence: string; description: string | null };
 
@@ -23,7 +23,10 @@ export function MembershipActions({
   frozen,
   recurring,
   family,
+  showSwitch = true,
 }: {
+  /** False when the page already lists the memberships to switch to above this card. */
+  showSwitch?: boolean;
   canRequest: boolean;
   cancelPending: boolean;
   currentPlanId: string | null;
@@ -79,11 +82,13 @@ export function MembershipActions({
   return (
     <>
       <Card>
-        <CardHeader title="Manage membership" subtitle="Plan and guest changes apply instantly (upgrades) or at your next renewal (downgrades). Freezes and cancellations are confirmed by the front desk." />
+        <CardHeader title="Manage membership" subtitle="Adding a guest starts today; removing one starts at your next renewal. Freezes and cancellations are confirmed by the front desk." />
         {done && <div className="mt-3 rounded-apple-sm bg-apple-green/10 px-4 py-3 text-apple-sm text-apple-green">{done}</div>}
         {!canRequest && <p className="mt-3 text-apple-sm text-apple-text-tertiary">Membership changes are disabled while staff are viewing this account.</p>}
-        <div className={`mt-4 grid gap-3 sm:grid-cols-2 ${family ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}>
-          <ActionTile icon={<ArrowRightLeft className="h-5 w-5" />} title="Change plan" body={family === "managed" ? "Your plan is managed by your family's account holder." : "Move up or down between memberships."} onClick={() => currentPlanId && setSelfServe({ focus: "plan", planId: currentPlanId, guestCount: currentGuestCount })} disabled={!canSelfServe || family === "managed"} />
+        <div className={`mt-4 grid gap-3 sm:grid-cols-2 ${["lg:grid-cols-3", "lg:grid-cols-4", "lg:grid-cols-5"][(showSwitch ? 1 : 0) + (family && family !== "managed" ? 1 : 0)]}`}>
+          {showSwitch && (
+            <ActionTile icon={<ArrowRightLeft className="h-5 w-5" />} title="Switch membership" body={family === "managed" ? "Your plan is managed by your family's account holder." : "Move up or down between memberships."} onClick={() => currentPlanId && setSelfServe({ focus: "plan", planId: currentPlanId, guestCount: currentGuestCount })} disabled={!canSelfServe || family === "managed"} />
+          )}
           <ActionTile icon={<Users className="h-5 w-5" />} title={guestTitle} body={maxGuests > 0 ? guestBody : "Your plan doesn't include guest add-ons."} onClick={() => currentPlanId && setSelfServe({ focus: "guests", planId: currentPlanId, guestCount: Math.min(maxGuests, currentGuestCount > 0 ? currentGuestCount : 1) })} disabled={!canSelfServe || maxGuests === 0 || family === "managed"} />
           {family && family !== "managed" && (
             <ActionTile icon={<UserPlus className="h-5 w-5" />} title={family.count > 0 ? `${family.count} family member${family.count === 1 ? "" : "s"}` : "Add a family member"} body={family.count > 0 ? "Manage who's on your family plan." : `Spouse, kids or parents at ${family.percentOff}% off, billed with you.`} onClick={() => router.push("/portal/membership/family")} disabled={!canRequest} />
@@ -136,6 +141,63 @@ function ActionTile({ icon, title, body, onClick, disabled, danger }: { icon: Re
   );
 }
 
+// Renewal dates are calendar dates stored at midnight UTC; shown in UTC so they match the dates above and our emails.
+const shortDate = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }) : "your next renewal");
+const dollars = (c: number) => `$${(c / 100).toFixed(2)}`;
+
+/**
+ * The memberships this member can move to, one tap from the Membership page.
+ * Upgrade: starts today, the prorated difference is charged. Downgrade: starts at the next renewal.
+ * The button opens the same confirmation as before, with the exact figures, on the chosen membership.
+ */
+export function SwitchMembership({ options, canRequest, pendingPlanId }: { options: SwitchOption[]; canRequest: boolean; pendingPlanId: string | null }) {
+  const [picked, setPicked] = React.useState<SwitchOption | null>(null);
+  return (
+    <>
+      <Card>
+        <CardHeader title="Switch membership" subtitle="An upgrade starts today and you pay only the prorated difference for the rest of this period. A downgrade starts at your next renewal date." />
+        {!canRequest && <p className="mt-3 text-apple-sm text-apple-text-tertiary">Membership changes are disabled while staff are viewing this account.</p>}
+        <ul className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {options.map((o) => {
+            const current = o.kind === "none";
+            const per = o.billingCadence.toLowerCase().replace("ly", "");
+            return (
+              <li key={o.planId} className={`flex flex-col gap-3 rounded-apple-sm border p-4 ${current ? "border-apple-blue bg-apple-blue/5" : "border-apple-border"}`}>
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-apple-base font-semibold text-apple-text">{o.name}</span>
+                    {current ? <Badge tone="info" size="sm">Your membership</Badge> : o.kind === "upgrade" ? <Badge tone="success" size="sm">Upgrade</Badge> : <Badge tone="muted" size="sm">Downgrade</Badge>}
+                  </div>
+                  <div className="text-apple-sm text-apple-text">
+                    {dollars(o.netPriceCents)}<span className="text-apple-text-tertiary"> / {per}</span>
+                  </div>
+                  {o.description && <p className="text-apple-xs text-apple-text-secondary">{o.description}</p>}
+                </div>
+                {!current && (
+                  <div className="mt-auto space-y-3">
+                    <p className="text-apple-xs text-apple-text-secondary">
+                      {o.mode === "request"
+                        ? "A team member will make this change for you."
+                        : o.kind === "upgrade"
+                          ? `Starts today. ${dollars(o.dueTodayCents)} due today for the rest of this period${o.periodDiscountLabel ? `, with your ${o.periodDiscountLabel} applied` : ""}.`
+                          : `Starts ${shortDate(o.effectiveAt)}, your next renewal date. Nothing due today.`}
+                      {pendingPlanId === o.planId && o.kind === "downgrade" ? " Already scheduled." : ""}
+                    </p>
+                    <Button size="sm" variant={o.kind === "upgrade" ? "primary" : "secondary"} disabled={!canRequest} onClick={() => setPicked(o)}>
+                      {o.mode === "request" ? "Ask to switch" : o.kind === "upgrade" ? "Upgrade" : "Switch at renewal"}
+                    </Button>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </Card>
+      {picked && <ChangePlanModal open onClose={() => setPicked(null)} initial={{ planId: picked.planId, guestCount: picked.guestCount }} focus="plan" />}
+    </>
+  );
+}
+
 export function RenewBanner({ payToken, totalCents, dueDate, status }: { payToken: string | null; totalCents: number; dueDate: string; status: string }) {
   const overdue = status === "PAST_DUE" || status === "FAILED";
   return (
@@ -178,7 +240,7 @@ export function PendingChangeBanner({ pending, canCancel }: { pending: PendingCh
       setBusy(false);
     }
   }
-  const date = new Date(pending.effectiveAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  const date = new Date(pending.effectiveAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
   return (
     <div className="flex flex-col gap-3 rounded-apple border border-apple-orange/30 bg-apple-orange/5 p-4 sm:flex-row sm:items-center sm:justify-between">
       <div className="flex items-start gap-3">

@@ -14,6 +14,10 @@
  *    marker (new signups) keeps priceCents gross and is applied per invoice; a
  *    legacy promo (promoDiscountId, no marker — migrated members) means
  *    priceCents is already net, so the promo percent is applied to the delta.
+ *  - A discount on the period the member is in (e.g. half off the first month)
+ *    also applies to an upgrade made during that period: the prorated difference
+ *    is discounted the same way, so they pay what they would have paid had they
+ *    joined on the new plan with that offer. See `periodDiscountFrom`.
  *  - While MIGRATION_FREEZE is on (GymDesk still bills) nothing is charged or
  *    scheduled: callers fall back to the staff-request flow.
  */
@@ -25,7 +29,7 @@ import { emitMemberEvent } from "@/lib/events";
 import { isMigrationFrozen } from "@/lib/migration-freeze";
 import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
 import { addPeriods, guestCentsFor, maxGuestsFor, membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
-import { findRecurringDiscountsForMember, stackedDiscountCents } from "@/services/discount.service";
+import { computeDiscountCents, findRecurringDiscountsForMember, stackedDiscountCents } from "@/services/discount.service";
 import { chargeInvoiceWithDefaultCard, createInvoice, writeOffInvoice } from "@/services/billing.service";
 import { computeProrationCents } from "@/services/membership.service";
 import { PortalError } from "@/services/portal.service";
@@ -50,14 +54,33 @@ export type ChangePreview = {
   target: { planId: string; planName: string; displayName: string; guestCount: number; netPriceCents: number; billingCadence: string };
   kind: "upgrade" | "downgrade" | "none";
   deltaPerPeriodCents: number;
-  /** Upgrade only: prorated amount charged today. */
+  /** Upgrade only: prorated amount charged today (after any discount on the current period). */
   dueTodayCents: number;
+  /** Upgrade only: the current period's discount (e.g. half off the first month), which the upgrade gets too. */
+  periodDiscount: { label: string; savedCents: number; fullCents: number } | null;
   proration: { remainingDays: number; totalDays: number; periodEnd: string | null } | null;
   effectiveAt: string | null;
   hasCard: boolean;
   requiresCard: boolean;
   discount: { label: string; name: string } | null;
   pendingChange: PendingChangeView | null;
+};
+
+/** One row of the "Switch membership" list: what moving to this plan would mean for this member. */
+export type SwitchOption = {
+  planId: string;
+  name: string;
+  description: string | null;
+  guestCount: number;
+  netPriceCents: number;
+  billingCadence: string;
+  kind: "upgrade" | "downgrade" | "none";
+  mode: "self-service" | "request";
+  /** Upgrade: charged today (prorated, with any discount on the current period). */
+  dueTodayCents: number;
+  periodDiscountLabel: string | null;
+  /** Downgrade: the renewal date it starts on. */
+  effectiveAt: string | null;
 };
 
 export type PendingChangeView = { planId: string; planName: string; displayName: string; guestCount: number; priceCents: number; effectiveAt: string };
@@ -106,17 +129,23 @@ export async function listSelfServicePlans(
     .filter((p) => !p.cancelOfferOnly || p.id === sub?.planId || opts.includeCancelOffer);
 
   const { discount, discounts, legacyPromo } = sub ? await standingDiscount(memberId, sub) : { discount: null, discounts: [], legacyPromo: null };
+  // A standing discount tied to one plan doesn't follow the member to another, so each plan is priced with its own.
+  const standingByPlan = new Map<string, Discount[]>();
+  if (sub) for (const p of visible) standingByPlan.set(p.id, await standingDiscountsOn(memberId, sub, p.id, discounts));
   return {
-    plans: visible.map((p) => ({
-      id: p.id,
-      name: p.name,
-      description: p.description,
-      priceCents: p.priceCents,
-      billingCadence: p.billingCadence,
-      guestAddonCents: p.guestAddonCents,
-      maxGuests: maxGuestsFor(p),
-      netPriceCents: p.cancelOfferOnly ? p.priceCents : netOf(p.priceCents, discounts.length ? discounts : legacyPromo),
-    })),
+    plans: visible.map((p) => {
+      const own = standingByPlan.get(p.id) ?? [];
+      return {
+        id: p.id,
+        name: p.name,
+        description: p.description,
+        priceCents: p.priceCents,
+        billingCadence: p.billingCadence,
+        guestAddonCents: p.guestAddonCents,
+        maxGuests: maxGuestsFor(p),
+        netPriceCents: p.cancelOfferOnly ? p.priceCents : netOf(p.priceCents, own.length ? own : discounts.length ? null : legacyPromo),
+      };
+    }),
     discount,
     legacyPromo,
   };
@@ -137,6 +166,15 @@ async function standingDiscount(memberId: string, sub: SubWithPlan): Promise<{ d
   return { discount: null, discounts: [], legacyPromo: promo };
 }
 
+/**
+ * Standing discounts on the plan being moved to. A discount tied to particular plans
+ * (a legacy Tin Cup rate, say) doesn't follow the member to another plan, and renewals
+ * are billed that way, so the price shown for a switch has to leave it out too.
+ */
+async function standingDiscountsOn(memberId: string, sub: SubWithPlan, targetPlanId: string, current: Discount[]): Promise<Discount[]> {
+  return targetPlanId === sub.planId ? current : findRecurringDiscountsForMember(memberId, targetPlanId);
+}
+
 function netOf(grossCents: number, d: Discount[] | Discount | null): number {
   if (!d || grossCents <= 0) return Math.max(0, grossCents);
   const list = Array.isArray(d) ? d : [d];
@@ -149,7 +187,16 @@ function netOf(grossCents: number, d: Discount[] | Discount | null): number {
  *  - storedPriceCents: what goes in MembershipSubscription.priceCents
  *  - netPriceCents: what the member actually pays per period
  */
-function priceFor(sub: SubWithPlan, target: MembershipPlan, guestCount: number, discount: Discount[] | Discount | null, legacyPromo: Discount | null) {
+function priceFor(
+  sub: SubWithPlan,
+  target: MembershipPlan,
+  guestCount: number,
+  discount: Discount[] | Discount | null,
+  legacyPromo: Discount | null,
+  /** Standing discounts on the plan being moved to, when they differ (a discount tied to one plan doesn't follow the member to another). */
+  targetDiscount: Discount[] | Discount | null = discount,
+) {
+  const has = (d: Discount[] | Discount | null) => Boolean(d && (!Array.isArray(d) || d.length));
   const guestCents = guestCentsFor(target, guestCount);
   if (target.cancelOfferOnly) {
     // Stay-with-us plans are a flat price: no standing discount or legacy rate applies.
@@ -157,10 +204,10 @@ function priceFor(sub: SubWithPlan, target: MembershipPlan, guestCount: number, 
     const hasMarkers = Boolean(discount && (!Array.isArray(discount) || discount.length));
     return { storedPriceCents: price, guestCents, netPriceCents: price, currentNetCents: hasMarkers ? netOf(sub.priceCents, discount) : sub.priceCents };
   }
-  if (discount && (!Array.isArray(discount) || discount.length)) {
+  if (has(discount) || has(targetDiscount)) {
     // Gross stored; marker discounts each invoice.
     const gross = (target.id === sub.planId ? sub.priceCents - sub.guestCents : target.priceCents) + guestCents;
-    return { storedPriceCents: gross, guestCents, netPriceCents: netOf(gross, discount), currentNetCents: netOf(sub.priceCents, discount) };
+    return { storedPriceCents: gross, guestCents, netPriceCents: netOf(gross, targetDiscount), currentNetCents: netOf(sub.priceCents, discount) };
   }
   if (legacyPromo) {
     if (target.id === sub.planId) {
@@ -175,6 +222,62 @@ function priceFor(sub: SubWithPlan, target: MembershipPlan, guestCount: number, 
   const base = target.id === sub.planId ? sub.priceCents - sub.guestCents : target.priceCents;
   const price = Math.max(0, base + guestCents);
   return { storedPriceCents: price, guestCents, netPriceCents: price, currentNetCents: sub.priceCents };
+}
+
+type DiscountTerms = Pick<Discount, "type" | "value">;
+
+/**
+ * The discount on the period a member is in that is not one of their standing discounts
+ * (those are already in the per-period prices): a first-month offer, a one-off code, the
+ * last month of a "first N payments" discount.
+ *
+ *  - `applied`: the discounts recorded against that period's invoice. Percent discounts
+ *    scale with the price, so they reduce an upgrade too; fixed amounts were used up on
+ *    the invoice and leave the difference unchanged.
+ *  - No record (payments carried over from GymDesk): the invoice's own discount is read
+ *    as a percentage, unless it is just the member's standing discount.
+ */
+export function periodDiscountFrom(
+  invoice: { subtotalCents: number; discountCents: number } | null,
+  applied: Array<DiscountTerms & { id: string }>,
+  standing: Array<DiscountTerms & { id: string }>,
+): { discounts: DiscountTerms[]; label: string } | null {
+  if (!invoice || invoice.discountCents <= 0 || invoice.subtotalCents <= 0) return null;
+  if (applied.length) {
+    const standingIds = new Set(standing.map((d) => d.id));
+    const periodOnly = applied.filter((d) => !standingIds.has(d.id));
+    if (!periodOnly.length) return null;
+    return { discounts: periodOnly, label: periodOnly.map(discountLabel).join(" + ") };
+  }
+  const standingCents = stackedDiscountCents(standing, invoice.subtotalCents);
+  if (Math.abs(invoice.discountCents - standingCents) <= Math.max(1, Math.round(invoice.subtotalCents / 100))) return null;
+  const percent = Math.min(100, (invoice.discountCents / invoice.subtotalCents) * 100);
+  return { discounts: [{ type: "PERCENT", value: percent }], label: discountLabel({ type: "PERCENT", value: percent }) };
+}
+
+function discountLabel(d: DiscountTerms): string {
+  return d.type === "PERCENT" ? `${Math.round(d.value * 10) / 10}% off` : `$${(d.value / 100).toFixed(2).replace(/\.00$/, "")} off`;
+}
+
+/** A per-period price with the current period's discount taken off. */
+export function withPeriodDiscount(cents: number, discounts: DiscountTerms[]): number {
+  if (cents <= 0 || !discounts.length) return Math.max(0, cents);
+  const off = discounts.reduce((sum, d) => sum + computeDiscountCents(d, cents), 0);
+  return Math.max(0, cents - Math.min(cents, off));
+}
+
+/** The discount on the member's current period, if it had one beyond their standing discounts. */
+async function currentPeriodDiscount(sub: SubWithPlan, period: { start: Date; end: Date }, standing: Discount[]) {
+  const prisma = getPrisma();
+  const invoice = await prisma.invoice.findFirst({
+    // The invoice that paid for this period (allowing for one raised a day or two before the period began).
+    where: { subscriptionId: sub.id, status: "PAID", discountCents: { gt: 0 }, dueDate: { gte: new Date(period.start.getTime() - 3 * 86_400_000), lt: period.end } },
+    orderBy: { dueDate: "desc" },
+    select: { id: true, subtotalCents: true, discountCents: true },
+  });
+  if (!invoice) return null;
+  const applications = await prisma.discountApplication.findMany({ where: { invoiceId: invoice.id }, select: { discount: { select: { id: true, type: true, value: true } } } });
+  return periodDiscountFrom(invoice, applications.map((a) => a.discount), standing);
 }
 
 /** Current paid period: [periodEnd − 1 cadence, periodEnd]. */
@@ -229,7 +332,8 @@ export async function previewChange(
   if (guestCount > maxGuestsFor(target)) throw new PortalError(`${target.name} allows up to ${maxGuestsFor(target)} guest${maxGuestsFor(target) === 1 ? "" : "s"}`);
 
   const { discounts, legacyPromo } = await standingDiscount(memberId, sub);
-  const price = priceFor(sub, target, guestCount, discounts, legacyPromo);
+  const targetDiscounts = await standingDiscountsOn(memberId, sub, target.id, discounts);
+  const price = priceFor(sub, target, guestCount, discounts, legacyPromo, targetDiscounts);
   const delta = price.netPriceCents - price.currentNetCents;
   const kind: ChangePreview["kind"] = target.id === sub.planId && guestCount === sub.guestCount ? "none" : delta > 0 ? "upgrade" : "downgrade";
 
@@ -242,15 +346,32 @@ export async function previewChange(
   const period = currentPeriod(sub, now);
   let dueTodayCents = 0;
   let proration: ChangePreview["proration"] = null;
+  let periodDiscount: ChangePreview["periodDiscount"] = null;
   if (kind === "upgrade" && period) {
     const r = computeProrationCents({ currentPriceCents: price.currentNetCents, newPriceCents: price.netPriceCents, periodStart: period.start, periodEnd: period.end, changeDate: now });
     dueTodayCents = Math.max(0, r.deltaCents);
     proration = { remainingDays: r.remainingDays, totalDays: r.totalDays, periodEnd: period.end.toISOString() };
+    // A discount on this period (e.g. half off the first month) applies to the upgrade too.
+    const found = dueTodayCents > 0 ? await currentPeriodDiscount(sub, period, legacyPromo ? [legacyPromo] : discounts).catch(() => null) : null;
+    if (found) {
+      const discounted = computeProrationCents({
+        currentPriceCents: withPeriodDiscount(price.currentNetCents, found.discounts),
+        newPriceCents: withPeriodDiscount(price.netPriceCents, found.discounts),
+        periodStart: period.start,
+        periodEnd: period.end,
+        changeDate: now,
+      });
+      const due = Math.min(dueTodayCents, Math.max(0, discounted.deltaCents));
+      if (due < dueTodayCents) {
+        periodDiscount = { label: found.label, savedCents: dueTodayCents - due, fullCents: dueTodayCents };
+        dueTodayCents = due;
+      }
+    }
   }
   const effectiveAt = kind === "upgrade" ? now.toISOString() : kind === "downgrade" ? (sub.nextInvoiceDate ?? sub.paidThroughDate)?.toISOString() ?? null : null;
   const hasCard = await hasCardOnFile(memberId);
   const pendingPlan = sub.pendingPlanId ? await prisma.membershipPlan.findUnique({ where: { id: sub.pendingPlanId } }) : null;
-  const all = discounts.length ? discounts : legacyPromo ? [legacyPromo] : [];
+  const all = targetDiscounts.length ? targetDiscounts : legacyPromo ? [legacyPromo] : [];
 
   return {
     mode: requestReason ? "request" : "self-service",
@@ -260,6 +381,7 @@ export async function previewChange(
     kind,
     deltaPerPeriodCents: delta,
     dueTodayCents,
+    periodDiscount,
     proration,
     effectiveAt,
     hasCard,
@@ -267,6 +389,42 @@ export async function previewChange(
     discount: all.length ? { label: all.map((d) => promoTagLabel(d)).join(" + "), name: all.map((d) => d.name).join(", ") } : null,
     pendingChange: pendingView(sub, pendingPlan),
   };
+}
+
+/**
+ * The memberships a member can switch to, each with what it costs and when it starts:
+ * an upgrade starts today for the prorated difference, a downgrade at the next renewal.
+ * Guests carry over where the new plan allows them. Empty when there is nothing to switch
+ * (no membership, a family member's plan, a day pass).
+ */
+export async function listSwitchOptions(memberId: string, now = new Date()): Promise<SwitchOption[]> {
+  const sub = await loadSub(memberId);
+  if (!sub || sub.billedToMemberId || sub.plan.productType !== "RECURRING") return [];
+  const { plans } = await listSelfServicePlans(memberId);
+  const built = await Promise.all(plans.map(async (plan): Promise<SwitchOption | null> => {
+    const guestCount = plan.id === sub.planId ? sub.guestCount : Math.min(sub.guestCount, plan.maxGuests);
+    try {
+      const preview = await previewChange(memberId, { planId: plan.id, guestCount }, now);
+      return {
+        planId: plan.id,
+        name: preview.target.displayName,
+        description: plan.description,
+        guestCount,
+        netPriceCents: preview.target.netPriceCents,
+        billingCadence: preview.target.billingCadence,
+        kind: preview.kind,
+        mode: preview.mode,
+        dueTodayCents: preview.dueTodayCents,
+        periodDiscountLabel: preview.periodDiscount?.label ?? null,
+        effectiveAt: preview.kind === "downgrade" ? preview.effectiveAt : null,
+      };
+    } catch {
+      // A plan this member can't move to is simply not listed.
+      return null;
+    }
+  }));
+  const options = built.filter((o): o is SwitchOption => o !== null);
+  return options.some((o) => o.kind !== "none") ? options : [];
 }
 
 export type ApplyResult =
@@ -334,7 +492,7 @@ export async function applyChange(
   const member = await prisma.member.findUnique({ where: { id: memberId }, select: { id: true, firstName: true, lastName: true, organizationId: true, locationId: true, location: { select: { slug: true } } } });
   if (!member) throw new PortalError("Member not found", 404);
   const { discounts, legacyPromo } = await standingDiscount(memberId, sub);
-  const price = priceFor(sub, target, preview.target.guestCount, discounts, legacyPromo);
+  const price = priceFor(sub, target, preview.target.guestCount, discounts, legacyPromo, await standingDiscountsOn(memberId, sub, target.id, discounts));
   const displayName = preview.target.displayName;
   const name = `${member.firstName} ${member.lastName}`.trim();
 
@@ -370,8 +528,10 @@ export async function applyChange(
         // Deliberately not linked to the subscription so paying it doesn't extend paidThroughDate.
         description: `Upgrade to ${displayName} — prorated for the rest of your current period`,
         dueDate: now,
-        lines: [{ description: `Prorated upgrade: ${preview.current.displayName} → ${displayName} (${preview.proration?.remainingDays ?? 0} of ${preview.proration?.totalDays ?? 0} days)`, unitCents: preview.dueTodayCents }],
-        adminNotes: "Self-service upgrade from the clubhouse portal.",
+        // A discount on the current period (e.g. half off the first month) carries over to the upgrade.
+        lines: [{ description: `Prorated upgrade: ${preview.current.displayName} → ${displayName} (${preview.proration?.remainingDays ?? 0} of ${preview.proration?.totalDays ?? 0} days)`, unitCents: preview.periodDiscount?.fullCents ?? preview.dueTodayCents }],
+        discountCents: preview.periodDiscount?.savedCents,
+        adminNotes: `${opts?.force ? "Upgrade applied by a team member." : "Self-service upgrade from the clubhouse portal."}${preview.periodDiscount ? ` This period's discount (${preview.periodDiscount.label}) applied to the upgrade.` : ""}`,
       },
       undefined,
     );

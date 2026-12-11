@@ -9,7 +9,8 @@ import type { ChangePreview, SelfServicePlan } from "@/services/portal-membershi
 
 const money = (c: number) => `$${(c / 100).toFixed(2)}`;
 const cadence = (c: string) => c.toLowerCase().replace("ly", "");
-const when = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "");
+// Renewal dates are calendar dates stored at midnight UTC; shown in UTC so they match the Membership page and our emails.
+const when = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }) : "");
 
 type Props = {
   open: boolean;
@@ -108,14 +109,14 @@ export function ChangePlanModal({ open, onClose, initial, focus }: Props) {
 
   const unchanged = preview?.kind === "none";
   const needsCard = Boolean(preview && preview.mode === "self-service" && preview.requiresCard && !preview.hasCard);
-  const title = focus === "guests" ? "Guests on your membership" : "Change plan";
+  const title = focus === "guests" ? "Guests on your membership" : "Switch membership";
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       title={title}
-      description={focus === "guests" ? "Bring a complimentary guest on every visit. Each guest adds to your monthly price." : "Pick the plan you'd like. Upgrades start right away; downgrades start at your next renewal."}
+      description={focus === "guests" ? "Bring a complimentary guest on every visit. Each guest adds to your monthly price." : "Pick the membership you'd like. An upgrade starts today and you pay the prorated difference. A downgrade starts at your next renewal date."}
       wide
       footer={
         done ? (
@@ -124,7 +125,7 @@ export function ChangePlanModal({ open, onClose, initial, focus }: Props) {
           <>
             <Button variant="secondary" onClick={onClose}>Cancel</Button>
             <Button onClick={() => void confirm()} loading={busy} disabled={loading || !preview || unchanged || needsCard || !!error}>
-              {preview?.mode === "request" ? "Send request" : preview?.kind === "upgrade" && preview.dueTodayCents > 0 ? `Pay ${money(preview.dueTodayCents)} & switch` : preview?.kind === "downgrade" ? "Schedule change" : "Confirm"}
+              {preview?.mode === "request" ? "Send request" : preview?.kind === "upgrade" && preview.dueTodayCents > 0 ? `Pay ${money(preview.dueTodayCents)} & switch` : preview?.kind === "upgrade" ? "Switch today" : preview?.kind === "downgrade" ? `Switch on ${when(preview.effectiveAt) || "next renewal"}` : "Confirm"}
             </Button>
           </>
         )
@@ -216,9 +217,14 @@ export function ChangePlanModal({ open, onClose, initial, focus }: Props) {
                   <>
                     <Row label="Due today">
                       <span className="font-semibold text-apple-text">{money(preview.dueTodayCents)}</span>
-                      {preview.proration && <span className="text-apple-text-tertiary"> · prorated for the {preview.proration.remainingDays} days left in your period (through {when(preview.proration.periodEnd)})</span>}
+                      {preview.proration && <span className="text-apple-text-tertiary"> · the difference for the {preview.proration.remainingDays} days left in your period (through {when(preview.proration.periodEnd)})</span>}
                       {!preview.proration && <span className="text-apple-text-tertiary"> · no paid period on file</span>}
                     </Row>
+                    {preview.periodDiscount && (
+                      <p className="text-apple-green">
+                        Your {preview.periodDiscount.label} for this period applies to the upgrade too: {money(preview.periodDiscount.fullCents)} becomes {money(preview.dueTodayCents)}.
+                      </p>
+                    )}
                     <p className="pt-1 text-apple-text-secondary">Your new plan starts immediately. Starting with your next renewal you&apos;ll be billed {money(preview.target.netPriceCents)}/{cadence(preview.target.billingCadence)}.</p>
                     {needsCard && (
                       <p className="flex items-center gap-2 pt-1 text-apple-orange">
@@ -229,7 +235,7 @@ export function ChangePlanModal({ open, onClose, initial, focus }: Props) {
                   </>
                 ) : (
                   <p className="pt-1 text-apple-text-secondary">
-                    You keep {preview.current.displayName} through {when(preview.effectiveAt)}. The new plan and price start then — nothing is charged today.
+                    Your membership will change at your next renewal date, {when(preview.effectiveAt)}. You keep {preview.current.displayName} until then and nothing is charged today.
                   </p>
                 )}
                 {preview.pendingChange && !unchanged && (

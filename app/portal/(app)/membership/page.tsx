@@ -4,8 +4,9 @@ import { getPrisma } from "@/lib/db";
 import { Card, CardHeader, Money, StatusBadge } from "@/components/ui";
 import { getCurrentMember, getMemberSession } from "@/lib/member-session";
 import { getMembershipOverview } from "@/services/portal.service";
+import { listSwitchOptions } from "@/services/portal-membership.service";
 import { PortalSubNav } from "@/components/portal/PortalSubNav";
-import { MembershipActions, PendingChangeBanner, RenewBanner } from "./MembershipClient";
+import { MembershipActions, PendingChangeBanner, RenewBanner, SwitchMembership } from "./MembershipClient";
 
 export const dynamic = "force-dynamic";
 
@@ -18,6 +19,7 @@ export default async function PortalMembershipPage() {
   const familyCount = sub && familyAddon && !sub.billedToMemberId
     ? await getPrisma().membershipSubscription.count({ where: { familyOfSubscriptionId: sub.id, status: { in: ["PENDING", "ACTIVE", "CANCEL_SCHEDULED", "FROZEN"] } } })
     : 0;
+  const switchOptions = sub ? await listSwitchOptions(member.id).catch(() => []) : [];
   const family = sub?.billedToMemberId ? ("managed" as const) : familyAddon ? { count: familyCount, max: familyAddon.maxAdditional, percentOff: familyAddon.percentOff } : null;
 
   return (
@@ -103,8 +105,11 @@ export default async function PortalMembershipPage() {
         </Card>
       </div>
 
+      {switchOptions.length > 0 && <SwitchMembership options={switchOptions} canRequest={canRequest} pendingPlanId={pendingChange?.planId ?? null} />}
+
       {sub && (
         <MembershipActions
+          showSwitch={switchOptions.length === 0}
           canRequest={canRequest}
           cancelPending={!!sub.cancelRequestedAt && !sub.cancelledAt}
           currentPlanId={sub.plan.id}

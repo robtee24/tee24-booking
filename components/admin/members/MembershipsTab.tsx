@@ -139,7 +139,7 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
                   <Button size="sm" variant="secondary" iconLeft={<Pause className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "freeze", sub: s })}>Freeze</Button>
                 )}
                 <Button size="sm" variant="secondary" iconLeft={<CalendarPlus className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "extend", sub: s })}>Extend</Button>
-                <Button size="sm" variant="secondary" iconLeft={<Shuffle className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "change", sub: s })}>Change plan</Button>
+                <Button size="sm" variant="secondary" iconLeft={<Shuffle className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "change", sub: s })}>Switch membership</Button>
                 <Button size="sm" variant="secondary" iconLeft={<Pencil className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "edit", sub: s })}>Edit</Button>
               </div>
             </div>
@@ -392,6 +392,8 @@ type Preview = {
   target: { displayName: string; netPriceCents: number; guestCount: number; billingCadence: string };
   requiresCard: boolean;
   hasCard: boolean;
+  periodDiscount: { label: string; savedCents: number; fullCents: number } | null;
+  proration: { remainingDays: number; totalDays: number } | null;
 };
 function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; plans: Plan[]; busy: boolean; onClose: () => void; onSubmit: (b: Record<string, unknown>) => void }) {
   const list = (plans.length ? plans : [sub.plan]).filter((p) => p.productType === "RECURRING" || p.id === sub.plan.id);
@@ -413,9 +415,11 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
     ? `Charge $${(preview.dueTodayCents / 100).toFixed(2)} & switch`
     : preview?.kind === "downgrade"
       ? "Schedule for next renewal"
-      : "Change plan";
+      : preview?.kind === "upgrade"
+        ? "Switch today"
+        : "Switch membership";
   return (
-    <Modal open onClose={onClose} title="Upgrade or downgrade" description="Upgrades (including adding a guest) charge the prorated difference today. Downgrades take effect at the next renewal." footer={<Footer onClose={onClose} busy={busy} label={label} disabled={!preview || preview.kind === "none"} onSubmit={() => onSubmit({ newPlanId, guestCount })} />}>
+    <Modal open onClose={onClose} title="Switch membership" description="An upgrade (including adding a guest) starts today and the prorated difference is charged to the card on file. A downgrade starts at the next renewal date." footer={<Footer onClose={onClose} busy={busy} label={label} disabled={!preview || preview.kind === "none"} onSubmit={() => onSubmit({ newPlanId, guestCount })} />}>
       <div className="space-y-3">
         <Select label="Plan" value={newPlanId} onChange={(e) => { setNewPlanId(e.target.value); setGuests(0); }}>
           {list.map((p) => <option key={p.id} value={p.id}>{p.name} — {(p.priceCents / 100).toFixed(2)} / {p.billingCadence.toLowerCase()}{p.id === sub.plan.id ? " (current)" : ""}</option>)}
@@ -425,7 +429,8 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
           <div className="rounded-apple bg-apple-fill-secondary p-3 text-apple-sm space-y-1">
             <div className="flex justify-between"><span className="text-apple-text-secondary">Now</span><span>{preview.current.displayName} · <Money cents={preview.current.netPriceCents} /> / {preview.current.billingCadence.toLowerCase()}</span></div>
             <div className="flex justify-between"><span className="text-apple-text-secondary">New</span><span className="font-medium text-apple-text">{preview.target.displayName} · <Money cents={preview.target.netPriceCents} /> / {preview.target.billingCadence.toLowerCase()}</span></div>
-            {preview.kind === "upgrade" && <div className="flex justify-between"><span className="text-apple-text-secondary">Due today</span><span className="font-medium"><Money cents={preview.dueTodayCents} /> prorated</span></div>}
+            {preview.kind === "upgrade" && <div className="flex justify-between"><span className="text-apple-text-secondary">Due today</span><span className="font-medium"><Money cents={preview.dueTodayCents} /> prorated{preview.proration ? ` (${preview.proration.remainingDays} of ${preview.proration.totalDays} days left)` : ""}</span></div>}
+            {preview.kind === "upgrade" && preview.periodDiscount && <p className="text-apple-xs text-apple-green">This period&apos;s discount ({preview.periodDiscount.label}) applies to the upgrade: <Money cents={preview.periodDiscount.fullCents} /> becomes <Money cents={preview.dueTodayCents} />.</p>}
             {preview.kind === "downgrade" && <p className="text-apple-xs text-apple-text-secondary">Starts {preview.effectiveAt ? fmtDate(preview.effectiveAt) : "at the next renewal"}. Nothing is charged today.</p>}
             {preview.kind === "none" && <p className="text-apple-xs text-apple-text-tertiary">That&apos;s already their current plan.</p>}
             {preview.requiresCard && !preview.hasCard && <p className="text-apple-xs text-apple-orange">No card on file — add one on the Payments tab first.</p>}

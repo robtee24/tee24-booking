@@ -16,7 +16,8 @@ import type { AcceptedOffer, CancelFlow } from "@/services/retention-offer.servi
 type Step = "loading" | "reason" | "offer" | "done";
 
 const money = (cents: number) => `$${(cents / 100).toFixed(2)}`.replace(/\.00$/, "");
-const longDate = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" }) : "");
+// Renewal dates are calendar dates stored at midnight UTC; shown in UTC so they match the Membership page and our emails.
+const longDate = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" }) : "");
 const per = (cadence: string) => (cadence === "MONTHLY" ? "month" : cadence === "ANNUAL" || cadence === "YEARLY" ? "year" : cadence.toLowerCase());
 
 /** Mounted fresh each time it is opened (see MembershipActions), so state starts clean. */
@@ -167,8 +168,9 @@ export function CancelMembershipModal({ onClose }: { onClose: () => void }) {
             <li>Keep your Tee24 app, door access and bay reservations</li>
           </ul>
           <p className="mt-3 text-apple-xs text-apple-text-secondary">
-            You pay {money(offer.currentPriceCents)} / {per(flow.membership.billingCadence)} today for {flow.membership.displayName}.
-            {offer.effectiveAt ? ` The switch happens on ${longDate(offer.effectiveAt)}; your current membership stays as it is until then and nothing is charged now.` : " The switch happens straight away."}
+            {offer.effectiveAt
+              ? `Your membership will change to ${offer.name} at your next renewal date, ${longDate(offer.effectiveAt)}. Until then you keep ${flow.membership.displayName} exactly as it is, and nothing is charged now.`
+              : `Your membership will change to ${offer.name} straight away.`}
           </p>
           {offer.feesNote && <p className="mt-1 text-apple-xs text-apple-text-tertiary">{offer.feesNote}</p>}
         </div>
