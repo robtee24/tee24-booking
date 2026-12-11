@@ -16,6 +16,7 @@ type Plan = {
   drills: Drill[];
   basis: { sessionsAnalyzed: number; shotsAnalyzed: number; flags: { title: string }[]; reason?: string };
 };
+type PlanListItem = { id: string; version: number; title: string; summary: string; active: boolean; createdAt: string; archivedAt: string | null; reason: string | null; focus: string[] };
 type PlanResp = { plan: Plan | null; hasProfile: boolean; adherence: { weekDrillsPlanned: number; weekDrillsDone: number; weekMinutes: number; doneKeys: string[] } | null };
 
 const DAYS = ["Day 1", "Day 2", "Day 3", "Day 4", "Day 5", "Day 6", "Day 7"];
@@ -29,9 +30,15 @@ export function PlanClient({ readOnly }: { readOnly: boolean }) {
   const [logDrill, setLogDrill] = React.useState<Drill | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [openDrill, setOpenDrill] = React.useState<string | null>(null);
+  const [plans, setPlans] = React.useState<PlanListItem[] | null>(null);
+  const [plansError, setPlansError] = React.useState<string | null>(null);
+  const [showAllPlans, setShowAllPlans] = React.useState(false);
+  const [viewPlan, setViewPlan] = React.useState<PlanListItem | null>(null);
 
   const load = React.useCallback(() => {
     Promise.all([api<PlanResp>("/api/portal/practice/plan").then(setData), api<Survey & { profile: Profile }>("/api/portal/practice/profile").then(setSurvey)]).catch((e) => setError(errMsg(e)));
+    // The history is its own request so a problem with it never hides the current plan.
+    api<{ plans: PlanListItem[] }>("/api/portal/practice/plans").then((r) => { setPlans(r.plans); setPlansError(null); }).catch((e) => setPlansError(errMsg(e)));
   }, []);
   React.useEffect(load, [load]);
 
@@ -159,9 +166,140 @@ export function PlanClient({ readOnly }: { readOnly: boolean }) {
         </>
       )}
 
+      {plansError && <p className="text-apple-sm text-apple-text-tertiary">Your earlier plans couldn&apos;t be loaded: {plansError}</p>}
+      {plans && plans.length > 0 && (plans.length > 1 || !plan) && (
+        <Card>
+          <CardHeader
+            title="All your plans"
+            subtitle={`${plans.length} plan${plans.length === 1 ? "" : "s"} so far. A new one is built each time your survey changes or new swing data comes in; the earlier ones stay here.`}
+          />
+          <ul className="mt-3 divide-y divide-apple-divider">
+            {(showAllPlans ? plans : plans.slice(0, PLANS_SHOWN)).map((p) => (
+              <li key={p.id} className="flex items-start justify-between gap-3 py-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-apple-sm font-medium text-apple-text">{p.title}</span>
+                    {p.active ? <Badge tone="success" size="sm">Current</Badge> : <Badge tone="muted" size="sm">Earlier</Badge>}
+                  </div>
+                  <div className="text-apple-xs text-apple-text-tertiary">
+                    Plan v{p.version} · built {fmtDay(p.createdAt)}{p.reason ? ` · ${p.reason}` : ""}{!p.active && p.archivedAt ? ` · replaced ${fmtDay(p.archivedAt)}` : ""}
+                  </div>
+                  {p.focus.length > 0 && <div className="mt-0.5 truncate text-apple-xs text-apple-text-secondary">{p.focus.join(" · ")}</div>}
+                </div>
+                {p.active && plan?.id === p.id ? (
+                  <span className="shrink-0 pt-1 text-apple-xs text-apple-text-tertiary">Shown above</span>
+                ) : (
+                  <Button size="sm" variant="secondary" onClick={() => setViewPlan(p)}>View</Button>
+                )}
+              </li>
+            ))}
+          </ul>
+          {plans.length > PLANS_SHOWN && (
+            <div className="mt-2">
+              <Button size="sm" variant="ghost" onClick={() => setShowAllPlans((v) => !v)}>{showAllPlans ? "Show fewer" : `Show all ${plans.length} plans`}</Button>
+            </div>
+          )}
+        </Card>
+      )}
+
+      {viewPlan && <PastPlanModal item={viewPlan} onClose={() => setViewPlan(null)} />}
       {survey && <SurveyModal open={surveyOpen} onClose={() => setSurveyOpen(false)} survey={survey} onSaved={() => { setSurveyOpen(false); load(); }} />}
       {logDrill && <LogDrillModal drill={logDrill} planId={plan?.id ?? null} onClose={() => setLogDrill(null)} onSaved={() => { setLogDrill(null); load(); }} />}
     </div>
+  );
+}
+
+/* ───────────────────────────── Earlier plans ──────────────────────────── */
+
+const PLANS_SHOWN = 6;
+const fmtDay = (iso: string) => new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+/** An earlier plan in full, to read only: what it focused on, the week it laid out and every drill. */
+function PastPlanModal({ item, onClose }: { item: PlanListItem; onClose: () => void }) {
+  const [plan, setPlan] = React.useState<Plan | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  React.useEffect(() => {
+    let live = true;
+    api<{ plan: Plan }>(`/api/portal/practice/plans/${item.id}`).then((r) => { if (live) setPlan(r.plan); }).catch((e) => { if (live) setError(errMsg(e)); });
+    return () => { live = false; };
+  }, [item.id]);
+
+  const focusAreas = Array.isArray(plan?.focusAreas) ? plan.focusAreas : [];
+  const schedule = Array.isArray(plan?.schedule) ? plan.schedule : [];
+  const drillByKey = new Map((Array.isArray(plan?.drills) ? plan.drills : []).map((d) => [d.key, d]));
+
+  return (
+    <Modal open onClose={onClose} title={item.title} wide footer={<Button variant="secondary" onClick={onClose}>Close</Button>}>
+      <div className="space-y-5">
+        <div>
+          <div className="text-apple-xs uppercase tracking-wide text-apple-text-tertiary">
+            Plan v{item.version} · built {fmtDay(item.createdAt)}{item.reason ? ` · ${item.reason}` : ""}{!item.active && item.archivedAt ? ` · replaced ${fmtDay(item.archivedAt)}` : ""}
+          </div>
+          <p className="mt-1 text-apple-sm text-apple-text-secondary">{item.summary}</p>
+        </div>
+        {error && <p className="text-apple-sm text-apple-red">{error}</p>}
+        {!plan && !error && <p className="text-apple-sm text-apple-text-tertiary">Loading…</p>}
+
+        {plan && focusAreas.length > 0 && (
+          <section>
+            <h3 className="text-apple-sm font-semibold text-apple-text">Focus areas</h3>
+            <ul className="mt-2 space-y-2">
+              {focusAreas.map((f) => (
+                <li key={f.key}>
+                  <div className="flex items-center justify-between text-apple-sm">
+                    <span className="font-medium text-apple-text">{f.label}</span>
+                    <span className="text-apple-text-tertiary">{Math.round((f.weight ?? 0) * 100)}%</span>
+                  </div>
+                  <p className="text-apple-xs text-apple-text-secondary">{f.blurb}{f.reasons?.length ? ` — ${f.reasons.slice(0, 2).join("; ")}` : ""}</p>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {plan && schedule.length > 0 && (
+          <section>
+            <h3 className="text-apple-sm font-semibold text-apple-text">The week</h3>
+            <div className="mt-2 grid gap-3 lg:grid-cols-2">
+              {schedule.map((s) => (
+                <div key={s.day} className="rounded-apple-sm border border-apple-border p-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="text-apple-xs uppercase tracking-wide text-apple-text-tertiary">{DAYS[s.day - 1] ?? `Day ${s.day}`}</div>
+                      <div className="text-apple-sm font-semibold text-apple-text">{s.title}</div>
+                    </div>
+                    <Badge tone="muted" size="sm">{s.minutes} min</Badge>
+                  </div>
+                  <ul className="mt-2 divide-y divide-apple-divider">
+                    {(s.drills ?? []).map((d) => {
+                      const drill = drillByKey.get(d.key);
+                      return (
+                        <li key={d.key} className="py-2">
+                          <details>
+                            <summary className="cursor-pointer list-none">
+                              <span className="block text-apple-sm font-medium text-apple-text">{drill?.title ?? d.key}</span>
+                              <span className="block text-apple-xs text-apple-text-tertiary">{d.minutes} min{drill ? ` · ${drill.clubs}` : ""}{d.note ? ` · ${d.note}` : ""}</span>
+                            </summary>
+                            {drill && (
+                              <div className="mt-2 space-y-2 rounded-apple-sm bg-apple-fill-secondary/50 p-3 text-apple-sm">
+                                <p><span className="font-medium text-apple-text">Cue:</span> <span className="text-apple-text-secondary">{drill.cue}</span></p>
+                                <p><span className="font-medium text-apple-text">Setup:</span> <span className="text-apple-text-secondary">{drill.setup}</span>{drill.equipment ? <span className="text-apple-text-tertiary"> · {drill.equipment}</span> : null}</p>
+                                <ol className="list-decimal space-y-1 pl-5 text-apple-text-secondary">{(drill.steps ?? []).map((st, i) => <li key={i}>{st}</li>)}</ol>
+                                <p className="text-apple-xs text-apple-text-tertiary"><span className="font-medium">It&apos;s working when:</span> {drill.successMetric}</p>
+                              </div>
+                            )}
+                          </details>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </div>
+    </Modal>
   );
 }
 

@@ -146,6 +146,11 @@ export type DeliverEmailInput = {
   ledger?: LedgerOption;
   /** Override Reply-To (e.g. a per-thread inbound address). */
   replyTo?: string | null;
+  /**
+   * MARKETING only: this person's own no-login unsubscribe link (see lib/unsubscribe-link). Used in the
+   * footer and as the mail app's "Unsubscribe" button. Without it the footer points at portal settings.
+   */
+  unsubscribeUrl?: string | null;
 };
 
 export type DeliverResult = {
@@ -157,14 +162,18 @@ export type DeliverResult = {
   dryRun?: boolean;
 };
 
-export function buildEmailHtml(opts: { html: string; category: MessageCategory; footer?: string | null; orgName?: string | null }): string {
+export function buildEmailHtml(opts: { html: string; category: MessageCategory; footer?: string | null; orgName?: string | null; unsubscribeUrl?: string | null }): string {
   const parts: string[] = [opts.html];
   const footerBits: string[] = [];
   if (opts.footer) footerBits.push(opts.footer.replace(/\n/g, "<br>"));
   if (opts.category === "MARKETING") {
     footerBits.push(
-      `You're receiving this because you're a member${opts.orgName ? ` of ${opts.orgName}` : ""}. ` +
-        `<a href="${appBaseUrl()}/portal/settings">Manage preferences or unsubscribe</a>.`,
+      opts.unsubscribeUrl
+        ? // Goes to cancelled members and guests as well, who cannot be expected to sign in to opt out.
+          `You're receiving this because you've been a member or guest${opts.orgName ? ` at ${opts.orgName}` : ""}. ` +
+            `<a href="${opts.unsubscribeUrl}">Unsubscribe</a> to stop getting news and offers.`
+        : `You're receiving this because you're a member${opts.orgName ? ` of ${opts.orgName}` : ""}. ` +
+            `<a href="${appBaseUrl()}/portal/settings">Manage preferences or unsubscribe</a>.`,
     );
   }
   if (footerBits.length) {
@@ -181,11 +190,14 @@ export async function deliverEmail(input: DeliverEmailInput): Promise<DeliverRes
   const settings = await getCommsSettings(input.organizationId);
   if (!settings.emailEnabled && !input.force) return { ok: false, skipped: "org-disabled", error: "Email sending is disabled for this organization" };
 
-  const html = buildEmailHtml({ html: input.html, category: input.category, footer: settings.emailFooter, orgName: settings.orgName });
+  const unsubscribeUrl = input.category === "MARKETING" ? input.unsubscribeUrl ?? null : null;
+  const html = buildEmailHtml({ html: input.html, category: input.category, footer: settings.emailFooter, orgName: settings.orgName, unsubscribeUrl });
   const res = await resendSend({
     to: input.to,
     subject: input.subject,
     html,
+    // Lets Gmail, Apple Mail and others show their own Unsubscribe button, which posts straight to us.
+    headers: unsubscribeUrl ? { "List-Unsubscribe": `<${unsubscribeUrl.replace("/unsubscribe/", "/api/unsubscribe/")}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } : undefined,
     bcc: settings.bccEmail || undefined,
     // Inbound domain wins so replies thread into the inbox; org Reply-To is the fallback.
     replyTo: input.replyTo ?? defaultReplyTo() ?? settings.replyToEmail ?? undefined,

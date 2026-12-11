@@ -45,6 +45,7 @@ export const adminRoutes = {
   checkInAnalytics: () => "/admin/check-ins/analytics",
   doorAccess: () => "/admin/door-access",
   inbox: () => "/admin/inbox",
+  messaging: () => "/admin/messaging",
   mobileApp: () => "/admin/mobile-app",
   league: () => "/admin/league",
   leagueDetail: (id: string) => `/admin/league/${enc(id)}`,
@@ -297,7 +298,7 @@ export type OrgNavItem = { label: string; href: string; icon: NavIcon; exact?: b
 /** Organization-level navigation (not tied to a location). */
 export const ORG_NAV: OrgNavItem[] = [
   { label: "Overview", href: adminRoutes.home(), icon: "dashboard", exact: true },
-  { label: "Franchise", href: adminRoutes.franchise(), icon: "building" },
+  { label: "Messaging", href: adminRoutes.messaging(), icon: "megaphone" },
   { label: "Locations", href: adminRoutes.locations(), icon: "map-pin", exact: true },
   { label: "Check Ins", href: adminRoutes.checkIns(), icon: "log-in" },
   { label: "Door Access", href: adminRoutes.doorAccess(), icon: "door-open" },

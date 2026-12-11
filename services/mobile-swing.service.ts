@@ -5,7 +5,7 @@ import { after } from "next/server";
 import type { Prisma, SwingAnalysis } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { mintUploadTicket, signFileUrl, signProThumbUrl, swinglab, swinglabConfig, TICKET_TTL_S, type SwinglabJob, type SwinglabPro, type SwinglabReport } from "@/lib/swinglab";
-import { blobSize, blobUrl, deleteJob as deleteJobBlobs, jobPath, presignClipUpload, purgeJobFiles, purgeJobMedia, readJobRecord, SOURCE_CLIP, swingBlobEnabled } from "@/lib/swing-blob";
+import { blobSize, blobUrl, deleteJob as deleteJobBlobs, jobPath, presignClipUpload, purgeJobFiles, readJobRecord, SOURCE_CLIP, swingBlobEnabled } from "@/lib/swing-blob";
 import { adminNotify } from "@/lib/admin-notify";
 import type { FocusAreaKey } from "@/lib/practice/drills";
 import type { SwingFlag } from "@/lib/practice/swing-analysis";
@@ -417,14 +417,15 @@ export async function getAnalysis(memberId: string, id: string) {
   const a = await prisma.swingAnalysis.findFirst({ where: { id, memberId } });
   if (!a) throw new MobileError("Analysis not found", 404, "NOT_FOUND");
   // Opening a swing keeps its videos alive (see SWING_RETENTION); throttle the write to once an hour.
-  if (!a.lastOpenedAt || Date.now() - a.lastOpenedAt.getTime() > 60 * 60 * 1000) {
+  const firstOpenThisHour = !a.lastOpenedAt || Date.now() - a.lastOpenedAt.getTime() > 60 * 60 * 1000;
+  if (firstOpenThisHour) {
     void keepAlive(prisma.swingAnalysis.update({ where: { id: a.id }, data: { lastOpenedAt: new Date() } }).catch(() => {}));
   }
   const fresh = await refresh(a).catch((err) => {
     console.warn("[swing] refresh failed", err instanceof Error ? err.message : err);
     return a;
   });
-  return { analysis: present(fresh) };
+  return { analysis: present(firstOpenThisHour ? await markMissingMedia(fresh) : fresh) };
 }
 
 /** Re-run you-vs-pro on the stored clip against a different reference. */
@@ -502,13 +503,35 @@ function cleanView(v: string | null | undefined): string | null {
   return v === "face_on" || v === "down_the_line" || v === "unknown" ? v : null;
 }
 
-/** The phone has the videos. Remove them from the analysis machine. */
+/**
+ * The phone calls this once it has saved its own copies of the videos. The online copies used to be deleted
+ * here, which left nothing for the Clubhouse on the web to show. They are now kept, so a swing filmed in the
+ * app can be watched from the member's login too. Storage is still bounded by SWING_RETENTION (the source
+ * clip goes after a week, rendered videos after 90 days without being opened).
+ */
 export async function purgeAnalysisMedia(memberId: string, id: string) {
-  const a = await prisma.swingAnalysis.findFirst({ where: { id, memberId } });
+  const a = await prisma.swingAnalysis.findFirst({ where: { id, memberId }, select: { id: true } });
   if (!a) throw new MobileError("Analysis not found", 404, "NOT_FOUND");
-  if (a.jobId && swingBlobEnabled()) await purgeJobMedia(a.jobId).catch((err) => console.warn("[swing] purge failed", err));
-  else if (a.jobId && swinglabConfig().enabled) await swinglab.purgeMedia(a.jobId);
-  return { purged: true };
+  return { purged: false, kept: true };
+}
+
+/**
+ * Swings whose online videos were already removed by a phone (before they were kept, see above) carry no
+ * mark saying so. The first time one is opened, look for its main video; when it is definitely gone, record
+ * that, so the web says where the videos are instead of showing a player that cannot load.
+ */
+async function markMissingMedia(a: SwingAnalysis): Promise<SwingAnalysis> {
+  if (a.status !== "DONE" || !a.jobId || a.mediaPurgedAt || !swingBlobEnabled()) return a;
+  const name = (a.report as SwinglabReport | null)?.outputs?.annotated_video;
+  if (typeof name !== "string" || !name) return a;
+  try {
+    const res = await fetch(blobUrl(jobPath(a.jobId, name)), { method: "HEAD", cache: "no-store", signal: AbortSignal.timeout(4000) });
+    if (res.status !== 404) return a; // there, or we could not tell: leave it alone
+    const now = new Date();
+    return await prisma.swingAnalysis.update({ where: { id: a.id }, data: { mediaPurgedAt: now, clipPurgedAt: a.clipPurgedAt ?? now } });
+  } catch {
+    return a;
+  }
 }
 
 export async function deleteAnalysis(memberId: string, id: string) {

@@ -32,6 +32,7 @@ type Row = {
 type Full = Row & { body: string };
 
 const SOURCE_LABELS: Record<string, string> = {
+  "org.broadcast": "Organization broadcast",
   "booking.confirmation": "Booking confirmation",
   "booking.updated": "Booking updated",
   "booking.reminder": "Booking reminder",

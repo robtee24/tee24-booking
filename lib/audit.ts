@@ -36,7 +36,7 @@ export type AuditAction =
   | "kisi.access-enable" | "kisi.access-disable" | "kisi.access-override"
   // Marketing
   | "automation.enroll" | "automation.exit" | "automation.pause"
-  | "message.send" | "message.bulk-send"
+  | "message.send" | "message.bulk-send" | "message.org-broadcast" | "message.org-broadcast-stop"
   | "referral.payout-create" | "referral.payout-send"
   // Admin
   | "admin.create" | "admin.update" | "admin.delete"

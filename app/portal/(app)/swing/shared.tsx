@@ -46,6 +46,8 @@ export type AnalysisSummary = {
   id: string; status: "PENDING" | "UPLOADED" | "DONE" | "ERROR" | "EXPIRED"; handedness: string; view: string; club: string | null; title: string | null; notes: string | null; error: string | null;
   seconds: number | null; recordedAt: string; completedAt: string | null; createdAt: string; sessionId: string | null; score: number | null; detectedView: string | null;
   thumbnail: string | null; topFeedback: { rule: string; title: string; severity: number }[]; feedbackCount: number;
+  /** The rendered videos are no longer stored online (the scores and coaching notes are). */
+  videosExpired?: boolean;
 };
 
 /* ───────────────────────────── Sub-navigation ─────────────────────────── */

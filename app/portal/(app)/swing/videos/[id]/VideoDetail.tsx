@@ -31,6 +31,8 @@ export function VideoDetail({ id, readOnly }: { id: string; readOnly: boolean })
   const [a, setA] = React.useState<Analysis | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [video, setVideo] = React.useState<"annotated" | "clubPath" | "compare" | "sideBySide">("annotated");
+  const [videoFailed, setVideoFailed] = React.useState(false);
+  const [missingStills, setMissingStills] = React.useState<string[]>([]);
 
   const load = React.useCallback(() => api<{ analysis: Analysis }>(`/api/portal/practice/swing/${id}`).then((r) => setA(r.analysis)).catch((e) => setError(errMsg(e))), [id]);
   React.useEffect(() => { void load(); }, [load]);
@@ -109,25 +111,33 @@ export function VideoDetail({ id, readOnly }: { id: string; readOnly: boolean })
                     videoOptions.length > 1 ? (
                       <div className="flex flex-wrap gap-1">
                         {videoOptions.map(([k, label]) => (
-                          <button key={k} type="button" onClick={() => setVideo(k)} className={`rounded-apple-pill px-2.5 py-1 text-apple-xs font-medium ${video === k ? "bg-apple-text text-white" : "bg-apple-fill-secondary text-apple-text-secondary hover:text-apple-text"}`}>{label}</button>
+                          <button key={k} type="button" onClick={() => { setVideo(k); setVideoFailed(false); }} className={`rounded-apple-pill px-2.5 py-1 text-apple-xs font-medium ${video === k ? "bg-apple-text text-white" : "bg-apple-fill-secondary text-apple-text-secondary hover:text-apple-text"}`}>{label}</button>
                         ))}
                       </div>
                     ) : undefined
                   }
                 />
-                <div className="mt-3 overflow-hidden rounded-apple-sm bg-black">
-                  {src ? <video key={src} src={src} controls playsInline className="mx-auto max-h-[70vh] w-full" /> : <div className="p-8 text-center text-apple-sm text-apple-text-tertiary">No rendered video available.</div>}
-                </div>
+                {src && !videoFailed ? (
+                  <div className="mt-3 overflow-hidden rounded-apple-sm bg-black">
+                    <video key={src} src={src} controls playsInline className="mx-auto max-h-[70vh] w-full" onError={() => setVideoFailed(true)} />
+                  </div>
+                ) : (
+                  <div className="mt-3 rounded-apple-sm bg-apple-fill-secondary p-6 text-center text-apple-sm text-apple-text-secondary">
+                    {a.videosExpired || videoFailed
+                      ? "The videos for this swing aren't stored online any more. If you filmed it in the Tee24 app, they're still saved on that phone. Your score and coaching notes are below."
+                      : "No rendered video available."}
+                  </div>
+                )}
               </Card>
 
-              {Object.keys(a.assets.stills).length > 0 && (
+              {Object.keys(a.assets.stills).some((k) => !missingStills.includes(k)) && (
                 <Card>
                   <CardHeader title="Positions" subtitle="Key frames from your swing" />
                   <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                    {Object.entries(a.assets.stills).map(([k, url]) => (
+                    {Object.entries(a.assets.stills).filter(([k]) => !missingStills.includes(k)).map(([k, url]) => (
                       <figure key={k} className="overflow-hidden rounded-apple-sm border border-apple-border">
                         {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={url} alt={PHASE_LABEL[k] ?? k} className="aspect-[3/4] w-full object-cover" />
+                        <img src={url} alt={PHASE_LABEL[k] ?? k} className="aspect-[3/4] w-full object-cover" onError={() => setMissingStills((m) => (m.includes(k) ? m : [...m, k]))} />
                         <figcaption className="px-2 py-1 text-center text-apple-xs text-apple-text-secondary">{PHASE_LABEL[k] ?? pretty(k)}</figcaption>
                       </figure>
                     ))}

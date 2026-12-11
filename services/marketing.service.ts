@@ -10,6 +10,7 @@ import { escapeHtml, renderSystemTemplate } from "@/lib/system-templates";
 import { buildMemberVars } from "./system-messages.service";
 import { ALL_LEAD_STAGES, type LeadStage } from "@/lib/chart-data";
 import { isSafeOutboundUrl } from "@/lib/outbound-url";
+import { unsubscribeUrl } from "@/lib/unsubscribe-link";
 
 export type AudienceFilter = {
   locationId?: string;
@@ -490,6 +491,16 @@ export async function sendTestToSelf(input: {
   return { ok: res.ok, error: res.error, to: input.adminPhone, dryRun: res.dryRun };
 }
 
+/** Shortest gap between two queued emails (under two a second). */
+const EMAIL_GAP_MS = 550;
+/** How long one run may keep sending. The cron route is cut off at 300 seconds. */
+const RUN_BUDGET_MS = 240_000;
+
+/** True when a provider refused a send because too many were made at once, not because of the message. */
+export function isRateLimitError(error: string | null | undefined): boolean {
+  return !!error && /rate.?limit|too many requests|\b429\b/i.test(error);
+}
+
 /**
  * Cron: deliver QUEUED outbound messages whose scheduledFor has passed.
  * Suggested schedule: every 5 minutes. Returns number of messages processed.
@@ -504,7 +515,11 @@ export async function sendDueScheduledMessages(now = new Date()): Promise<number
   });
 
   let processed = 0;
+  let lastEmailAt = 0;
+  const startedAt = Date.now();
   for (const m of due) {
+    // Leave time to finish cleanly before the run is cut off; whatever is left goes out on the next run.
+    if (Date.now() - startedAt > RUN_BUDGET_MS) break;
     try {
       const category = (m.category as "MARKETING" | "SYSTEM" | "TRANSACTIONAL") ?? "MARKETING";
       // Opt-out may have changed since scheduling — re-check for marketing.
@@ -530,7 +545,11 @@ export async function sendDueScheduledMessages(now = new Date()): Promise<number
       let res: DeliverResult;
       let channelPatch: { channel?: string; toAddress?: string | null } = {};
       if (m.channel === "EMAIL") {
-        res = await deliverEmail({ to, subject: m.subject ?? "", html: body, category, organizationId: orgId, attachments, ledger: false });
+        // A long list is paced so it stays under the email provider's requests-per-second limit.
+        const wait = lastEmailAt + EMAIL_GAP_MS - Date.now();
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+        res = await deliverEmail({ to, subject: m.subject ?? "", html: body, category, organizationId: orgId, attachments, ledger: false, unsubscribeUrl: category === "MARKETING" && m.member ? unsubscribeUrl(m.member.id) : null });
+        lastEmailAt = Date.now();
       } else if (m.member) {
         // Text-type message to a known member: push if they have the app now, else SMS.
         const r = await deliverMemberMessage({ memberId: m.member.id, phone: to === "app" ? null : to, title: m.subject, text: body, category, organizationId: orgId, timeZone: m.member.location?.timezone, ledger: false });
@@ -545,6 +564,9 @@ export async function sendDueScheduledMessages(now = new Date()): Promise<number
       } else if (res.skipped === "org-disabled") {
         // Leave queued; will retry when org re-enables the channel. Push out 1h to avoid hot loop.
         await prisma.message.update({ where: { id: m.id }, data: { scheduledFor: new Date(now.getTime() + 3_600_000), providerError: res.error ?? null } });
+      } else if (!res.ok && isRateLimitError(res.error)) {
+        // The provider asked us to slow down: keep it queued and try again on the next run instead of failing it.
+        await prisma.message.update({ where: { id: m.id }, data: { ...channelPatch, scheduledFor: new Date(Date.now() + 60_000), providerError: res.error ?? null } });
       } else {
         await prisma.message.update({
           where: { id: m.id },

@@ -192,12 +192,14 @@ export function SwingHome({ readOnly }: { readOnly: boolean }) {
 }
 
 export function VideoTile({ a }: { a: AnalysisSummary }) {
+  // A picture that is no longer stored online falls back to the icon instead of a broken image.
+  const [noPicture, setNoPicture] = React.useState(false);
   return (
     <Link href={`/portal/swing/videos/${a.id}`} className="group overflow-hidden rounded-apple-sm border border-apple-border bg-white transition-shadow hover:shadow-apple">
       <div className="aspect-video w-full bg-apple-fill-secondary">
-        {a.thumbnail ? (
+        {a.thumbnail && !noPicture ? (
           // eslint-disable-next-line @next/next/no-img-element
-          <img src={a.thumbnail} alt="" className="h-full w-full object-cover" />
+          <img src={a.thumbnail} alt="" className="h-full w-full object-cover" onError={() => setNoPicture(true)} />
         ) : (
           <div className="flex h-full items-center justify-center text-apple-text-tertiary"><Video className="h-8 w-8" /></div>
         )}

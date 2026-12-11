@@ -170,6 +170,35 @@ export async function getActivePlan(memberId: string) {
   };
 }
 
+/** Why a plan was built, in the member's words. */
+const PLAN_REASON: Record<string, string> = { survey: "From your survey", import: "After new swing data", manual: "Refreshed by you" };
+
+/**
+ * Every plan the member has had, newest first: the current one and each earlier version it replaced.
+ * A plan is rebuilt whenever the survey changes or new swing data comes in, so the list can be long.
+ */
+export async function listPlans(memberId: string) {
+  const rows = await prisma.practicePlan.findMany({
+    where: { memberId },
+    orderBy: [{ version: "desc" }, { createdAt: "desc" }],
+    select: { id: true, version: true, title: true, summary: true, active: true, createdAt: true, archivedAt: true, focusAreas: true, basis: true },
+  });
+  return {
+    plans: rows.map((p) => {
+      const reason = (p.basis as { reason?: string } | null)?.reason ?? null;
+      const focus = Array.isArray(p.focusAreas) ? (p.focusAreas as { label?: string }[]).map((f) => f?.label).filter((l): l is string => typeof l === "string") : [];
+      return { id: p.id, version: p.version, title: p.title, summary: p.summary, active: p.active, createdAt: p.createdAt, archivedAt: p.archivedAt, reason: reason ? PLAN_REASON[reason] ?? null : null, focus: focus.slice(0, 3) };
+    }),
+  };
+}
+
+/** One plan in full, current or earlier. Only the member's own plans can be opened. */
+export async function getPlan(memberId: string, id: string) {
+  const plan = await prisma.practicePlan.findFirst({ where: { id, memberId } });
+  if (!plan) throw new MobileError("Plan not found", 404, "NOT_FOUND");
+  return { plan };
+}
+
 export async function listSessions(memberId: string, limit = 30) {
   const sessions = await prisma.practiceSession.findMany({
     where: { memberId },
