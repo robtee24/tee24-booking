@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { computeProrationCents } from "@/services/membership.service";
-import { periodDiscountFrom, withPeriodDiscount } from "@/services/portal-membership.service";
+import { changeDirection, periodDiscountFrom, withPeriodDiscount } from "@/services/portal-membership.service";
 
 const halfOff = { id: "d_half", type: "PERCENT", value: 50 };
 const military = { id: "d_mil", type: "PERCENT", value: 25 };
@@ -60,5 +60,21 @@ describe("upgrade during a discounted period", () => {
   it("charges the full difference when the discount was a fixed amount already used on the invoice", () => {
     const discounted = computeProrationCents({ currentPriceCents: withPeriodDiscount(6000, [fiftyDollars]), newPriceCents: withPeriodDiscount(10000, [fiftyDollars]), ...period });
     expect(discounted.deltaCents).toBe(2000);
+  });
+});
+
+describe("changeDirection", () => {
+  it("follows what the member pays", () => {
+    expect(changeDirection(4000, 4000)).toBe("upgrade");
+    expect(changeDirection(-4000, -4000)).toBe("downgrade");
+    // A discount tied to the current plan can make the pricier plan cost the member less.
+    expect(changeDirection(-500, 4000)).toBe("downgrade");
+  });
+
+  it("uses the regular prices when the member pays the same either way", () => {
+    // Complimentary membership: $0 on The Noonan and $0 on The Tin Cup.
+    expect(changeDirection(0, 4000)).toBe("upgrade");
+    expect(changeDirection(0, -4000)).toBe("downgrade");
+    expect(changeDirection(0, 0)).toBe("downgrade");
   });
 });

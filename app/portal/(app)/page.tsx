@@ -166,7 +166,7 @@ export default async function PortalHome() {
               {sub.paidThroughDate && (
                 <div className="mt-1 text-apple-xs text-apple-text-tertiary">Paid through {new Date(sub.paidThroughDate).toLocaleDateString()}</div>
               )}
-              <p className="mt-3 text-apple-xs text-apple-text-tertiary">Add a family member for 50% off, or bring guests for $25/mo each.</p>
+              <p className="mt-3 text-apple-xs text-apple-text-tertiary">Add a family member for 50% off, or bring guests from $25/mo.</p>
             </>
           ) : (
             <p className="mt-3 text-apple-sm text-apple-text-tertiary">You don&apos;t have an active membership yet.</p>

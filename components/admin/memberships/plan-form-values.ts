@@ -18,7 +18,7 @@ export type PlanFormValues = {
   // Guests
   guestAddon: string; // dollars per guest per period (recurring)
   maxGuests: string;
-  dayPassGuestPrices: string[]; // dollars per guest tier (day pass)
+  dayPassGuestPrices: string[]; // day pass: dollars per guest; membership: total dollars for 1, 2, 3 guests
   bayUnlimitedGuests: boolean; // no guest limit at the bay kiosk (PGA membership)
   sortOrder: string;
   archived: boolean;
@@ -71,7 +71,15 @@ export function planToFormValues(p: {
   sortOrder: number;
   archived: boolean;
 }): PlanFormValues {
-  const tiers = Array.isArray(p.dayPassGuestPricing) ? (p.dayPassGuestPricing as number[]).map((c) => dollars(c)) : [];
+  const steps = Array.isArray(p.dayPassGuestPricing) ? (p.dayPassGuestPricing as number[]) : [];
+  let tiers: string[];
+  if (p.productType === "DAY_PASS") tiers = steps.map((c) => dollars(c));
+  else {
+    // Memberships are edited as the total add-on for 1, 2, 3 guests.
+    const perGuest = steps.length ? steps : p.guestAddonCents != null ? Array.from({ length: Math.max(0, p.maxGuests) }, () => p.guestAddonCents!) : [];
+    let sum = 0;
+    tiers = perGuest.map((c) => dollars((sum += c)));
+  }
   while (tiers.length < 3) tiers.push("");
   return {
     name: p.name,

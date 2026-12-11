@@ -77,7 +77,7 @@ export function MembershipActions({
 
   const canSelfServe = canRequest && recurring && !!currentPlanId;
   const guestTitle = currentGuestCount > 0 ? `${currentGuestCount} guest${currentGuestCount === 1 ? "" : "s"} per visit` : "Add a guest";
-  const guestBody = currentGuestCount > 0 ? "Add another guest or go back to member-only." : "Bring a guest on every visit for $25/mo.";
+  const guestBody = currentGuestCount > 0 ? "Add another guest or go back to member-only." : "Bring a guest on every visit from $25/mo.";
 
   return (
     <>

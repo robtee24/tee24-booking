@@ -446,7 +446,7 @@ function GuestSelect({ plan, value, onChange }: { plan: Plan; value: number; onC
   const max = maxGuestsFor(plan);
   const isDayPass = plan.productType === "DAY_PASS";
   return (
-    <Select label={isDayPass ? "Guests today" : "Guests on every visit"} value={String(value)} onChange={(e) => onChange(Number(e.target.value))} hint={isDayPass ? "Tiered guest pricing from the plan." : `Each guest adds $${((plan.guestAddonCents ?? 0) / 100).toFixed(2)} per ${plan.billingCadence.toLowerCase().replace("ly", "")}.`}>
+    <Select label={isDayPass ? "Guests today" : "Guests on every visit"} value={String(value)} onChange={(e) => onChange(Number(e.target.value))} hint={isDayPass ? "Tiered guest pricing from the plan." : `Added to the price every ${plan.billingCadence.toLowerCase().replace("ly", "")}.`}>
       {Array.from({ length: max + 1 }, (_, n) => (
         <option key={n} value={n}>
           {n === 0 ? "No guests" : n === 1 ? "1 guest" : `${n} guests`}{n > 0 ? ` (+$${(guestCentsFor(plan, n) / 100).toFixed(2)})` : ""}

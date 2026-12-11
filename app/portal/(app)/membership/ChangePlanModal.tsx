@@ -116,7 +116,7 @@ export function ChangePlanModal({ open, onClose, initial, focus }: Props) {
       open={open}
       onClose={onClose}
       title={title}
-      description={focus === "guests" ? "Bring a complimentary guest on every visit. Each guest adds to your monthly price." : "Pick the membership you'd like. An upgrade starts today and you pay the prorated difference. A downgrade starts at your next renewal date."}
+      description={focus === "guests" ? "Bring complimentary guests on every visit. The more you add, the less each one costs." : "Pick the membership you'd like. An upgrade starts today and you pay the prorated difference. A downgrade starts at your next renewal date."}
       wide
       footer={
         done ? (
@@ -174,7 +174,7 @@ export function ChangePlanModal({ open, onClose, initial, focus }: Props) {
               <div className="flex flex-wrap gap-2">
                 {Array.from({ length: maxGuests + 1 }, (_, n) => n).map((n) => {
                   const selected = n === guestCount;
-                  const add = plan?.guestAddonCents ?? 0;
+                  const add = n > 0 ? plan?.guestTotalsCents[n - 1] ?? 0 : 0;
                   return (
                     <button
                       key={n}
@@ -187,7 +187,7 @@ export function ChangePlanModal({ open, onClose, initial, focus }: Props) {
                         <Users className="h-3.5 w-3.5" />
                         {n === 0 ? "Just me" : `${n} guest${n === 1 ? "" : "s"}`}
                       </span>
-                      <span className="text-apple-xs text-apple-text-secondary">{n === 0 ? "Member only" : `+${money(add * n)}/${cadence(plan?.billingCadence ?? "MONTHLY")}`}</span>
+                      <span className="text-apple-xs text-apple-text-secondary">{n === 0 ? "Member only" : `+${money(add)}/${cadence(plan?.billingCadence ?? "MONTHLY")}`}</span>
                     </button>
                   );
                 })}

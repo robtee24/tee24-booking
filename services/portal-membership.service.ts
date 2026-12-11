@@ -28,7 +28,7 @@ import { adminNotify } from "@/lib/admin-notify";
 import { emitMemberEvent } from "@/lib/events";
 import { isMigrationFrozen } from "@/lib/migration-freeze";
 import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
-import { addPeriods, guestCentsFor, maxGuestsFor, membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
+import { addPeriods, guestCentsFor, guestTotalsCents, maxGuestsFor, membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
 import { computeDiscountCents, findRecurringDiscountsForMember, stackedDiscountCents } from "@/services/discount.service";
 import { chargeInvoiceWithDefaultCard, createInvoice, writeOffInvoice } from "@/services/billing.service";
 import { computeProrationCents } from "@/services/membership.service";
@@ -43,6 +43,8 @@ export type SelfServicePlan = {
   billingCadence: string;
   guestAddonCents: number | null;
   maxGuests: number;
+  /** Total add-on per period for 1, 2, 3… guests (tiered: e.g. $25, $40, $50). */
+  guestTotalsCents: number[];
   /** Per-period price the member would pay for this plan with 0 guests, after their standing discount. */
   netPriceCents: number;
 };
@@ -143,6 +145,7 @@ export async function listSelfServicePlans(
         billingCadence: p.billingCadence,
         guestAddonCents: p.guestAddonCents,
         maxGuests: maxGuestsFor(p),
+        guestTotalsCents: guestTotalsCents(p),
         netPriceCents: p.cancelOfferOnly ? p.priceCents : netOf(p.priceCents, own.length ? own : discounts.length ? null : legacyPromo),
       };
     }),
@@ -313,6 +316,16 @@ async function hasCardOnFile(memberId: string): Promise<boolean> {
   return Boolean(pm);
 }
 
+/**
+ * Upgrade or downgrade? Decided by what the member pays. When that comes out the
+ * same (a complimentary membership is $0 on every plan), the plans' regular
+ * prices decide, so Noonan to Tin Cup is still an upgrade.
+ */
+export function changeDirection(netDeltaCents: number, regularDeltaCents: number): "upgrade" | "downgrade" {
+  if (netDeltaCents !== 0) return netDeltaCents > 0 ? "upgrade" : "downgrade";
+  return regularDeltaCents > 0 ? "upgrade" : "downgrade";
+}
+
 export async function previewChange(
   memberId: string,
   input: { planId?: string | null; guestCount: number },
@@ -335,7 +348,10 @@ export async function previewChange(
   const targetDiscounts = await standingDiscountsOn(memberId, sub, target.id, discounts);
   const price = priceFor(sub, target, guestCount, discounts, legacyPromo, targetDiscounts);
   const delta = price.netPriceCents - price.currentNetCents;
-  const kind: ChangePreview["kind"] = target.id === sub.planId && guestCount === sub.guestCount ? "none" : delta > 0 ? "upgrade" : "downgrade";
+  const kind: ChangePreview["kind"] =
+    target.id === sub.planId && guestCount === sub.guestCount
+      ? "none"
+      : changeDirection(delta, target.priceCents + guestCentsFor(target, guestCount) - (sub.plan.priceCents + guestCentsFor(sub.plan, sub.guestCount)));
 
   let requestReason: string | null = null;
   if (sub.billedToMemberId) throw new PortalError("Your membership is part of a family plan and is managed by the account holder.");

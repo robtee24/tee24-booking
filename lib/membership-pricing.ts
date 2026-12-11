@@ -3,10 +3,12 @@
  * API (authoritative), recurring billing and the admin membership editors.
  *
  * Guest add-ons
- *  - Recurring plans: `guestAddonCents` per guest per billing period, up to
- *    `maxGuests`. The membership is shown as "<plan> + Guest" / "+ 2 Guests".
- *  - Day passes: `dayPassGuestPricing` is a per-guest tier list, e.g.
- *    [1500, 1000, 500] → guest #1 $15, #2 $10, #3 $5 (cumulative).
+ *  - `dayPassGuestPricing` is a per-guest tier list, used by day passes and by
+ *    memberships (the column predates member tiers, hence the name), e.g.
+ *    [2500, 1500, 1000] → 1 guest $25, 2 guests $40, 3 guests $50 per period.
+ *  - Recurring plans with no tier list charge `guestAddonCents` for every guest,
+ *    up to `maxGuests`. With tiers, `guestAddonCents` holds the first guest's price.
+ *  - A membership with guests is shown as "<plan> + Guest" / "+ 2 Guests".
  *
  * A subscription stores `guestCount` and `guestCents` (total guest cents per
  * period); `priceCents` already includes `guestCents`.
@@ -50,9 +52,24 @@ export function dayPassGuestTiers(plan: Pick<GuestPlanFields, "dayPassGuestPrici
 
 /** How many guests this plan lets a member add at signup (0 = no guest option). */
 export function maxGuestsFor(plan: GuestPlanFields): number {
-  if (plan.productType === "DAY_PASS") return Math.min(plan.maxGuests || dayPassGuestTiers(plan).length, dayPassGuestTiers(plan).length);
+  const tiers = dayPassGuestTiers(plan);
+  if (plan.productType === "DAY_PASS" || tiers.length) return Math.min(plan.maxGuests || tiers.length, tiers.length);
   if (plan.guestAddonCents == null || plan.guestAddonCents < 0) return 0;
   return Math.max(0, plan.maxGuests);
+}
+
+/** Price of each guest in order (guest #1, #2, …), as many as the plan allows. */
+export function guestTierCents(plan: GuestPlanFields): number[] {
+  const max = maxGuestsFor(plan);
+  const tiers = dayPassGuestTiers(plan);
+  if (plan.productType === "DAY_PASS" || tiers.length) return tiers.slice(0, max);
+  return Array.from({ length: max }, () => plan.guestAddonCents ?? 0);
+}
+
+/** "$25" for one guest, "$40" for two…: the total add-on for each guest count, e.g. for a price list. */
+export function guestTotalsCents(plan: GuestPlanFields): number[] {
+  let sum = 0;
+  return guestTierCents(plan).map((c) => (sum += c));
 }
 
 export function planOffersGuests(plan: GuestPlanFields): boolean {
@@ -63,14 +80,12 @@ export function planOffersGuests(plan: GuestPlanFields): boolean {
 export function guestCentsFor(plan: GuestPlanFields, count: number): number {
   const n = Math.max(0, Math.min(Math.floor(count), maxGuestsFor(plan)));
   if (n === 0) return 0;
-  if (plan.productType === "DAY_PASS") return dayPassGuestTiers(plan).slice(0, n).reduce((s, c) => s + c, 0);
-  return n * (plan.guestAddonCents ?? 0);
+  return guestTierCents(plan).slice(0, n).reduce((s, c) => s + c, 0);
 }
 
 /** Incremental price of guest number `n` (1-based). */
 export function guestIncrementCents(plan: GuestPlanFields, n: number): number {
-  if (plan.productType === "DAY_PASS") return dayPassGuestTiers(plan)[n - 1] ?? 0;
-  return plan.guestAddonCents ?? 0;
+  return guestTierCents(plan)[n - 1] ?? 0;
 }
 
 /**

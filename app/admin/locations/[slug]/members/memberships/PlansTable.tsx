@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Plus, Package, Pencil } from "lucide-react";
+import { guestTierCents, guestTotalsCents } from "@/lib/membership-pricing";
 import { Button, DataTable, EmptyState, Input, Modal, Select, StatusBadge, Money, useToast, type Column } from "@/components/ui";
 
 export type PlanRow = {
@@ -31,8 +32,9 @@ const guestLabel = (r: PlanRow) => {
     const tiers = Array.isArray(r.dayPassGuestPricing) ? (r.dayPassGuestPricing as number[]) : [];
     return tiers.length ? tiers.map((c) => `$${(c / 100).toFixed(0)}`).join(" / ") : "—";
   }
-  if (r.guestAddonCents == null || r.maxGuests < 1) return "—";
-  return `+$${(r.guestAddonCents / 100).toFixed(0)} each · up to ${r.maxGuests}`;
+  const totals = guestTotalsCents(r);
+  if (!totals.length) return "—";
+  return new Set(guestTierCents(r)).size === 1 ? `+$${(totals[0]! / 100).toFixed(0)} each · up to ${totals.length}` : totals.map((c) => `+$${(c / 100).toFixed(0)}`).join(" / ");
 };
 
 const visitLabel = (r: PlanRow) =>

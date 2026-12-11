@@ -6,7 +6,7 @@ import { CardForm } from "@/components/payments/CardForm";
 import { SignaturePad, type SignaturePadHandle } from "@/components/portal/SignaturePad";
 import type { SquarePublicConfig } from "@/lib/square";
 import { BadgePercent, Camera, Check, ChevronRight, FileCheck, RefreshCw, ShieldCheck, Upload, UserPlus, Users, X } from "lucide-react";
-import { familyAddonFor, familyMemberCents, guestCentsFor, guestIncrementCents, maxGuestsFor, membershipDisplayName, type SignupPromo } from "@/lib/membership-pricing";
+import { familyAddonFor, familyMemberCents, guestCentsFor, guestIncrementCents, guestTierCents, maxGuestsFor, membershipDisplayName, type SignupPromo } from "@/lib/membership-pricing";
 import { FamilyMemberFields, familyDraftValid, newFamilyDraft, type FamilyDraft } from "./FamilyMemberFields";
 import { ageFromDob, digitsOnly, escapeHtml, fileToPhotoDataUrl, fileToUploadDataUrl, formatPhone } from "./photo-utils";
 
@@ -680,7 +680,9 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                     <h3 className="font-medium text-apple-text">
                       {isDayPass
                         ? "Bringing guests today?"
-                        : <>Guests — <Money cents={plan.guestAddonCents ?? 0} currency={currency} /> per guest per {plan.billingCadence === "YEARLY" ? "year" : "month"}</>}
+                        : new Set(guestTierCents(plan)).size <= 1
+                          ? <>Guests — <Money cents={guestIncrementCents(plan, 1)} currency={currency} /> per guest per {plan.billingCadence === "YEARLY" ? "year" : "month"}</>
+                          : <>Guests — from <Money cents={guestIncrementCents(plan, 1)} currency={currency} /> per {plan.billingCadence === "YEARLY" ? "year" : "month"}</>}
                     </h3>
                     <p className="mt-0.5 text-apple-xs text-apple-text-tertiary">
                       {isDayPass

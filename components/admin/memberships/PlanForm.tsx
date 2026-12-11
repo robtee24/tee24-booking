@@ -45,7 +45,12 @@ export function PlanForm({
     setSaving(true);
     setError(null);
     try {
-      const tiers = isDayPass ? form.dayPassGuestPrices.map((v) => v.trim()).filter((v) => v !== "").map(toCents) : [];
+      // Day passes: the price of each guest. Memberships: the total add-on for 1, 2, 3 guests, stored as the step between them.
+      const entered = form.dayPassGuestPrices.map((v) => v.trim());
+      const filled = entered.findIndex((v) => v === "");
+      const amounts = (filled === -1 ? entered : entered.slice(0, filled)).map(toCents);
+      if (!isDayPass && amounts.some((c, i) => i > 0 && c < amounts[i - 1]!)) throw new Error("Each guest total must be at least the one before it.");
+      const tiers = isDayPass ? amounts : amounts.map((c, i) => c - (i > 0 ? amounts[i - 1]! : 0));
       const payload = {
         locationSlug: slug,
         name: form.name,
@@ -61,9 +66,9 @@ export function PlanForm({
         visitPeriod: form.visitPeriod,
         extraVisitCents: form.visitsPerPeriod && form.extraVisit.trim() !== "" ? toCents(form.extraVisit) : null,
         cancelOfferOnly: form.cancelOfferOnly,
-        guestAddonCents: !isDayPass && form.guestAddon.trim() !== "" ? toCents(form.guestAddon) : null,
-        maxGuests: isDayPass ? tiers.length : form.guestAddon.trim() !== "" ? Number(form.maxGuests) || 0 : 0,
-        dayPassGuestPricing: isDayPass && tiers.length ? tiers : null,
+        guestAddonCents: !isDayPass && tiers.length ? tiers[0]! : null,
+        maxGuests: tiers.length,
+        dayPassGuestPricing: tiers.length ? tiers : null,
         bayUnlimitedGuests: form.bayUnlimitedGuests,
         sortOrder: Number(form.sortOrder) || 0,
         archived: form.archived,
@@ -141,7 +146,7 @@ export function PlanForm({
             subtitle={
               isDayPass
                 ? "Ask day-pass buyers how many guests are coming and price each one. Leave all blank for no guest option."
-                : "Let members add a complimentary guest on every visit for a monthly add-on. The membership shows as “Plan + Guest”. Leave blank for no guest option."
+                : "Let members bring complimentary guests on every visit for an add-on each period. Enter the total add-on for 1, 2 and 3 guests (for example 25, 40, 50). The membership shows as “Plan + Guest”. Leave all blank for no guest option."
             }
           />
           {isDayPass ? (
@@ -152,8 +157,9 @@ export function PlanForm({
             </div>
           ) : (
             <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <Input label={`Guest add-on ($ per guest / ${form.billingCadence === "YEARLY" ? "year" : form.billingCadence === "WEEKLY" ? "week" : "month"})`} type="number" min="0" step="0.01" value={form.guestAddon} onChange={(e) => set("guestAddon", e.target.value)} placeholder="No guest option" />
-              <Input label="Max guests" type="number" min="0" max="10" value={form.maxGuests} onChange={(e) => set("maxGuests", e.target.value)} disabled={form.guestAddon.trim() === ""} hint="Each guest adds the add-on price." />
+              {form.dayPassGuestPrices.map((v, i) => (
+                <Input key={i} label={`${i + 1} guest${i === 0 ? "" : "s"} ($ / ${form.billingCadence === "YEARLY" ? "year" : form.billingCadence === "WEEKLY" ? "week" : "month"})`} type="number" min="0" step="0.01" value={v} onChange={(e) => setTier(i, e.target.value)} placeholder="—" hint={i === 0 ? "Add-on for one guest" : `Total add-on for ${i + 1} guests`} />
+              ))}
             </div>
           )}
           {!isDayPass && !isRecurring && <p className="mt-2 text-apple-xs text-apple-text-tertiary">Guest add-ons are billed with each period; for one-off plans the add-on is charged once.</p>}
