@@ -5,7 +5,7 @@ import { Button, Card, CardHeader, Input, Money, Select } from "@/components/ui"
 import { CardForm } from "@/components/payments/CardForm";
 import { SignaturePad, type SignaturePadHandle } from "@/components/portal/SignaturePad";
 import type { SquarePublicConfig } from "@/lib/square";
-import { BadgePercent, Camera, Check, ChevronRight, FileCheck, RefreshCw, ShieldCheck, Upload, UserPlus, Users, X } from "lucide-react";
+import { BadgePercent, Camera, Check, ChevronRight, CreditCard, FileCheck, RefreshCw, ShieldCheck, Upload, UserPlus, Users, X } from "lucide-react";
 import { familyAddonFor, familyMemberCents, guestCentsFor, guestIncrementCents, guestTierCents, maxGuestsFor, membershipDisplayName, type SignupPromo } from "@/lib/membership-pricing";
 import { FamilyMemberFields, familyDraftValid, newFamilyDraft, type FamilyDraft } from "./FamilyMemberFields";
 import { ageFromDob, digitsOnly, escapeHtml, fileToPhotoDataUrl, fileToUploadDataUrl, formatPhone } from "./photo-utils";
@@ -91,6 +91,23 @@ type SignupResponse = {
   bookingError?: string;
 };
 
+/** "VISA" / "AMERICAN_EXPRESS" (Square's names) as people say them. */
+function brandLabel(brand: string): string {
+  const known: Record<string, string> = { VISA: "Visa", MASTERCARD: "Mastercard", AMERICAN_EXPRESS: "American Express", AMEX: "American Express", DISCOVER: "Discover", JCB: "JCB" };
+  return known[brand.toUpperCase()] ?? brand.charAt(0).toUpperCase() + brand.slice(1).toLowerCase().replace(/_/g, " ");
+}
+
+/** What we already hold for a past member or visitor (from /api/signup/returning). */
+type ReturningInfo = {
+  firstName: string;
+  lastName: string;
+  emailHint: string | null;
+  onFile: { name: boolean; email: boolean; dob: boolean; gender: boolean; address: boolean; photo: boolean; emergencyContact: boolean };
+  signedDocumentIds: string[];
+  minor: boolean;
+  card: { brand: string | null; last4: string | null } | null;
+};
+
 type PhoneState =
   | { status: "idle" }
   | { status: "sending" }
@@ -159,6 +176,29 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   const [phoneState, setPhoneState] = useState<PhoneState>(() => (booking ? { status: "verified", phone: booking.phone, token: booking.phoneToken } : { status: "idle" }));
   const [otpCode, setOtpCode] = useState("");
   const [phoneError, setPhoneError] = useState<string | null>(null);
+  // Past members and visitors: once the number is verified we know what's already on file and skip it.
+  const [returning, setReturning] = useState<ReturningInfo | null>(null);
+  const [hasMembership, setHasMembership] = useState(false);
+  const [payWithSavedCard, setPayWithSavedCard] = useState(true);
+  const [lookingUp, setLookingUp] = useState(Boolean(booking));
+  const lookUpReturning = React.useCallback(async (phone: string, token: string) => {
+    setLookingUp(true);
+    try {
+      const res = await fetch("/api/signup/returning", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ formSlug: form.slug, phone, phoneToken: token, staging }) });
+      const json = await res.json().catch(() => ({}));
+      setHasMembership(json.status === "current");
+      setReturning(json.status === "returning" ? { firstName: json.firstName ?? "", lastName: json.lastName ?? "", emailHint: json.emailHint ?? null, onFile: json.onFile, signedDocumentIds: json.signedDocumentIds ?? [], minor: !!json.minor, card: json.card ?? null } : null);
+    } catch {
+      // Not knowing is fine: the form just asks for everything.
+    } finally {
+      setLookingUp(false);
+    }
+  }, [form.slug, staging]);
+  const bookingPhone = booking?.phone;
+  const bookingToken = booking?.phoneToken;
+  React.useEffect(() => {
+    if (bookingPhone && bookingToken) void lookUpReturning(bookingPhone, bookingToken);
+  }, [bookingPhone, bookingToken, lookUpReturning]);
   const [now, setNow] = useState(() => Date.now());
   React.useEffect(() => {
     if (phoneState.status !== "sent" && phoneState.status !== "verifying") return;
@@ -287,7 +327,11 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   }
   const isRequired = (key: string) => form.requiredFields.includes(key);
   const age = ageFromDob(profile.dob);
-  const isMinor = age !== null && age < 18;
+  const onFile = returning?.onFile;
+  const isMinor = onFile?.dob ? returning!.minor : age !== null && age < 18;
+  // Waivers a returning member has already signed (current version) aren't signed again.
+  const docsToSign = useMemo(() => documents.filter((d) => !returning?.signedDocumentIds.includes(d.id)), [documents, returning]);
+  const needsGuardian = isMinor && (docsToSign.length > 0 || !returning);
 
   const groups = useMemo(() => {
     const memberships = plans.filter((p) => p.productType === "RECURRING" || (p.productType === "ONE_OFF" && p.category !== "VISITOR"));
@@ -317,27 +361,45 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
       selectedPromos.reduce((sum, pr) => sum + (promoPreviews[pr.id]?.ok && promoPreviews[pr.id]!.scope !== "ONE_TIME" ? promoPreviews[pr.id]!.amountCents : 0), 0) +
       appliedCodes.reduce((sum, c) => sum + (c.scope !== "ONE_TIME" ? c.amountCents : 0), 0));
     const taxable = price + familyCents + fee - disc;
-    const tax = form.collectTax && form.location ? Math.round((taxable * form.location.taxRateBps) / 10_000) : 0;
+    const tax = form.location ? Math.round((taxable * form.location.taxRateBps) / 10_000) : 0;
     const surcharge = square.configured && form.location ? Math.round(((taxable + tax) * form.location.cardSurchargeBps) / 10_000) : 0;
-    return { base, guests, price, familyCents, fee, disc, recurring: price + familyCents - recurringDisc, tax, surcharge, total: taxable + tax + surcharge };
-  }, [plan, guestCount, familyEachCents, family.length, selectedPromos, promoPreviews, appliedCodes, form.collectTax, form.location, square.configured]);
+    // Each renewal: the standing price plus the club's tax and card fee, as the renewal invoice works it out.
+    const renewSubtotal = price + familyCents - recurringDisc;
+    const renewTax = form.location ? Math.round((renewSubtotal * form.location.taxRateBps) / 10_000) : 0;
+    const renewSurcharge = square.configured && form.location ? Math.round(((renewSubtotal + renewTax) * form.location.cardSurchargeBps) / 10_000) : 0;
+    return { base, guests, price, familyCents, fee, disc, recurring: renewSubtotal, recurringDue: renewSubtotal + renewTax + renewSurcharge, recurringExtras: [renewTax > 0 && "tax", renewSurcharge > 0 && "card surcharge"].filter(Boolean).join(" and "), tax, surcharge, total: taxable + tax + surcharge };
+  }, [plan, guestCount, familyEachCents, family.length, selectedPromos, promoPreviews, appliedCodes, form.location, square.configured]);
   const discountLabel = [...selectedPromos.map((pr) => pr.title), ...appliedCodes.map((c) => c.code)].join(" + ") || "Discount";
 
   const phoneVerified = phoneState.status === "verified";
   const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(profile.email.trim());
-  const addressOk = !!profile.addressLine1.trim() && !!profile.city.trim() && !!profile.state && /^\d{5}(-\d{4})?$/.test(profile.zip.trim());
-  const photoOk = !!photo || !(isRequired("photo") || form.photoRequired);
-  const ecOk = form.emergencyContactMode !== "required" || (!!ec.name.trim() && digitsOnly(ec.phone).length === 10);
-  const docsOk = documents.every((d) => !sigEmpty[d.id]) && (!isMinor || (!!guardianName.trim() && !guardianEmpty)) && (documents.length === 0 || agree);
+  const addressOk = !!onFile?.address || (!!profile.addressLine1.trim() && !!profile.city.trim() && !!profile.state && /^\d{5}(-\d{4})?$/.test(profile.zip.trim()));
+  const photoOk = !!photo || !!onFile?.photo || !(isRequired("photo") || form.photoRequired);
+  const ecOk = !!onFile?.emergencyContact || form.emergencyContactMode !== "required" || (!!ec.name.trim() && digitsOnly(ec.phone).length === 10);
+  const docsOk = docsToSign.every((d) => !sigEmpty[d.id]) && (!needsGuardian || (!!guardianName.trim() && !guardianEmpty)) && (docsToSign.length === 0 || agree);
+  const nameOk = !!onFile?.name || (!!profile.firstName.trim() && !!profile.lastName.trim());
+  const dobOk = !!onFile?.dob || (!!profile.dob && age !== null && age >= 0 && age < 120);
   const takenEmails = [profile.email.trim().toLowerCase(), ...family.map((f) => f.email.trim().toLowerCase())];
   const takenPhones = [digitsOnly(profile.phone), ...family.map((f) => digitsOnly(f.phone))];
   const familyProblem = family.length && isMinor
     ? "You must be 18 or older to add family members."
     : family.map((f) => familyDraftValid(f, { requiredFields: form.requiredFields, photoRequired: form.photoRequired || isRequired("photo"), docsSigned: documents.every((d) => !familySigEmpty[`${f.key}:${d.id}`]), takenEmails, takenPhones })).find(Boolean) ?? null;
   const familyOk = !familyProblem;
+  const returningMissing = returning
+    ? [
+        !returning.onFile.name && "your name",
+        !returning.onFile.email && "your email",
+        !returning.onFile.address && "your address",
+        !returning.onFile.dob && "your birthdate",
+        !returning.onFile.gender && "your sex",
+        !returning.onFile.photo && (isRequired("photo") || form.photoRequired) && "a photo",
+        !returning.onFile.emergencyContact && form.emergencyContactMode === "required" && "an emergency contact",
+        docsToSign.length > 0 && "a signature on the waiver",
+      ].filter((v): v is string => Boolean(v))
+    : [];
   const profileValid =
-    !!profile.firstName.trim() && !!profile.lastName.trim() && emailOk && phoneVerified &&
-    !!profile.dob && age !== null && age >= 0 && age < 120 && !!profile.gender &&
+    nameOk && (!!onFile?.email || emailOk) && phoneVerified && !hasMembership && !lookingUp &&
+    dobOk && (!!onFile?.gender || !!profile.gender) &&
     addressOk && photoOk && docsOk && ecOk && familyOk && smsConsent &&
     customFields.every((f) => !f.required || Boolean(custom[f.id]));
 
@@ -352,6 +414,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
       setPhoneState({ status: "idle" });
       setOtpCode("");
     }
+    setReturning(null);
+    setHasMembership(false);
     setPhoneError(null);
   }
 
@@ -384,6 +448,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
       const json = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(json.error ?? "Invalid code");
       setPhoneState({ status: "verified", phone: json.phone, token: json.phoneToken });
+      void lookUpReturning(json.phone, json.phoneToken);
     } catch (e) {
       setPhoneState(prev);
       setPhoneError(e instanceof Error ? e.message : "Invalid code");
@@ -426,12 +491,12 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   }
 
   function collectSignatures() {
-    const signatures = documents.map((d) => {
+    const signatures = docsToSign.map((d) => {
       const pad = sigRefs.current[d.id];
       const svg = pad?.toSvgDataUrl() ?? pad?.toDataUrl() ?? null;
       return { documentId: d.id, signatureSvg: svg };
     });
-    const guardian = isMinor ? { name: guardianName.trim(), signatureSvg: guardianRef.current?.toSvgDataUrl() ?? guardianRef.current?.toDataUrl() ?? null } : null;
+    const guardian = needsGuardian ? { name: guardianName.trim(), signatureSvg: guardianRef.current?.toSvgDataUrl() ?? guardianRef.current?.toDataUrl() ?? null } : null;
     const familyMembers = family.map((f) => ({
       firstName: f.firstName.trim(),
       lastName: f.lastName.trim(),
@@ -464,7 +529,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
     setStep(2);
   }
 
-  async function submit(card?: { sourceId: string; verificationToken: string | null }) {
+  async function submit(card?: { sourceId: string; verificationToken: string | null } | { useCardOnFile: true }) {
     if (!plan || phoneState.status !== "verified") return;
     setSubmitting(true);
     setError(null);
@@ -495,8 +560,9 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
           emailConsent,
           utm,
           referralCode,
-          sourceId: card?.sourceId ?? null,
-          verificationToken: card?.verificationToken ?? null,
+          sourceId: card && "sourceId" in card ? card.sourceId : null,
+          verificationToken: card && "sourceId" in card ? card.verificationToken : null,
+          useCardOnFile: card && "useCardOnFile" in card ? true : undefined,
           // A day pass carries its own guests; on a membership the party's guests ride on the reservation.
           booking: booking ? { ...booking.reservation, guests: isDayPass ? guestCount : booking.guests } : undefined,
         }),
@@ -541,8 +607,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   }
 
   const billingContact = {
-    givenName: profile.firstName,
-    familyName: profile.lastName,
+    givenName: profile.firstName || returning?.firstName || undefined,
+    familyName: profile.lastName || returning?.lastName || undefined,
     email: profile.email,
     phone: phoneState.status === "verified" ? phoneState.phone : profile.phone,
     addressLines: [profile.addressLine1, profile.addressLine2].filter(Boolean),
@@ -554,17 +620,17 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
 
   // Merge fields inside waiver HTML ({{name}} / {name}) filled live from the form
   const mergeVars = useMemo(() => {
-    const fullName = `${profile.firstName} ${profile.lastName}`.trim();
+    const fullName = (returning?.onFile.name ? `${returning.firstName} ${returning.lastName}` : `${profile.firstName} ${profile.lastName}`).trim();
     const today = new Date().toLocaleDateString();
     return {
-      firstName: profile.firstName, lastName: profile.lastName, fullName, memberName: fullName, name: fullName,
+      firstName: returning?.onFile.name ? returning.firstName : profile.firstName, lastName: returning?.onFile.name ? returning.lastName : profile.lastName, fullName, memberName: fullName, name: fullName,
       email: profile.email, phone: profile.phone, dob: profile.dob ? new Date(profile.dob + "T00:00:00").toLocaleDateString() : "",
       address: [profile.addressLine1, profile.city, profile.state, profile.zip].filter(Boolean).join(", "),
       guardianName, locationName: form.location?.name ?? "Tee24", businessName: form.location?.name ?? "Tee24",
       contactName: ec.name, contactPhone: ec.phone, contactRelation: ec.relationship,
       date: today, today,
     } as Record<string, string>;
-  }, [profile, guardianName, ec, form.location?.name]);
+  }, [profile, guardianName, ec, form.location?.name, returning]);
   function renderDoc(d: SignupDocument) {
     const vars: Record<string, string> = { ...mergeVars, documentName: d.name };
     return d.bodyHtml
@@ -861,17 +927,6 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
         {step === 2 && (
           <div className="space-y-4">
             <Card>
-              <CardHeader title="About you" />
-              <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Input label="First name" required autoComplete="given-name" value={profile.firstName} onChange={(e) => set("firstName", e.target.value)} />
-                <Input label="Last name" required autoComplete="family-name" value={profile.lastName} onChange={(e) => set("lastName", e.target.value)} />
-                <div className="sm:col-span-2">
-                  <Input label="Email" type="email" required autoComplete="email" inputMode="email" value={profile.email} onChange={(e) => set("email", e.target.value)} error={profile.email && !emailOk ? "Enter a valid email address" : undefined} />
-                </div>
-              </div>
-            </Card>
-
-            <Card>
               <CardHeader title="Mobile number" subtitle="We'll text you a 6-digit code. Your mobile number is how you'll sign in and book bays — no password needed." />
               <div className="mt-4 space-y-3">
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
@@ -934,6 +989,46 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
               </div>
             </Card>
 
+            {lookingUp && <p className="px-1 text-apple-sm text-apple-text-secondary">Checking your details…</p>}
+            {hasMembership && (
+              <div className="rounded-apple border border-apple-orange/40 bg-apple-orange/5 p-4 text-apple-sm text-apple-text">
+                <p className="font-medium">This number already has a membership{form.location ? ` at ${form.location.name}` : ""}.</p>
+                <p className="mt-1 text-apple-text-secondary">Sign in to your account to book a bay or change your membership. No need to sign up again.</p>
+                <a href="/portal" className="mt-2 inline-block font-medium text-apple-blue hover:underline">Sign in to your account</a>
+              </div>
+            )}
+            <div className={lookingUp || hasMembership ? "hidden" : "space-y-4"}>
+            {returning && (
+              <div className="rounded-apple border border-apple-green/40 bg-apple-green/5 p-4 text-apple-sm text-apple-text">
+                <p className="font-medium">Welcome back{returning.firstName ? `, ${returning.firstName}` : ""}!</p>
+                <p className="mt-1 text-apple-text-secondary">
+                  {returningMissing.length === 0
+                    ? "We still have your details on file, so there's nothing to fill in again."
+                    : `We still have most of your details on file. We just need ${returningMissing.join(", ").replace(/, ([^,]*)$/, " and $1")}.`}
+                </p>
+              </div>
+            )}
+
+            {!(onFile?.name && onFile?.email) && (
+              <Card>
+                <CardHeader title="About you" />
+                <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  {!onFile?.name && (
+                    <>
+                      <Input label="First name" required autoComplete="given-name" value={profile.firstName} onChange={(e) => set("firstName", e.target.value)} />
+                      <Input label="Last name" required autoComplete="family-name" value={profile.lastName} onChange={(e) => set("lastName", e.target.value)} />
+                    </>
+                  )}
+                  {!onFile?.email && (
+                    <div className="sm:col-span-2">
+                      <Input label="Email" type="email" required autoComplete="email" inputMode="email" value={profile.email} onChange={(e) => set("email", e.target.value)} error={profile.email && !emailOk ? "Enter a valid email address" : undefined} />
+                    </div>
+                  )}
+                </div>
+              </Card>
+            )}
+
+            {!onFile?.address && (
             <Card>
               <CardHeader title="Home address" />
               <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -953,25 +1048,30 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                 </div>
               </div>
             </Card>
+            )}
 
+            {(!onFile?.dob || !onFile?.gender || customFields.length > 0) && (
             <Card>
-              <CardHeader title="Birthdate & sex" />
+              <CardHeader title={onFile?.dob && onFile?.gender ? "A few more details" : onFile?.dob ? "Sex" : onFile?.gender ? "Birthdate" : "Birthdate & sex"} />
               <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Input label="Date of birth" type="date" required autoComplete="bday" max={new Date().toISOString().slice(0, 10)} value={profile.dob} onChange={(e) => set("dob", e.target.value)} hint={isMinor ? "Under 18 — a parent or guardian will need to sign the waiver below." : undefined} />
-                <Select label="Sex" required value={profile.gender} onChange={(e) => set("gender", e.target.value)}>
-                  <option value="">Select…</option>
-                  <option value="MALE">Male</option>
-                  <option value="FEMALE">Female</option>
-                  <option value="OTHER">Other</option>
-                  <option value="UNSPECIFIED">Prefer not to say</option>
-                </Select>
+                {!onFile?.dob && <Input label="Date of birth" type="date" required autoComplete="bday" max={new Date().toISOString().slice(0, 10)} value={profile.dob} onChange={(e) => set("dob", e.target.value)} hint={isMinor ? "Under 18 — a parent or guardian will need to sign the waiver below." : undefined} />}
+                {!onFile?.gender && (
+                  <Select label="Sex" required value={profile.gender} onChange={(e) => set("gender", e.target.value)}>
+                    <option value="">Select…</option>
+                    <option value="MALE">Male</option>
+                    <option value="FEMALE">Female</option>
+                    <option value="OTHER">Other</option>
+                    <option value="UNSPECIFIED">Prefer not to say</option>
+                  </Select>
+                )}
                 {customFields.map((f) => (
                   <CustomFieldInput key={f.id} field={f} value={custom[f.id] ?? ""} onChange={(v) => setCustom((c) => ({ ...c, [f.id]: v }))} />
                 ))}
               </div>
             </Card>
+            )}
 
-            {form.emergencyContactMode !== "hidden" && (
+            {form.emergencyContactMode !== "hidden" && !onFile?.emergencyContact && (
               <Card>
                 <CardHeader title={`Emergency contact${form.emergencyContactMode === "optional" ? " (optional)" : ""}`} subtitle="Who should we call in an emergency?" />
                 <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -982,6 +1082,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
               </Card>
             )}
 
+            {!onFile?.photo && (
             <Card>
               <CardHeader title="Profile photo" subtitle={`A clear photo of your face${photoOk && !photo ? " (optional)" : ""} — it's shown to staff when you check in.`} />
               <div className="mt-4 flex flex-col items-start gap-4 sm:flex-row sm:items-center">
@@ -1006,14 +1107,15 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                 </div>
               </div>
             </Card>
+            )}
 
-            {documents.length > 0 && (
+            {docsToSign.length > 0 && (
               <Card>
-                <CardHeader title={documents.length === 1 ? documents[0]!.name : "Waivers & agreements"} subtitle="Please read and sign below." />
+                <CardHeader title={docsToSign.length === 1 ? docsToSign[0]!.name : "Waivers & agreements"} subtitle="Please read and sign below." />
                 <div className="mt-4 space-y-6">
-                  {documents.map((d) => (
+                  {docsToSign.map((d) => (
                     <div key={d.id}>
-                      {documents.length > 1 && <h3 className="mb-2 font-medium text-apple-text">{d.name}</h3>}
+                      {docsToSign.length > 1 && <h3 className="mb-2 font-medium text-apple-text">{d.name}</h3>}
                       {d.description && <p className="mb-2 text-apple-xs text-apple-text-tertiary">{d.description}</p>}
                       <div
                         className="prose prose-sm max-h-72 max-w-none overflow-y-auto rounded-apple border border-apple-border bg-white px-4 py-3 text-apple-text [&_h1]:text-apple-lg [&_h2]:text-apple-base [&_p]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5"
@@ -1022,14 +1124,14 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                       <div className="mt-3">
                         <SignaturePad
                           ref={(h) => { sigRefs.current[d.id] = h; }}
-                          label={`${profile.firstName || "Member"} — sign here`}
+                          label={`${profile.firstName || returning?.firstName || "Member"} — sign here`}
                           onChange={(empty) => setSigEmpty((s) => ({ ...s, [d.id]: empty }))}
                         />
                       </div>
                     </div>
                   ))}
 
-                  {isMinor && (
+                  {needsGuardian && (
                     <div className="rounded-apple border border-apple-orange/40 bg-apple-orange/5 p-4">
                       <h3 className="font-medium text-apple-text">Parent / guardian signature</h3>
                       <p className="mt-1 text-apple-xs text-apple-text-secondary">Because the member is under 18, a parent or legal guardian must also sign.</p>
@@ -1042,7 +1144,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
 
                   <label className="flex items-start gap-2 text-apple-sm">
                     <input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} className="mt-0.5 h-4 w-4 rounded accent-apple-blue" />
-                    <span className="text-apple-text">I have read and agree to the {documents.length === 1 ? documents[0]!.name.toLowerCase() : "agreements above"}, and my signature above is my electronic signature.</span>
+                    <span className="text-apple-text">I have read and agree to the {docsToSign.length === 1 ? docsToSign[0]!.name.toLowerCase() : "agreements above"}, and my signature above is my electronic signature.</span>
                   </label>
                 </div>
               </Card>
@@ -1068,7 +1170,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                     priceCents={familyEachCents}
                     currency={currency}
                     cadence={perLabel}
-                    holderName={`${profile.firstName} ${profile.lastName}`.trim()}
+                    holderName={`${profile.firstName} ${profile.lastName}`.trim() || `${returning?.firstName ?? ""} ${returning?.lastName ?? ""}`.trim()}
                     locationName={form.location?.name ?? "Tee24"}
                     sigRef={(docId, h) => { familySigRefs.current[`${f.key}:${docId}`] = h; }}
                     onSigChange={(docId, empty) => setFamilySigEmpty((st) => ({ ...st, [`${f.key}:${docId}`]: empty }))}
@@ -1079,6 +1181,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                 )}
               </div>
             )}
+
+            </div>
 
             <Card>
               <div className="space-y-2 text-apple-sm">
@@ -1103,7 +1207,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
               </div>
               {!profileValid && (
                 <p className="mt-2 text-right text-apple-xs text-apple-text-tertiary">
-                  {!phoneVerified ? "Verify your mobile number to continue." : !docsOk ? "Sign the waiver to continue." : !smsConsent ? "Agree to text notifications to continue." : familyProblem ? `Family: ${familyProblem}.` : "Complete the required fields to continue."}
+                  {!phoneVerified ? "Verify your mobile number to continue." : hasMembership ? "This number already has a membership. Sign in to your account instead." : !docsOk ? "Sign the waiver to continue." : !smsConsent ? "Agree to text notifications to continue." : familyProblem ? `Family: ${familyProblem}.` : "Complete the required fields to continue."}
                 </p>
               )}
             </Card>
@@ -1130,9 +1234,9 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                 <div className="my-2 border-t border-apple-divider" />
                 <Row label="Due today" value={<span className="text-apple-lg font-semibold text-apple-text"><Money cents={totals.total} currency={currency} /></span>} />
                 <div className="my-2 border-t border-apple-divider" />
-                <Row label="Name" value={`${profile.firstName} ${profile.lastName}`} />
+                <Row label="Name" value={onFile?.name ? `${returning!.firstName} ${returning!.lastName}`.trim() : `${profile.firstName} ${profile.lastName}`} />
                 <Row label="Mobile" value={profile.phone} />
-                <Row label="Email" value={profile.email} />
+                <Row label="Email" value={onFile?.email ? returning!.emailHint ?? "On file" : profile.email} />
                 {referralCode && <Row label="Referred by" value={<span className="font-mono text-apple-xs">{referralCode}</span>} />}
               </dl>
               <div className="mt-3 text-right">
@@ -1159,8 +1263,35 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                   <CardForm square={square} intent="CHARGE" amountCents={totals.total} currency={currency} billingContact={billingContact} onToken={retryPayment} buttonLabel={<>Pay <Money cents={totals.total} currency={currency} /></>} />
                   {!booking && <Button variant="link" onClick={() => (window.location.href = declined.redirectUrl ?? "/portal")}>Skip for now</Button>}
                 </div>
+              ) : totals.total > 0 && square.configured && returning?.card && payWithSavedCard ? (
+                <div className="mt-4 space-y-3">
+                  <div className="flex items-center gap-3 rounded-apple-sm border border-apple-border bg-apple-fill-secondary p-4">
+                    <CreditCard className="h-5 w-5 shrink-0 text-apple-text-secondary" />
+                    <div className="min-w-0 text-apple-sm">
+                      <p className="font-medium text-apple-text">{returning.card.brand ? brandLabel(returning.card.brand) : "Card"} ending in {returning.card.last4 ?? "••••"}</p>
+                      <p className="text-apple-xs text-apple-text-tertiary">The card we have on file for you.</p>
+                    </div>
+                  </div>
+                  {plan.productType === "RECURRING" && (
+                    <p className="text-apple-xs text-apple-text-tertiary">
+                      This card is charged <Money cents={totals.recurringDue} currency={currency} />{totals.recurringExtras ? ` (including ${totals.recurringExtras})` : ""} every {plan.billingCadence.toLowerCase().replace("ly", "")} until you cancel{family.length ? " — that covers you and your family members" : ""}.{maxCommitment ? ` ${maxCommitment}-month minimum applies.` : ""}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button onClick={() => submit({ useCardOnFile: true }).catch(() => {})} loading={submitting}>
+                      Pay <Money cents={totals.total} currency={currency} /> &amp; {booking ? "reserve" : "join"}
+                    </Button>
+                    <Button variant="link" onClick={() => { setError(null); setPayWithSavedCard(false); }} disabled={submitting}>Use a different card</Button>
+                  </div>
+                  {error && <p className="text-apple-sm text-apple-red">{error}</p>}
+                </div>
               ) : totals.total > 0 && square.configured ? (
                 <div className="mt-4">
+                  {returning?.card && (
+                    <p className="mb-3 text-apple-sm">
+                      <Button variant="link" onClick={() => { setError(null); setPayWithSavedCard(true); }} disabled={submitting}>Use the card on file ending in {returning.card.last4 ?? "••••"}</Button>
+                    </p>
+                  )}
                   <CardForm
                     square={square}
                     intent="CHARGE"
@@ -1173,7 +1304,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                   >
                     {plan.productType === "RECURRING" && (
                       <p className="text-apple-xs text-apple-text-tertiary">
-                        Your card is saved securely with Square and charged <Money cents={totals.recurring} currency={currency} /> every {plan.billingCadence.toLowerCase().replace("ly", "")} until you cancel{family.length ? " — that covers you and your family members" : ""}.{maxCommitment ? ` ${maxCommitment}-month minimum applies.` : ""}
+                        Your card is saved securely with Square and charged <Money cents={totals.recurringDue} currency={currency} />{totals.recurringExtras ? ` (including ${totals.recurringExtras})` : ""} every {plan.billingCadence.toLowerCase().replace("ly", "")} until you cancel{family.length ? " — that covers you and your family members" : ""}.{maxCommitment ? ` ${maxCommitment}-month minimum applies.` : ""}
                       </p>
                     )}
                   </CardForm>

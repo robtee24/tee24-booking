@@ -179,7 +179,7 @@ export function SwitchMembership({ options, canRequest, pendingPlanId }: { optio
                       {o.mode === "request"
                         ? "A team member will make this change for you."
                         : o.kind === "upgrade"
-                          ? `Starts today. ${dollars(o.dueTodayCents)} due today for the rest of this period${o.periodDiscountLabel ? `, with your ${o.periodDiscountLabel} applied` : ""}.`
+                          ? `Starts today. ${dollars(o.dueTodayCents)} due today for the rest of this period${o.periodDiscountLabel ? `, with your ${o.periodDiscountLabel} applied` : ""}${o.taxCents > 0 ? `${o.periodDiscountLabel ? " and" : ","} tax included` : ""}.`
                           : `Starts ${shortDate(o.effectiveAt)}, your next renewal date. Nothing due today.`}
                       {pendingPlanId === o.planId && o.kind === "downgrade" ? " Already scheduled." : ""}
                     </p>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { computeProrationCents } from "@/services/membership.service";
-import { changeDirection, periodDiscountFrom, withPeriodDiscount } from "@/services/portal-membership.service";
+import { changeDirection, periodDiscountFrom, upgradeTaxCents, withPeriodDiscount } from "@/services/portal-membership.service";
 
 const halfOff = { id: "d_half", type: "PERCENT", value: 50 };
 const military = { id: "d_mil", type: "PERCENT", value: 25 };
@@ -76,5 +76,17 @@ describe("changeDirection", () => {
     expect(changeDirection(0, 4000)).toBe("upgrade");
     expect(changeDirection(0, -4000)).toBe("downgrade");
     expect(changeDirection(0, 0)).toBe("downgrade");
+  });
+});
+
+describe("upgradeTaxCents", () => {
+  it("adds Louisville's 6% to the prorated upgrade charge", () => {
+    expect(upgradeTaxCents(1677, 600)).toBe(101);
+    expect(upgradeTaxCents(3355, 600)).toBe(201);
+  });
+
+  it("adds nothing where the club charges no tax, or when nothing is due", () => {
+    expect(upgradeTaxCents(1677, 0)).toBe(0); // Clarksville
+    expect(upgradeTaxCents(0, 600)).toBe(0);
   });
 });

@@ -132,7 +132,7 @@ export function SignupFormBuilder({ initial, options }: { initial: SignupFormDra
             </Select>
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="flex items-center gap-2 text-apple-sm"><input type="checkbox" checked={d.allowDiscountCode} onChange={(e) => set("allowDiscountCode", e.target.checked)} /> Allow discount codes</label>
-              <label className="flex items-center gap-2 text-apple-sm"><input type="checkbox" checked={d.collectTax} onChange={(e) => set("collectTax", e.target.checked)} /> Collect sales tax</label>
+              <p className="text-apple-sm text-apple-text-secondary">Sales tax is charged automatically at the club&apos;s tax rate.</p>
             </div>
             <Select label="Auto-apply discount" value={d.autoApplyDiscountId} onChange={(e) => set("autoApplyDiscountId", e.target.value)}>
               <option value="">None</option>

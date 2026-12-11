@@ -20,6 +20,7 @@ import { fromZonedTime, formatInTimeZone } from "date-fns-tz";
 import { previewBooking } from "@/services/booking.service";
 import { BAY_PARTY_LIMIT, MEMBER_DURATIONS, createMemberBooking } from "@/services/mobile-booking.service";
 import { keepAlive } from "@/lib/background";
+import { applyOnFile, findReturningMember } from "@/services/signup-returning.service";
 
 const GENDERS = new Set(["MALE", "FEMALE", "OTHER", "UNSPECIFIED"]);
 
@@ -102,6 +103,40 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
+    const prisma = getPrisma();
+    if (!body.formSlug || !body.planId || !body.phone) {
+      return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
+    }
+
+    // The mobile number must have been verified by SMS in this session.
+    const verifiedPhone = await verifyPhoneVerificationToken(body.phoneToken, String(body.phone), SIGNUP_PHONE_AUDIENCE);
+    if (!verifiedPhone) return NextResponse.json({ error: "Please verify your mobile number before continuing." }, { status: 400 });
+
+    const form = await prisma.signupForm.findUnique({
+      where: { slug: String(body.formSlug) },
+      include: { location: true },
+    });
+    // Submissions from /signup-staging may target forms that are not yet published.
+    if (!form || (!form.active && body.staging !== true) || !form.location) {
+      return NextResponse.json({ error: "Form not found or inactive" }, { status: 404 });
+    }
+    const location = form.location;
+    const requiredDocIds = (form.requiredDocumentIds as string[] | null) ?? [];
+
+    // Who does this number belong to? Someone with a membership signs in instead. A past
+    // member or visitor signs up again on their own record, and what we already hold
+    // (name, email, birthdate, address, photo, signed waiver) isn't asked for twice.
+    const lookup = await findReturningMember(location.id, verifiedPhone, requiredDocIds);
+    if (lookup.kind === "current") {
+      return NextResponse.json({ error: "This mobile number already belongs to a member here. Sign in to the member portal instead." }, { status: 409 });
+    }
+    const returning = lookup.kind === "returning" ? lookup : null;
+    if (returning) applyOnFile(body, returning);
+    const cardOnFile = body.useCardOnFile === true ? returning?.card ?? null : null;
+    if (body.useCardOnFile === true && !cardOnFile) {
+      return NextResponse.json({ error: "We couldn't find a card on file for you. Enter a card to continue." }, { status: 400 });
+    }
+
     const {
       formSlug, planId, firstName, lastName, email, phone, phoneToken,
       dob, gender, addressLine1, addressLine2, city, state, zip,
@@ -110,16 +145,12 @@ export async function POST(req: NextRequest) {
       discountCode, sourceId, verificationToken, customFields,
       guestCount: guestCountRaw, promoDiscountId, promoIdDataUrl, promoAcknowledged,
       promoDiscountIds, discountCodes, familyMembers,
-      staging, booking: bookingRaw,
+      booking: bookingRaw,
     } = body;
 
-    if (!formSlug || !planId || !firstName || !lastName || !email || !phone) {
+    if (!formSlug || !planId || !firstName || !lastName || !email || !phone || !phoneToken) {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
-
-    // The mobile number must have been verified by SMS in this session.
-    const verifiedPhone = await verifyPhoneVerificationToken(phoneToken, String(phone), SIGNUP_PHONE_AUDIENCE);
-    if (!verifiedPhone) return NextResponse.json({ error: "Please verify your mobile number before continuing." }, { status: 400 });
 
     if (gender !== undefined && gender !== null && gender !== "" && !GENDERS.has(String(gender))) {
       return NextResponse.json({ error: "Invalid sex value" }, { status: 400 });
@@ -130,26 +161,20 @@ export async function POST(req: NextRequest) {
     const guardianInput = guardian && typeof guardian === "object" && typeof guardian.name === "string" && typeof guardian.signatureSvg === "string" && guardian.name.trim() && guardian.signatureSvg
       ? { name: String(guardian.name).trim().slice(0, 120), signatureSvg: String(guardian.signatureSvg) }
       : null;
-    if (isMinor && !guardianInput) return NextResponse.json({ error: "A parent or guardian must sign for members under 18." }, { status: 400 });
     if (photoDataUrl && typeof photoDataUrl !== "string") return NextResponse.json({ error: "Invalid photo" }, { status: 400 });
-
-    const prisma = getPrisma();
-    const form = await prisma.signupForm.findUnique({
-      where: { slug: formSlug },
-      include: { location: true },
-    });
-    // Submissions from /signup-staging may target forms that are not yet published.
-    if (!form || (!form.active && staging !== true) || !form.location) {
-      return NextResponse.json({ error: "Form not found or inactive" }, { status: 404 });
-    }
-    const location = form.location;
 
     // Required-field overrides configured on the form
     const requiredFields = requiredSignupInputKeys(form.requiredFields, { photoRequired: form.photoRequired });
     const ec = emergencyContact && typeof emergencyContact === "object"
       ? { name: String(emergencyContact.name ?? "").trim().slice(0, 120), phone: String(emergencyContact.phone ?? "").trim().slice(0, 40), relationship: String(emergencyContact.relationship ?? "").trim().slice(0, 60) }
       : null;
-    const provided: Record<string, unknown> = { dob, gender, addressLine1, city, state, zip, photo: photoDataUrl, emergencyContact: ec?.name && ec?.phone ? ec : null };
+    const provided: Record<string, unknown> = {
+      dob,
+      gender: gender || returning?.onFile.gender,
+      addressLine1, city, state, zip,
+      photo: photoDataUrl || returning?.onFile.photo,
+      emergencyContact: (ec?.name && ec?.phone ? ec : null) || returning?.onFile.emergencyContact,
+    };
     const labels: Record<string, string> = { dob: "Date of birth", gender: "Sex", addressLine1: "Address", city: "City", state: "State", zip: "ZIP", photo: "Profile photo", emergencyContact: "Emergency contact" };
     for (const key of requiredFields) {
       if (key in provided && !provided[key]) return NextResponse.json({ error: `${labels[key] ?? key} is required` }, { status: 400 });
@@ -171,28 +196,25 @@ export async function POST(req: NextRequest) {
     const allowed = (form.allowedPlanIds as string[] | null) ?? null;
     if (allowed && allowed.length && !allowed.includes(plan.id)) return NextResponse.json({ error: "Plan not available on this form" }, { status: 400 });
 
-    // Waivers configured on the form must be signed inline.
-    const requiredDocIds = (form.requiredDocumentIds as string[] | null) ?? [];
+    // Waivers configured on the form must be signed inline, unless a returning member's signed copy is already on file.
     const requiredDocs = requiredDocIds.length ? await prisma.document.findMany({ where: { id: { in: requiredDocIds }, active: true } }) : [];
+    const docsToSign = requiredDocs.filter((d) => !returning?.signedDocumentIds.includes(d.id));
     const sigByDoc = new Map<string, string>();
     if (Array.isArray(signatures)) {
       for (const sg of signatures) {
         if (sg && typeof sg.documentId === "string" && typeof sg.signatureSvg === "string" && sg.signatureSvg.startsWith("data:image/")) sigByDoc.set(sg.documentId, sg.signatureSvg);
       }
     }
-    const unsigned = requiredDocs.find((d) => !sigByDoc.has(d.id));
+    const unsigned = docsToSign.find((d) => !sigByDoc.has(d.id));
     if (unsigned) return NextResponse.json({ error: `Please sign the ${unsigned.name} to continue.` }, { status: 400 });
+    if (isMinor && !guardianInput && (!returning || docsToSign.length)) return NextResponse.json({ error: "A parent or guardian must sign for members under 18." }, { status: 400 });
 
     const normalizedEmail = String(email).trim().toLowerCase();
     const existing = await prisma.member.findUnique({ where: { locationId_email: { locationId: location.id, email: normalizedEmail } }, select: { id: true } });
-    if (existing) {
+    if (existing && existing.id !== returning?.member.id) {
       return NextResponse.json({ error: "An account with this email already exists. Sign in to the member portal with your mobile number instead." }, { status: 409 });
     }
     const phoneDigits = verifiedPhone.replace(/\D/g, "").slice(-10);
-    const existingPhone = await prisma.member.findFirst({ where: { locationId: location.id, phone: { contains: phoneDigits }, status: { not: "CANCELLED" } }, select: { id: true } });
-    if (existingPhone) {
-      return NextResponse.json({ error: "This mobile number already belongs to a member here. Sign in to the member portal instead." }, { status: 409 });
-    }
 
     // Location pricing override
     const override = await prisma.membershipPricingOverride.findUnique({ where: { planId_locationId: { planId: plan.id, locationId: location.id } } });
@@ -260,6 +282,14 @@ export async function POST(req: NextRequest) {
           seenDiscountIds.add(v.discount.id);
           applied.push({ discount: v.discount, promo: null });
         }
+      }
+    }
+    // A one-per-member code stays one per member when someone cancels and comes back.
+    if (returning) {
+      for (const { discount: d } of applied) {
+        if (d.perMemberLimit == null) continue;
+        const used = await prisma.discountApplication.count({ where: { discountId: d.id, memberId: returning.member.id } });
+        if (used >= d.perMemberLimit) return NextResponse.json({ error: `You've already used ${d.code}.` }, { status: 400 });
       }
     }
     const discountCents = stackedDiscountCents(applied.map((a) => a.discount), priceCents);
@@ -351,39 +381,68 @@ export async function POST(req: NextRequest) {
       ? await prisma.member.findUnique({ where: { referralCode: String(referralCode) } })
       : null;
 
-    const member = await createMember({
-      organizationId: location.organizationId,
-      locationId: location.id,
-      firstName,
-      lastName,
-      email: normalizedEmail,
-      phone: verifiedPhone,
-      dob: dobDate,
-      status: "PENDING",
-      source: utm?.source ?? "signup_form",
-      optInEmailMarketing: !!emailConsent,
-      optInSmsMarketing: !!smsConsent,
-      membershipType: displayName,
-    });
+    // A returning member keeps their record (history, cards, documents); only blanks are filled in.
+    const member = returning
+      ? await prisma.member.update({
+          where: { id: returning.member.id },
+          data: {
+            firstName: String(firstName).trim(),
+            lastName: String(lastName).trim(),
+            fullName: `${String(firstName).trim()} ${String(lastName).trim()}`.trim(),
+            email: normalizedEmail,
+            dob: dobDate ?? undefined,
+            status: "PENDING",
+            membershipType: displayName,
+            optInEmailMarketing: !!emailConsent,
+            optInSmsMarketing: !!smsConsent,
+          },
+        })
+      : await createMember({
+          organizationId: location.organizationId,
+          locationId: location.id,
+          firstName,
+          lastName,
+          email: normalizedEmail,
+          phone: verifiedPhone,
+          dob: dobDate,
+          status: "PENDING",
+          source: utm?.source ?? "signup_form",
+          optInEmailMarketing: !!emailConsent,
+          optInSmsMarketing: !!smsConsent,
+          membershipType: displayName,
+        });
+    if (returning) {
+      void audit({
+        organizationId: location.organizationId,
+        action: "member.status-change",
+        entityType: "Member",
+        entityId: member.id,
+        before: { status: returning.member.status },
+        after: { status: "PENDING" },
+        metadata: { rejoin: true, signupFormId: form.id, via: "signup_form", onFile: returning.onFile, waiverOnFile: returning.signedDocumentIds.length > 0 },
+      });
+    }
+    // On a returning member's record a blank answer leaves what's there alone.
+    const blank = returning ? undefined : null;
 
     // Set address & referrer link
     await prisma.member.update({
       where: { id: member.id },
       data: {
-        gender: gender ? String(gender) : null,
-        addressLine1: addressLine1 || null,
-        addressLine2: addressLine2 || null,
-        city: city || null,
-        state: state || null,
-        zip: zip || null,
-        referredById: referrer?.id ?? null,
+        gender: gender ? String(gender) : blank,
+        addressLine1: addressLine1 || blank,
+        addressLine2: addressLine2 || blank,
+        city: city || blank,
+        state: state || blank,
+        zip: zip || blank,
+        referredById: returning ? undefined : referrer?.id ?? null,
         smsConsentSource: smsConsent ? "signup_form" : undefined,
         smsConsentAt: smsConsent ? new Date() : undefined,
         guardianName: guardianInput?.name ?? undefined,
       },
     });
 
-    if (ec?.name) {
+    if (ec?.name && !returning?.onFile.emergencyContact) {
       await prisma.emergencyContact.create({ data: { memberId: member.id, name: ec.name, phone: ec.phone || null, relationship: ec.relationship || null, isEmergency: true, isPrimary: true } }).catch((e) => console.warn("[signup] emergency contact failed", e));
     }
 
@@ -407,7 +466,7 @@ export async function POST(req: NextRequest) {
     // Waivers: assign + sign in one go (signatures were collected on the form)
     const ip = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? null;
     const ua = req.headers.get("user-agent");
-    for (const d of requiredDocs) {
+    for (const d of docsToSign) {
       const assignment = await prisma.documentAssignment.create({
         data: { documentId: d.id, memberId: member.id, versionAtAssign: d.version, signingToken: crypto.randomUUID(), status: "SENT" },
       });
@@ -489,7 +548,7 @@ export async function POST(req: NextRequest) {
 
     // First invoice: first period + signup fee (− discount, + tax, + surcharge when paying by card)
     const squareReady = await isSquareConfigured(location.id);
-    const payingByCard = squareReady && Boolean(sourceId);
+    const payingByCard = squareReady && (Boolean(sourceId) || Boolean(cardOnFile));
     const lines = [{ description: oneOffPaidThrough ? plan.name : `${plan.name} — first ${plan.billingCadence === "YEARLY" ? "year" : plan.billingCadence === "WEEKLY" ? "week" : "month"}`, unitCents: basePriceCents }];
     if (guestCents > 0) lines.push({ description: `Guest add-on — ${guestLineLabel(guestCount, plan.productType)}`, unitCents: guestCents });
     for (const fc of familyCreated) lines.push({ description: fc.lineLabel, unitCents: fc.priceCents });
@@ -503,7 +562,8 @@ export async function POST(req: NextRequest) {
       dueDate: periodStart,
       scheduledFor: periodStart,
       discountCents,
-      taxRateBps: form.collectTax ? location.taxRateBps : 0,
+      // The club's sales tax applies to every first purchase (Louisville 6%); it isn't a per-form choice.
+      taxRateBps: location.taxRateBps,
       surchargeBps: location.cardSurchargeBps,
       applySurcharge: payingByCard,
       lines,
@@ -548,7 +608,7 @@ export async function POST(req: NextRequest) {
     }
 
     // Referral attribution (reward kind/amount is configured via REFERRAL_REWARD_CENTS; 0 = attribution only)
-    if (referrer && referrer.id !== member.id) {
+    if (referrer && referrer.id !== member.id && !returning) {
       const earnedCents = Math.max(0, Math.floor(Number(process.env.REFERRAL_REWARD_CENTS ?? 0)) || 0);
       await recordReferral({ referrerId: referrer.id, referredMemberId: member.id, signupFormId: form.id, earnedCents, earnedKind: "CREDIT", discountAppliedId }).catch((e) => console.warn("[signup] recordReferral failed", e));
     }
@@ -559,7 +619,7 @@ export async function POST(req: NextRequest) {
       entityType: "MembershipSubscription",
       entityId: sub.id,
       after: { memberId: member.id, planId: plan.id, status: "PENDING", invoiceId: invoice.id },
-      metadata: { signupFormId: form.id, utm, referralCode, discountCodes: applied.map((a) => a.discount.code), promoDiscountIds: promos.map((p) => p.id), guestCount, familyMemberIds: familyCreated.map((f) => f.member.id), commitmentMonths, payingByCard },
+      metadata: { signupFormId: form.id, utm, referralCode, discountCodes: applied.map((a) => a.discount.code), promoDiscountIds: promos.map((p) => p.id), guestCount, familyMemberIds: familyCreated.map((f) => f.member.id), commitmentMonths, payingByCard, returningMember: Boolean(returning), cardOnFile: Boolean(cardOnFile) },
     });
 
     await emitMemberEvent("member.signup", {
@@ -593,7 +653,8 @@ export async function POST(req: NextRequest) {
     // Payment step
     if (payingByCard) {
       try {
-        const pm = await vaultCard({ memberId: member.id, sourceId: String(sourceId), verificationToken: verificationToken ?? null, setDefault: true, source: "signup" });
+        // A returning member may pay with the card we already hold instead of entering one.
+        const pm = cardOnFile ?? (await vaultCard({ memberId: member.id, sourceId: String(sourceId), verificationToken: verificationToken ?? null, setDefault: true, source: "signup" }));
         if (invoice.totalCents > 0) await runCharge({ invoiceId: invoice.id, paymentMethodId: pm.id, note: `Signup — ${displayName}` });
         else {
           const { onInvoicePaid } = await import("@/services/billing.service");

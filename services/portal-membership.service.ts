@@ -56,8 +56,10 @@ export type ChangePreview = {
   target: { planId: string; planName: string; displayName: string; guestCount: number; netPriceCents: number; billingCadence: string };
   kind: "upgrade" | "downgrade" | "none";
   deltaPerPeriodCents: number;
-  /** Upgrade only: prorated amount charged today (after any discount on the current period). */
+  /** Upgrade only: the total charged today: the prorated amount (after any discount on the current period) plus sales tax. */
   dueTodayCents: number;
+  /** Upgrade only: sales tax included in `dueTodayCents`, where the club charges it (Louisville). */
+  taxCents: number;
   /** Upgrade only: the current period's discount (e.g. half off the first month), which the upgrade gets too. */
   periodDiscount: { label: string; savedCents: number; fullCents: number } | null;
   proration: { remainingDays: number; totalDays: number; periodEnd: string | null } | null;
@@ -78,8 +80,9 @@ export type SwitchOption = {
   billingCadence: string;
   kind: "upgrade" | "downgrade" | "none";
   mode: "self-service" | "request";
-  /** Upgrade: charged today (prorated, with any discount on the current period). */
+  /** Upgrade: charged today (prorated, with any discount on the current period, plus sales tax). */
   dueTodayCents: number;
+  taxCents: number;
   periodDiscountLabel: string | null;
   /** Downgrade: the renewal date it starts on. */
   effectiveAt: string | null;
@@ -326,6 +329,11 @@ export function changeDirection(netDeltaCents: number, regularDeltaCents: number
   return regularDeltaCents > 0 ? "upgrade" : "downgrade";
 }
 
+/** Sales tax on an upgrade's prorated charge: the same rounding the invoice uses. */
+export function upgradeTaxCents(proratedCents: number, taxRateBps: number): number {
+  return proratedCents > 0 && taxRateBps > 0 ? Math.round((proratedCents * taxRateBps) / 10_000) : 0;
+}
+
 export async function previewChange(
   memberId: string,
   input: { planId?: string | null; guestCount: number },
@@ -384,6 +392,13 @@ export async function previewChange(
       }
     }
   }
+  // Sales tax where the club charges it (Louisville). No card fee is added to an upgrade.
+  let taxCents = 0;
+  if (dueTodayCents > 0) {
+    const loc = await prisma.location.findUnique({ where: { id: sub.locationId }, select: { taxRateBps: true } });
+    taxCents = upgradeTaxCents(dueTodayCents, loc?.taxRateBps ?? 0);
+    dueTodayCents += taxCents;
+  }
   const effectiveAt = kind === "upgrade" ? now.toISOString() : kind === "downgrade" ? (sub.nextInvoiceDate ?? sub.paidThroughDate)?.toISOString() ?? null : null;
   const hasCard = await hasCardOnFile(memberId);
   const pendingPlan = sub.pendingPlanId ? await prisma.membershipPlan.findUnique({ where: { id: sub.pendingPlanId } }) : null;
@@ -397,6 +412,7 @@ export async function previewChange(
     kind,
     deltaPerPeriodCents: delta,
     dueTodayCents,
+    taxCents,
     periodDiscount,
     proration,
     effectiveAt,
@@ -431,6 +447,7 @@ export async function listSwitchOptions(memberId: string, now = new Date()): Pro
         kind: preview.kind,
         mode: preview.mode,
         dueTodayCents: preview.dueTodayCents,
+        taxCents: preview.taxCents,
         periodDiscountLabel: preview.periodDiscount?.label ?? null,
         effectiveAt: preview.kind === "downgrade" ? preview.effectiveAt : null,
       };
@@ -536,6 +553,7 @@ export async function applyChange(
   let charged = 0;
   if (preview.dueTodayCents > 0) {
     if (!preview.hasCard) throw new PortalError("Add a card to your account first, then try again.", 402);
+    const upgradeLocation = await prisma.location.findUnique({ where: { id: sub.locationId }, select: { taxRateBps: true } });
     const inv = await createInvoice(
       {
         organizationId: member.organizationId,
@@ -545,8 +563,10 @@ export async function applyChange(
         description: `Upgrade to ${displayName} — prorated for the rest of your current period`,
         dueDate: now,
         // A discount on the current period (e.g. half off the first month) carries over to the upgrade.
-        lines: [{ description: `Prorated upgrade: ${preview.current.displayName} → ${displayName} (${preview.proration?.remainingDays ?? 0} of ${preview.proration?.totalDays ?? 0} days)`, unitCents: preview.periodDiscount?.fullCents ?? preview.dueTodayCents }],
+        lines: [{ description: `Prorated upgrade: ${preview.current.displayName} → ${displayName} (${preview.proration?.remainingDays ?? 0} of ${preview.proration?.totalDays ?? 0} days)`, unitCents: preview.periodDiscount?.fullCents ?? preview.dueTodayCents - preview.taxCents }],
         discountCents: preview.periodDiscount?.savedCents,
+        // Sales tax as on every other membership charge at this club; no card fee on an upgrade.
+        taxRateBps: upgradeLocation?.taxRateBps ?? 0,
         adminNotes: `${opts?.force ? "Upgrade applied by a team member." : "Self-service upgrade from the clubhouse portal."}${preview.periodDiscount ? ` This period's discount (${preview.periodDiscount.label}) applied to the upgrade.` : ""}`,
       },
       undefined,

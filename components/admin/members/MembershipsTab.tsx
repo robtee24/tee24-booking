@@ -387,6 +387,7 @@ function ExtendModal({ sub, busy, onClose, onSubmit }: { sub: Sub; busy: boolean
 type Preview = {
   kind: "upgrade" | "downgrade" | "none";
   dueTodayCents: number;
+  taxCents?: number;
   effectiveAt: string | null;
   current: { displayName: string; netPriceCents: number; billingCadence: string };
   target: { displayName: string; netPriceCents: number; guestCount: number; billingCadence: string };
@@ -429,8 +430,8 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
           <div className="rounded-apple bg-apple-fill-secondary p-3 text-apple-sm space-y-1">
             <div className="flex justify-between"><span className="text-apple-text-secondary">Now</span><span>{preview.current.displayName} · <Money cents={preview.current.netPriceCents} /> / {preview.current.billingCadence.toLowerCase()}</span></div>
             <div className="flex justify-between"><span className="text-apple-text-secondary">New</span><span className="font-medium text-apple-text">{preview.target.displayName} · <Money cents={preview.target.netPriceCents} /> / {preview.target.billingCadence.toLowerCase()}</span></div>
-            {preview.kind === "upgrade" && <div className="flex justify-between"><span className="text-apple-text-secondary">Due today</span><span className="font-medium"><Money cents={preview.dueTodayCents} /> prorated{preview.proration ? ` (${preview.proration.remainingDays} of ${preview.proration.totalDays} days left)` : ""}</span></div>}
-            {preview.kind === "upgrade" && preview.periodDiscount && <p className="text-apple-xs text-apple-green">This period&apos;s discount ({preview.periodDiscount.label}) applies to the upgrade: <Money cents={preview.periodDiscount.fullCents} /> becomes <Money cents={preview.dueTodayCents} />.</p>}
+            {preview.kind === "upgrade" && <div className="flex justify-between"><span className="text-apple-text-secondary">Due today</span><span className="font-medium"><Money cents={preview.dueTodayCents} /> prorated{preview.proration ? ` (${preview.proration.remainingDays} of ${preview.proration.totalDays} days left)` : ""}{preview.taxCents ? `, incl. $${(preview.taxCents / 100).toFixed(2)} tax` : ""}</span></div>}
+            {preview.kind === "upgrade" && preview.periodDiscount && <p className="text-apple-xs text-apple-green">This period&apos;s discount ({preview.periodDiscount.label}) applies to the upgrade: <Money cents={preview.periodDiscount.fullCents} /> becomes <Money cents={preview.dueTodayCents - (preview.taxCents ?? 0)} />{preview.taxCents ? " before tax" : ""}.</p>}
             {preview.kind === "downgrade" && <p className="text-apple-xs text-apple-text-secondary">Starts {preview.effectiveAt ? fmtDate(preview.effectiveAt) : "at the next renewal"}. Nothing is charged today.</p>}
             {preview.kind === "none" && <p className="text-apple-xs text-apple-text-tertiary">That&apos;s already their current plan.</p>}
             {preview.requiresCard && !preview.hasCard && <p className="text-apple-xs text-apple-orange">No card on file — add one on the Payments tab first.</p>}

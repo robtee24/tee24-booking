@@ -219,10 +219,11 @@ export function ChangePlanModal({ open, onClose, initial, focus }: Props) {
                       <span className="font-semibold text-apple-text">{money(preview.dueTodayCents)}</span>
                       {preview.proration && <span className="text-apple-text-tertiary"> · the difference for the {preview.proration.remainingDays} days left in your period (through {when(preview.proration.periodEnd)})</span>}
                       {!preview.proration && <span className="text-apple-text-tertiary"> · no paid period on file</span>}
+                      {preview.taxCents > 0 && <span className="text-apple-text-tertiary"> · includes {money(preview.taxCents)} sales tax</span>}
                     </Row>
                     {preview.periodDiscount && (
                       <p className="text-apple-green">
-                        Your {preview.periodDiscount.label} for this period applies to the upgrade too: {money(preview.periodDiscount.fullCents)} becomes {money(preview.dueTodayCents)}.
+                        Your {preview.periodDiscount.label} for this period applies to the upgrade too: {money(preview.periodDiscount.fullCents)} becomes {money(preview.dueTodayCents - preview.taxCents)}{preview.taxCents > 0 ? " before tax" : ""}.
                       </p>
                     )}
                     <p className="pt-1 text-apple-text-secondary">Your new plan starts immediately. Starting with your next renewal you&apos;ll be billed {money(preview.target.netPriceCents)}/{cadence(preview.target.billingCadence)}.</p>

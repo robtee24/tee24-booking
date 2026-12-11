@@ -191,7 +191,7 @@ async function loadDayPass(location: BookingLocation): Promise<{ offer: DayPassO
       priceCents: override?.priceCents ?? plan.priceCents,
       guestTiersCents: dayPassGuestTiers(plan).slice(0, maxGuestsFor(plan)),
       maxGuests: maxGuestsFor(plan),
-      taxRateBps: form?.collectTax ? location.taxRateBps : 0,
+      taxRateBps: location.taxRateBps,
       surchargeBps: squareReady ? location.cardSurchargeBps : 0,
     },
   };
