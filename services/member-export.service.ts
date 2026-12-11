@@ -19,8 +19,9 @@ function csvCell(v: unknown): string {
   return s;
 }
 
-export async function exportMembersCsv(q: MemberQuery): Promise<{ csv: string; count: number }> {
-  const lines: string[] = [COLUMNS.join(",")];
+export async function exportMembersCsv(q: MemberQuery, opts: { withLocation?: boolean } = {}): Promise<{ csv: string; count: number }> {
+  // The combined list adds a first column saying which location each person belongs to.
+  const lines: string[] = [(opts.withLocation ? ["location", ...COLUMNS] : COLUMNS).join(",")];
   let page = 1;
   let count = 0;
   for (;;) {
@@ -28,6 +29,7 @@ export async function exportMembersCsv(q: MemberQuery): Promise<{ csv: string; c
     for (const m of res.items) {
       count++;
       lines.push([
+        ...(opts.withLocation ? [m.location.name] : []),
         m.id, m.firstName, m.lastName, m.email, m.phone, m.status,
         m.subscription ? [m.subscription.displayName, m.subscription.promo?.label].filter(Boolean).join(" · ") : (m.membershipType ?? ""), m.subscription?.status ?? "",
         m.subscription?.paidThroughDate ?? "", m.joinDate ?? "", m.dob ?? "", m.gender ?? "",

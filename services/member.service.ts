@@ -45,6 +45,8 @@ export type MemberListFilter = {
 
 export type MemberQuery = {
   locationId: string;
+  /** Search several locations at once (the organization-wide list). When set, it is used instead of locationId. */
+  locationIds?: string[];
   status?: MemberListStatus[]; // omitted = all non-merged
   search?: string;
   tagIds?: string[];
@@ -84,6 +86,8 @@ export type MemberListRow = {
   gender: string | null;
   membershipType: string | null;
   kisiAccessEnabled: boolean;
+  /** The location this person belongs to. */
+  location: { id: string; slug: string; name: string };
   memberTags: Array<{ tag: { id: string; name: string; color: string | null } }>;
   subscription: {
     id: string; status: string; planName: string; paidThroughDate: Date | null; nextInvoiceDate: Date | null;
@@ -128,7 +132,8 @@ function dobRangeForAges(minAge?: number, maxAge?: number): { gte?: Date; lte?: 
 
 export async function buildMemberWhere(q: MemberQuery, opts: { ignoreStatus?: boolean } = {}): Promise<Prisma.MemberWhereInput> {
   const prisma = getPrisma();
-  const and: Prisma.MemberWhereInput[] = [{ locationId: q.locationId }, { status: { not: "MERGED" } }];
+  const locationIds = q.locationIds ?? [q.locationId];
+  const and: Prisma.MemberWhereInput[] = [locationIds.length === 1 ? { locationId: locationIds[0] } : { locationId: { in: locationIds } }, { status: { not: "MERGED" } }];
 
   if (!opts.ignoreStatus && q.status?.length) {
     // ACTIVE means paying members; complimentary accounts are their own bucket.
@@ -177,7 +182,7 @@ export async function buildMemberWhere(q: MemberQuery, opts: { ignoreStatus?: bo
 
   if (q.birthMonth && q.birthMonth >= 1 && q.birthMonth <= 12) {
     const rows = await prisma.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM "Member" WHERE "locationId" = ${q.locationId} AND dob IS NOT NULL AND EXTRACT(MONTH FROM dob) = ${q.birthMonth}`;
+      SELECT id FROM "Member" WHERE "locationId" = ANY(${locationIds}) AND dob IS NOT NULL AND EXTRACT(MONTH FROM dob) = ${q.birthMonth}`;
     and.push({ id: { in: rows.map((r) => r.id) } });
   }
 
@@ -192,7 +197,7 @@ export async function buildMemberWhere(q: MemberQuery, opts: { ignoreStatus?: bo
   if (q.smsOptIn != null) and.push({ optInSmsMarketing: q.smsOptIn });
 
   if (q.missingRequiredDoc) {
-    const loc = await prisma.location.findUnique({ where: { id: q.locationId }, select: { organizationId: true } });
+    const loc = locationIds.length ? await prisma.location.findUnique({ where: { id: locationIds[0] }, select: { organizationId: true } }) : null;
     const docs = await prisma.document.findMany({
       where: { active: true, requiredAtSignup: true, OR: [{ organizationId: loc?.organizationId ?? null }, { organizationId: null }] },
       select: { id: true },
@@ -257,6 +262,7 @@ export async function queryMembers(q: MemberQuery): Promise<{ items: MemberListR
       select: {
         id: true, firstName: true, lastName: true, email: true, phone: true, status: true, photoUrl: true,
         joinDate: true, dob: true, gender: true, membershipType: true, kisiAccessEnabled: true,
+        location: { select: { id: true, slug: true, name: true } },
         memberTags: { select: { tag: { select: { id: true, name: true, color: true } } } },
       },
     }),

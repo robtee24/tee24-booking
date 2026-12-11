@@ -12,6 +12,7 @@ import { Avatar, Checkbox, MONTHS, TagChip, ageFromDob, api, errMsg, fmtDate, re
 type Row = {
   id: string; firstName: string; lastName: string; email: string; phone: string; status: string; photoUrl: string | null; joinDate: string | null; dob: string | null; gender: string | null;
   membershipType: string | null; kisiAccessEnabled: boolean;
+  location: { id: string; slug: string; name: string };
   memberTags: Array<{ tag: { id: string; name: string; color: string | null } }>;
   subscription: {
     id: string; status: string; planName: string; paidThroughDate: string | null; nextInvoiceDate: string | null;
@@ -27,6 +28,9 @@ const isCurrentMember = (m: Row) => m.subscription?.status !== "COMP" && (m.stat
 type ListResponse = { items: Row[]; total: number; page: number; pageSize: number; counts: Record<string, number> };
 type Tag = { id: string; name: string; color: string | null; memberCount?: number };
 type Plan = { id: string; name: string };
+/** Set on the organization-wide list: the locations it covers and which of them this admin may download. */
+export type OrgScope = { locations: Array<{ slug: string; name: string }>; exportSlugs: string[] };
+const shortLocation = (name: string) => name.replace(/^Tee24\s+/i, "");
 
 const STATUS_TABS = [
   { key: "ALL", label: "All" },
@@ -57,7 +61,11 @@ function countActive(f: Filters): number {
   return (Object.keys(f) as (keyof Filters)[]).reduce((n, k) => n + (k === "tagIds" ? (f.tagIds.length ? 1 : 0) : f[k] ? 1 : 0), 0);
 }
 
-export default function MembersListClient({ slug, plans }: { slug: string; plans: Plan[] }) {
+/**
+ * The member list. With `slug` it is one location's list; with `org` it is every location together
+ * (a location picker and column are added, and the bulk actions, which work one location at a time, are left out).
+ */
+export default function MembersListClient({ slug, plans, org }: { slug?: string; plans: Plan[]; org?: OrgScope }) {
   const router = useRouter();
   const sp = useSearchParams();
   const { toast } = useToast();
@@ -65,8 +73,14 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
   // URL is the source of truth for status/search/filters/sort/page so links are shareable.
   const status = (sp.get("status") || "ACTIVE").toUpperCase();
   const search = sp.get("search") || "";
-  const sortBy = sp.get("sortBy") || "name";
-  const sortDir = (sp.get("sortDir") as "asc" | "desc") || "asc";
+  // Newest joiners first unless a column heading has been clicked.
+  const sortBy = sp.get("sortBy") || "joinDate";
+  const sortDir = (sp.get("sortDir") as "asc" | "desc") || (sortBy === "name" || sortBy === "age" ? "asc" : "desc");
+  // Organization-wide list only: the one location picked, if any.
+  const orgLocations = org?.locations ?? [];
+  const pickedLocation = !slug ? orgLocations.find((l) => l.slug === sp.get("location")) ?? null : null;
+  const tagSlug = slug ?? orgLocations[0]?.slug ?? null;
+  const detailHref = (m: Row) => adminRoutes.loc.members.detail(slug ?? m.location.slug, m.id);
   const page = Math.max(1, Number(sp.get("page") || 1));
   const pageSize = [25, 50, 100].includes(Number(sp.get("pageSize"))) ? Number(sp.get("pageSize")) : 25;
   const filters = React.useMemo(() => filtersFromParams(new URLSearchParams(sp.toString())), [sp]);
@@ -105,12 +119,13 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
   }, [searchDraft]);
 
   React.useEffect(() => {
-    api<{ tags: Tag[] }>(`/api/admin/tags?locationSlug=${encodeURIComponent(slug)}`).then((r) => setTags(r.tags ?? [])).catch(() => {});
-  }, [slug]);
+    if (!tagSlug) return;
+    api<{ tags: Tag[] }>(`/api/admin/tags?locationSlug=${encodeURIComponent(tagSlug)}`).then((r) => setTags(r.tags ?? [])).catch(() => {});
+  }, [tagSlug]);
 
   const queryString = React.useMemo(() => {
     const q = new URLSearchParams(sp.toString());
-    q.set("locationSlug", slug);
+    if (slug) q.set("locationSlug", slug);
     if (!q.get("status")) q.set("status", "ACTIVE");
     if (!q.get("pageSize")) q.set("pageSize", String(pageSize));
     if (!q.get("sortBy")) q.set("sortBy", sortBy);
@@ -122,12 +137,12 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
     let cancel = false;
     setLoading(true);
     setError(null);
-    api<ListResponse>(`/api/admin/members?${queryString}`)
+    api<ListResponse>(`${slug ? "/api/admin/members" : "/api/admin/org-members"}?${queryString}`)
       .then((r) => { if (!cancel) { setData(r); setSelected(new Set()); } })
       .catch((e) => { if (!cancel) setError(errMsg(e)); })
       .finally(() => { if (!cancel) setLoading(false); });
     return () => { cancel = true; };
-  }, [queryString]);
+  }, [queryString, slug]);
   React.useEffect(load, [load]);
 
   const counts = data?.counts ?? {};
@@ -135,6 +150,7 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
   const pages = Math.max(1, Math.ceil(total / pageSize));
 
   async function runBulk(action: string, extra: Record<string, unknown>) {
+    if (!slug) return; // bulk changes are made from a location's own list
     setBulkBusy(true);
     try {
       const r = await api<{ affected: number; errors?: string[] }>(`/api/admin/members/bulk`, { method: "POST", json: { locationSlug: slug, memberIds: Array.from(selected), action, ...extra } });
@@ -149,7 +165,10 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
     }
   }
 
-  const exportHref = `/api/admin/members/export?${queryString}`;
+  const exportHref = `${slug ? "/api/admin/members/export" : "/api/admin/org-members/export"}?${queryString}`;
+  // On the combined list the download needs export rights at every location shown.
+  const canExport = !!slug || (pickedLocation ? [pickedLocation] : orgLocations).every((l) => org?.exportSlugs.includes(l.slug));
+  const showLocationColumn = !slug && !pickedLocation && orgLocations.length > 1;
 
   const columns: Column<Row>[] = [
     {
@@ -159,7 +178,7 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
           <Avatar photoUrl={m.photoUrl} first={m.firstName} last={m.lastName} size="sm" />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              <Link href={adminRoutes.loc.members.detail(slug, m.id)} className="font-medium text-apple-text hover:underline" onClick={(e) => e.stopPropagation()}>{m.firstName} {m.lastName}</Link>
+              <Link href={detailHref(m)} className="font-medium text-apple-text hover:underline" onClick={(e) => e.stopPropagation()}>{m.firstName} {m.lastName}</Link>
               {status === "ALL" && <StatusBadge status={m.status} size="sm" />}
               {m.billing.cardIssue && isCurrentMember(m) && (
                 <span title={CARD_HEALTH_HELP[m.billing.cardIssue]}>
@@ -178,6 +197,7 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
         </div>
       ),
     },
+    ...(showLocationColumn ? [{ key: "location", header: "Location", cell: (m: Row) => <span className="whitespace-nowrap text-apple-text-secondary">{shortLocation(m.location.name)}</span> } satisfies Column<Row>] : []),
     {
       key: "membership", header: "Membership",
       cell: (m) => m.subscription ? (
@@ -223,7 +243,7 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
   ];
 
   const selectedIds = Array.from(selected);
-  const composeHref = `${adminRoutes.loc.marketing.compose(slug)}?memberIds=${selectedIds.join(",")}`;
+  const composeHref = slug ? `${adminRoutes.loc.marketing.compose(slug)}?memberIds=${selectedIds.join(",")}` : "";
 
   return (
     <div className="space-y-4">
@@ -252,17 +272,29 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
           <Input prefix={<Search className="h-4 w-4" />} placeholder="Search name, email or phone…" value={searchDraft} onChange={(e) => setSearchDraft(e.target.value)} suffix={searchDraft ? <button type="button" onClick={() => setSearchDraft("")} aria-label="Clear"><X className="h-4 w-4" /></button> : undefined} />
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {!slug && orgLocations.length > 1 && (
+            <div className="w-40 shrink-0">
+              <Select value={pickedLocation?.slug ?? ""} onChange={(e) => setParams({ location: e.target.value || null })} aria-label="Location">
+                <option value="">All locations</option>
+                {orgLocations.map((l) => <option key={l.slug} value={l.slug}>{shortLocation(l.name)}</option>)}
+              </Select>
+            </div>
+          )}
           <Button variant="secondary" iconLeft={<Filter className="h-4 w-4" />} onClick={() => setFiltersOpen(true)}>
             Filters{activeFilterCount > 0 && <span className="ml-1.5 rounded-full bg-apple-blue px-1.5 text-apple-xs text-white">{activeFilterCount}</span>}
           </Button>
-          <a href={exportHref} className="inline-flex h-10 items-center gap-2 rounded-apple-sm border border-apple-border bg-white px-4 text-apple-sm font-medium text-apple-text hover:bg-apple-fill-secondary">
-            <Download className="h-4 w-4" /> Export CSV
-          </a>
-          <Select value={String(pageSize)} onChange={(e) => setParams({ pageSize: e.target.value })} aria-label="Rows per page">
-            <option value="25">25 / page</option>
-            <option value="50">50 / page</option>
-            <option value="100">100 / page</option>
-          </Select>
+          {canExport && (
+            <a href={exportHref} className="inline-flex h-10 items-center gap-2 rounded-apple-sm border border-apple-border bg-white px-4 text-apple-sm font-medium text-apple-text hover:bg-apple-fill-secondary">
+              <Download className="h-4 w-4" /> Export CSV
+            </a>
+          )}
+          <div className="w-32 shrink-0">
+            <Select value={String(pageSize)} onChange={(e) => setParams({ pageSize: e.target.value })} aria-label="Rows per page">
+              <option value="25">25 / page</option>
+              <option value="50">50 / page</option>
+              <option value="100">100 / page</option>
+            </Select>
+          </div>
         </div>
       </div>
 
@@ -287,7 +319,7 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
       )}
 
       {/* Bulk bar */}
-      {selected.size > 0 && (
+      {slug && selected.size > 0 && (
         <div className="sticky top-2 z-10 flex flex-col gap-2 rounded-apple border border-apple-blue/30 bg-apple-blue/5 p-3 sm:flex-row sm:items-center sm:justify-between">
           <span className="text-apple-sm font-medium text-apple-text">{selected.size} selected</span>
           <div className="flex flex-wrap gap-2">
@@ -304,7 +336,7 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
       {error ? (
         <div className="rounded-apple border border-apple-red/30 bg-apple-red/5 p-3 text-apple-sm text-apple-red">{error}</div>
       ) : !loading && total === 0 ? (
-        <EmptyState icon={<Users className="h-5 w-5" />} title={search || activeFilterCount ? "No members match" : "No members yet"} description={search || activeFilterCount ? "Try a different search or clear filters." : "Add your first member to get started."} action={!search && !activeFilterCount ? <Link href={adminRoutes.loc.members.new(slug)}><Button>Add member</Button></Link> : undefined} />
+        <EmptyState icon={<Users className="h-5 w-5" />} title={search || activeFilterCount ? "No members match" : "No members yet"} description={search || activeFilterCount ? "Try a different search or clear filters." : slug ? "Add your first member to get started." : "Nobody in this group yet."} action={slug && !search && !activeFilterCount ? <Link href={adminRoutes.loc.members.new(slug)}><Button>Add member</Button></Link> : undefined} />
       ) : (
         <Card padded={false} className="overflow-hidden">
           <DataTable
@@ -312,13 +344,13 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
             rows={data?.items ?? []}
             rowKey={(m) => m.id}
             loading={loading}
-            selectable
+            selectable={!!slug}
             selectedKeys={selected}
             onSelectionChange={setSelected}
             sortKey={sortBy}
             sortDirection={sortDir}
             onSortChange={(key, dir) => setParams({ sortBy: key, sortDir: dir })}
-            onRowClick={(m) => router.push(adminRoutes.loc.members.detail(slug, m.id))}
+            onRowClick={(m) => router.push(detailHref(m))}
           />
           <div className="flex flex-col gap-2 border-t border-apple-divider px-4 py-3 text-apple-xs text-apple-text-secondary sm:flex-row sm:items-center sm:justify-between">
             <span>{total === 0 ? "" : `${(page - 1) * pageSize + 1}–${Math.min(page * pageSize, total)} of ${total}`}</span>
