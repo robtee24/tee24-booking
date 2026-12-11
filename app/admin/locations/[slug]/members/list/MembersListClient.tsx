@@ -22,8 +22,8 @@ type Row = {
   billing: { nextInvoiceDue: string | null; nextInvoiceCents: number | null; overdueCents: number; overdueCount: number; hasCard: boolean; cardIssue: Exclude<CardHealth, "OK"> | null; cardCoveredBy: string | null };
 };
 
-/** People we expect to bill: a missing card on one of these is a problem, not just a fact. */
-const isCurrentMember = (m: Row) => m.status === "ACTIVE" || m.status === "FROZEN" || m.status === "PENDING" || !!m.subscription;
+/** People we expect to bill: a missing card on one of these is a problem, not just a fact. Free (comp) accounts are never billed. */
+const isCurrentMember = (m: Row) => m.subscription?.status !== "COMP" && (m.status === "ACTIVE" || m.status === "FROZEN" || m.status === "PENDING" || !!m.subscription);
 type ListResponse = { items: Row[]; total: number; page: number; pageSize: number; counts: Record<string, number> };
 type Tag = { id: string; name: string; color: string | null; memberCount?: number };
 type Plan = { id: string; name: string };
@@ -31,6 +31,8 @@ type Plan = { id: string; name: string };
 const STATUS_TABS = [
   { key: "ALL", label: "All" },
   { key: "ACTIVE", label: "Members" },
+  // Free accounts for staff and testers: full access, not counted as members. Hidden when there are none.
+  { key: "COMP", label: "Comp" },
   { key: "PENDING", label: "Pending" },
   { key: "VISITOR", label: "Visitors" },
   { key: "FROZEN", label: "Frozen" },
@@ -227,7 +229,7 @@ export default function MembersListClient({ slug, plans }: { slug: string; plans
     <div className="space-y-4">
       {/* Status tabs */}
       <div className="-mx-1 flex items-center gap-1 overflow-x-auto border-b border-apple-divider px-1">
-        {STATUS_TABS.map((t) => {
+        {STATUS_TABS.filter((t) => t.key !== "COMP" || status === "COMP" || (counts.COMP ?? 0) > 0).map((t) => {
           const active = status === t.key;
           const n = counts[t.key];
           return (

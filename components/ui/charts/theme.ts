@@ -52,6 +52,7 @@ export const STATUS_COLORS: Record<string, string> = {
   REFUNDED: CHART_COLORS.gray,
   SCHEDULED: CHART_COLORS.blue,
   VISITOR: CHART_COLORS.purple,
+  COMP: CHART_COLORS.blue,
 };
 
 export const CHART_AXIS_STYLE = {

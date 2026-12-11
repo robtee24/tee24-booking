@@ -10,6 +10,7 @@ import { LocationRowActions } from "@/components/admin/staff/LocationRowActions"
 import { DateRangeSelect, parseRange, rangeBounds, rangeDates } from "@/components/admin/staff/DateRangeSelect";
 import { getRevenue } from "@/services/revenue.service";
 import { getScheduledThisMonth } from "@/services/dashboard.service";
+import { ACTIVE_MEMBER_WHERE } from "@/lib/comp-members";
 
 export const dynamic = "force-dynamic";
 
@@ -53,7 +54,7 @@ export default async function FranchisePage({ searchParams }: { searchParams: Pr
   const perLocation = await Promise.all(
     locations.map(async (loc) => {
       const [active, visitor, frozen, newMembers, visitsToday, churnAtRisk, leads30d] = await Promise.all([
-        prisma.member.count({ where: { locationId: loc.id, status: "ACTIVE" } }),
+        prisma.member.count({ where: { locationId: loc.id, ...ACTIVE_MEMBER_WHERE } }),
         prisma.member.count({ where: { locationId: loc.id, status: "VISITOR" } }),
         prisma.member.count({ where: { locationId: loc.id, status: "FROZEN" } }),
         prisma.member.count({ where: { locationId: loc.id, OR: [{ joinDate: { gte: bounds.start, lt: bounds.end } }, { joinDate: null, createdAt: { gte: bounds.start, lt: bounds.end } }] } }),

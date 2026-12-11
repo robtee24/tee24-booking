@@ -9,6 +9,7 @@
  *  - Top members: by visits and by money paid
  */
 import { getPrisma } from "@/lib/db";
+import { NOT_COMP_ONLY_SQL } from "@/lib/comp-members";
 import { CARD_HEALTH_LABEL, cardChargeable, monthsUntilExpiry, type CardHealth } from "@/lib/card-health";
 import { PHONE_SIDE_REASONS } from "@/lib/kisi-denied";
 import { OVERDUE_BUCKETS, VISIT_GAP_BUCKETS, daysSince, lastLocalDays, localDay, overdueBucket, riskLevel, topBy, visitGapBucket, RISK_RANK, type RiskLevel } from "@/lib/member-alerts";
@@ -162,7 +163,7 @@ export async function getMemberAlerts(location: { id: string; slug: string; time
       left join lateral (
         select cr.score from "ChurnRiskScore" cr where cr."memberId" = m.id order by cr."computedAt" desc limit 1
       ) c on true
-      where m."locationId" = ${location.id} and m.status::text in ('ACTIVE', 'FROZEN')`,
+      where m."locationId" = ${location.id} and m.status::text in ('ACTIVE', 'FROZEN') and ${NOT_COMP_ONLY_SQL}`,
     prisma.invoice.findMany({
       where: { locationId: location.id, status: { in: ["PAST_DUE", "FAILED"] }, totalCents: { gt: 0 } },
       select: {

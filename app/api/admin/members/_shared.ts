@@ -4,7 +4,7 @@ import { getPrisma } from "@/lib/db";
 import { requireLocationAdminApi, type ApiAdmin } from "@/lib/api-auth";
 import { getActorContext } from "@/lib/actor";
 import { can, ForbiddenError, type ActorContext } from "@/lib/permissions";
-import type { MemberQuery, MemberStatus } from "@/services/member.service";
+import type { MemberListStatus, MemberQuery } from "@/services/member.service";
 
 export type MemberGuard =
   | { ok: true; admin: ApiAdmin; actor: ActorContext; member: MemberCore; location: { id: string; slug: string; name: string; organizationId: string | null; timezone: string; taxRateBps: number } }
@@ -95,7 +95,7 @@ export function toCents(v: unknown): number {
   return Math.round(n * 100);
 }
 
-const STATUSES: MemberStatus[] = ["PENDING", "ACTIVE", "VISITOR", "FROZEN", "CANCELLED"];
+const STATUSES: MemberListStatus[] = ["PENDING", "ACTIVE", "VISITOR", "FROZEN", "CANCELLED", "COMP"];
 
 /** Translate URL search params into a MemberQuery (shared by list, export and bulk routes). */
 export function memberQueryFromParams(sp: URLSearchParams, locationId: string): MemberQuery {
@@ -112,7 +112,7 @@ export function memberQueryFromParams(sp: URLSearchParams, locationId: string): 
     return Number.isFinite(n) ? n : undefined;
   };
   const statusRaw = (sp.get("status") || "").toUpperCase();
-  const status = statusRaw && statusRaw !== "ALL" ? (list("status").map((s) => s.toUpperCase()).filter((s) => STATUSES.includes(s as MemberStatus)) as MemberStatus[]) : undefined;
+  const status = statusRaw && statusRaw !== "ALL" ? (list("status").map((s) => s.toUpperCase()).filter((s) => STATUSES.includes(s as MemberListStatus)) as MemberListStatus[]) : undefined;
   const sortBy = (sp.get("sortBy") || sp.get("sort") || undefined) as MemberQuery["sortBy"];
   const sortDir = (sp.get("sortDir") || sp.get("dir") || undefined) as MemberQuery["sortDir"];
   return {

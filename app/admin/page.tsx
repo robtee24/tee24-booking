@@ -10,6 +10,7 @@ import { LocationRowActions } from "@/components/admin/staff/LocationRowActions"
 import { DateRangeSelect, parseRange, rangeBounds, rangeDates } from "@/components/admin/staff/DateRangeSelect";
 import { getRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.service";
 import { getScheduledThisMonth } from "@/services/dashboard.service";
+import { ACTIVE_MEMBER_WHERE } from "@/lib/comp-members";
 
 export const dynamic = "force-dynamic";
 
@@ -28,7 +29,7 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
 
   // Each widget is isolated so one failing query can't 500 the whole overview.
   const [activeMembers, locationCount, revenue, visitsToday, visits7d, signupsByMonth, newLeads30d, locations, membersByLoc] = await Promise.all([
-    safe(() => prisma.member.count({ where: { locationId: { in: locationIds }, status: "ACTIVE" } }), 0),
+    safe(() => prisma.member.count({ where: { locationId: { in: locationIds }, ...ACTIVE_MEMBER_WHERE } }), 0),
     safe(() => prisma.location.count({ where: { id: { in: locationIds } } }), locationIds.length),
     // Payments taken minus refunds sent back, the way GymDesk's Revenue Report and Accounting page total a period.
     safe(() => getRevenue({ locationIds, start: bounds.start, end: bounds.end }), { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() }),
@@ -55,7 +56,7 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
       [] as { id: string; name: string; slug: string; disabled: boolean; city: string | null; state: string | null; createdAt: Date }[]
     ),
     safe(
-      () => prisma.member.groupBy({ by: ["locationId"], _count: { _all: true }, where: { locationId: { in: locationIds }, status: "ACTIVE" } }),
+      () => prisma.member.groupBy({ by: ["locationId"], _count: { _all: true }, where: { locationId: { in: locationIds }, ...ACTIVE_MEMBER_WHERE } }),
       [] as { locationId: string; _count: { _all: number } }[]
     ),
   ]);

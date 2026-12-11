@@ -6,6 +6,7 @@ import { getPrisma } from "@/lib/db";
 import { getCurrentAdmin } from "@/lib/access";
 import { adminRoutes } from "@/lib/admin/routes";
 import { memberStatusBreakdown, visitsByDay, revenueByMonth } from "@/lib/chart-data";
+import { ACTIVE_MEMBER_WHERE } from "@/lib/comp-members";
 import {
   getAttentionList,
   getOverdueInvoices,
@@ -49,7 +50,7 @@ export default async function LocationDashboard({ params }: { params: Promise<{ 
     revenue6mo,
   ] = await Promise.all([
     // Every widget query is isolated so one failure doesn't take the page down.
-    safe(() => prisma.member.count({ where: { locationId: location.id, status: "ACTIVE" } }), 0),
+    safe(() => prisma.member.count({ where: { locationId: location.id, ...ACTIVE_MEMBER_WHERE } }), 0),
     safe(() => prisma.member.count({ where: { locationId: location.id, status: "VISITOR" } }), 0),
     safe(() => prisma.member.count({ where: { locationId: location.id, status: "FROZEN" } }), 0),
     safe(() => prisma.visit.count({ where: { locationId: location.id, enteredAt: { gte: todayStart } } }), 0),

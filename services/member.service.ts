@@ -12,10 +12,17 @@ import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
 import { membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
 import { hasValidCard, validCardWhere, type CardHealth } from "@/lib/card-health";
 import { getMemberCardStatus } from "@/services/card-health.service";
+import { ACTIVE_MEMBER_WHERE, COMP_ONLY_WHERE } from "@/lib/comp-members";
 
 export type MemberStatus = "PENDING" | "ACTIVE" | "VISITOR" | "FROZEN" | "CANCELLED" | "MERGED";
 
 export const MEMBER_STATUSES: MemberStatus[] = ["PENDING", "ACTIVE", "VISITOR", "FROZEN", "CANCELLED"];
+
+/**
+ * Statuses the member list can be filtered by. "COMP" is not stored on the member: it is the list's name for
+ * complimentary accounts (see lib/comp-members), which are kept apart from ACTIVE so the member count matches GymDesk.
+ */
+export type MemberListStatus = MemberStatus | "COMP";
 
 export type MemberListFilter = {
   locationId?: string;
@@ -38,7 +45,7 @@ export type MemberListFilter = {
 
 export type MemberQuery = {
   locationId: string;
-  status?: MemberStatus[]; // omitted = all non-merged
+  status?: MemberListStatus[]; // omitted = all non-merged
   search?: string;
   tagIds?: string[];
   planId?: string;
@@ -123,7 +130,11 @@ export async function buildMemberWhere(q: MemberQuery, opts: { ignoreStatus?: bo
   const prisma = getPrisma();
   const and: Prisma.MemberWhereInput[] = [{ locationId: q.locationId }, { status: { not: "MERGED" } }];
 
-  if (!opts.ignoreStatus && q.status?.length) and.push({ status: { in: q.status } });
+  if (!opts.ignoreStatus && q.status?.length) {
+    // ACTIVE means paying members; complimentary accounts are their own bucket.
+    const or: Prisma.MemberWhereInput[] = q.status.map((s) => (s === "COMP" ? COMP_ONLY_WHERE : s === "ACTIVE" ? ACTIVE_MEMBER_WHERE : { status: s }));
+    and.push(or.length === 1 ? or[0] : { OR: or });
+  }
 
   if (q.search) {
     const s = q.search.trim();
@@ -315,13 +326,19 @@ export async function queryMembers(q: MemberQuery): Promise<{ items: MemberListR
 export async function countMembersByStatus(q: MemberQuery): Promise<Record<string, number>> {
   const prisma = getPrisma();
   const where = await buildMemberWhere(q, { ignoreStatus: true });
-  const groups = await prisma.member.groupBy({ by: ["status"], where, _count: { _all: true } });
+  const [groups, comp] = await Promise.all([
+    prisma.member.groupBy({ by: ["status"], where, _count: { _all: true } }),
+    prisma.member.count({ where: { AND: [where, COMP_ONLY_WHERE] } }),
+  ]);
   const out: Record<string, number> = { ALL: 0 };
   for (const s of MEMBER_STATUSES) out[s] = 0;
   for (const g of groups) {
     out[g.status] = g._count._all;
     out.ALL += g._count._all;
   }
+  // Complimentary accounts are counted on their own, not as paying members.
+  out.ACTIVE -= comp;
+  out.COMP = comp;
   return out;
 }
 

@@ -3,6 +3,7 @@
  * Keep these pure and cheap — they're invoked from page server components.
  */
 import { getPrisma } from "@/lib/db";
+import { COMP_ONLY_WHERE } from "@/lib/comp-members";
 import { getRevenueByMonth } from "@/services/revenue.service";
 
 /** Last N days as ISO strings (YYYY-MM-DD), oldest first. */
@@ -84,12 +85,18 @@ export async function visitsHourly(opts: { locationId: string; date?: Date }) {
 
 /** Member status counts → donut-ready slices. */
 export async function memberStatusBreakdown(opts: { locationId: string }) {
-  const rows = await getPrisma().member.groupBy({
-    by: ["status"],
-    where: { locationId: opts.locationId },
-    _count: { _all: true },
-  });
-  return rows.map((r) => ({ name: String(r.status), value: r._count._all }));
+  const [rows, comp] = await Promise.all([
+    getPrisma().member.groupBy({
+      by: ["status"],
+      where: { locationId: opts.locationId },
+      _count: { _all: true },
+    }),
+    // Complimentary accounts (staff, testers) are shown apart from paying members.
+    getPrisma().member.count({ where: { locationId: opts.locationId, ...COMP_ONLY_WHERE } }),
+  ]);
+  const slices = rows.map((r) => ({ name: String(r.status), value: r._count._all - (r.status === "ACTIVE" ? comp : 0) }));
+  if (comp > 0) slices.push({ name: "COMP", value: comp });
+  return slices;
 }
 
 /** Monthly revenue over the last N months: payments taken minus refunds sent back. */
