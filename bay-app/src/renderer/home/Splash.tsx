@@ -27,6 +27,10 @@ export function Splash({ phase }: { phase: Phase }) {
       sub = 'The kiosk will restart in a moment.';
       percent = 100;
       break;
+    case 'refused':
+      title = 'Starting up…';
+      sub = 'An update is waiting. Continuing on this version.';
+      break;
     case 'error':
       title = 'Starting up…';
       sub = 'Update check skipped (offline). Continuing.';

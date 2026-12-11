@@ -786,6 +786,7 @@ function AppUpdates({ state }: { state: KioskState }) {
             {phase.phase === 'downloading' && `Downloading update… ${phase.percent}%`}
             {phase.phase === 'ready' && `Version ${phase.version} is downloaded and will install once the bay is free.`}
             {phase.phase === 'installing' && 'Installing — the kiosk will restart.'}
+            {phase.phase === 'refused' && `Version ${phase.version} is downloaded, but Windows would not start its installer (Smart App Control). The kiosk stays on v${state.version} and tries again every hour.`}
             {phase.phase === 'error' && `Update check failed: ${phase.message}`}
           </div>
         )}

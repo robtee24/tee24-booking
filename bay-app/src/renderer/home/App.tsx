@@ -29,7 +29,7 @@ export function App() {
   // not bring the splash back. A download/install does take over the screen.
   const [booted, setBooted] = useState(false);
   useEffect(() => {
-    if (update.phase === 'done' || update.phase === 'none' || update.phase === 'error' || (grace && update.phase === 'boot')) setBooted(true);
+    if (update.phase === 'done' || update.phase === 'none' || update.phase === 'error' || update.phase === 'refused' || (grace && update.phase === 'boot')) setBooted(true);
   }, [update, grace]);
   const updating = update.phase === 'downloading' || update.phase === 'installing';
 

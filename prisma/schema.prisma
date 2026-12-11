@@ -1906,6 +1906,10 @@ model BayAppRegistration {
   lastSeenAt   DateTime?
   /// Kiosk app version reported on last poll
   appVersion   String?
+  /// The update this kiosk has downloaded but Windows (Smart App Control) will not let it install; null when none. Kiosk 1.5.3+.
+  updateBlockedVersion String?
+  /// When that version was first reported blocked
+  updateBlockedAt      DateTime?
   /// Hostname of the bay PC, reported on registration
   hostname     String?
   /// Remote-support agent node id (MeshCentral), reported by the kiosk once the agent is installed

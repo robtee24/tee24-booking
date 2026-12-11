@@ -138,6 +138,13 @@ function Devices({ slug }: { slug: string }) {
                   {b.kiosk.lastSeenAt ? ` · seen ${relTime(b.kiosk.lastSeenAt)}` : ""}
                 </span>
               </span>
+              {b.kiosk.updateBlockedVersion && (
+                <span
+                  title={`Windows (Smart App Control) would not let this computer install kiosk v${b.kiosk.updateBlockedVersion}${b.kiosk.updateBlockedAt ? ` (first reported ${relTime(b.kiosk.updateBlockedAt)})` : ""}. The kiosk keeps running on the version it has and tries again every hour.`}
+                >
+                  <Badge tone="warn" size="sm">Update to v{b.kiosk.updateBlockedVersion} blocked by Windows</Badge>
+                </span>
+              )}
               {!b.kiosk.registered ? (
                 <Badge tone="muted" size="sm">Not installed</Badge>
               ) : b.kiosk.online ? (

@@ -65,6 +65,9 @@ export type AdminBayRow = BayInfo & {
     deviceId: string | null;
     lastSeenAt: string | null;
     appVersion: string | null;
+    /** The update this kiosk has downloaded but Windows will not let it install (kiosk 1.5.3+), and since when. */
+    updateBlockedVersion: string | null;
+    updateBlockedAt: string | null;
     hostname: string | null;
     remoteNodeId: string | null;
     online: boolean;

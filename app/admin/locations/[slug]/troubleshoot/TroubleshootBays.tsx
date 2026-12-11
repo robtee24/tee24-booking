@@ -81,6 +81,7 @@ export function TroubleshootBays({ slug, bays, remote }: { slug: string; bays: A
                       {LAUNCH_MONITOR_LABELS[b.launchMonitor]}
                       {k.hostname ? ` · ${k.hostname}` : ""}
                       {k.appVersion ? ` · kiosk v${k.appVersion}` : ""}
+                      {k.updateBlockedVersion ? ` · update to v${k.updateBlockedVersion} blocked by Windows` : ""}
                     </div>
                   </div>
                 </div>

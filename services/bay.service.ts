@@ -247,7 +247,7 @@ export async function getAdminBayRows(locationId: string): Promise<AdminBayRow[]
     getBaysByLocationId(locationId),
     getPrisma().bayAppRegistration.findMany({
       where: { locationId },
-      select: { bayNumber: true, deviceId: true, lastSeenAt: true, appVersion: true, hostname: true, remoteNodeId: true },
+      select: { bayNumber: true, deviceId: true, lastSeenAt: true, appVersion: true, updateBlockedVersion: true, updateBlockedAt: true, hostname: true, remoteNodeId: true },
     }),
   ]);
   const byBay = new Map(registrations.map((r) => [r.bayNumber, r]));
@@ -265,6 +265,9 @@ export async function getAdminBayRows(locationId: string): Promise<AdminBayRow[]
         deviceId: reg?.deviceId ?? null,
         lastSeenAt: lastSeen ? lastSeen.toISOString() : null,
         appVersion: reg?.appVersion ?? null,
+        // A kiosk that has since reached the version is no longer blocked, whatever it last reported.
+        updateBlockedVersion: reg?.updateBlockedVersion && reg.updateBlockedVersion !== reg.appVersion ? reg.updateBlockedVersion : null,
+        updateBlockedAt: reg?.updateBlockedVersion && reg.updateBlockedVersion !== reg.appVersion ? reg.updateBlockedAt?.toISOString() ?? null : null,
         hostname: reg?.hostname ?? null,
         remoteNodeId: reg?.remoteNodeId ?? null,
         online: !!lastSeen && now - lastSeen.getTime() < KIOSK_ONLINE_WINDOW_MS,

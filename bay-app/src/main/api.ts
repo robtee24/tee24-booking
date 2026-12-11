@@ -1,6 +1,7 @@
 import { app } from 'electron';
 import os from 'os';
 import { apiBaseUrl, getSettings } from './store';
+import { blockedUpdateVersion } from './updater';
 
 /**
  * Thin HTTP client for reservations.tee24.golf/api/bay-app/*.
@@ -206,7 +207,9 @@ export interface AdminSession {
 export function getStatus(opts: { nodeId?: string | null; playing?: boolean } = {}) {
   const s = getSettings();
   // `playing` keeps the signed-in session alive on the server while GSPro is up.
-  const q = new URLSearchParams({ deviceId: s.deviceId, v: app.getVersion(), playing: opts.playing ? '1' : '0' });
+  // `ub`: the update this kiosk has downloaded but Windows will not let it install ('' = none),
+  // so the admin's bay list can show it.
+  const q = new URLSearchParams({ deviceId: s.deviceId, v: app.getVersion(), playing: opts.playing ? '1' : '0', ub: blockedUpdateVersion() ?? '' });
   if (opts.nodeId) q.set('nodeId', opts.nodeId);
   return request<StatusResponse>('GET', `/api/bay-app/status?${q}`, undefined, null, 12000);
 }

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getPrisma } from '@/lib/db';
-import { kioskHeartbeatDue, recordKioskHeartbeat } from '@/lib/kiosk-heartbeat';
+import { kioskHeartbeatDue, parseUpdateBlocked, recordKioskHeartbeat } from '@/lib/kiosk-heartbeat';
 import { kioskSwitches } from '@/lib/kiosk-switches';
 import { remoteInfoForKiosk, normalizeNodeId } from '@/lib/remote/meshcentral';
 import { getPlayerAllowance } from '@/services/bay-players.service';
@@ -11,7 +11,10 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 /**
- * GET /api/bay-app/status?deviceId=...&v=<appVersion>&nodeId=<mesh node id>&playing=<1|0>
+ * GET /api/bay-app/status?deviceId=...&v=<appVersion>&nodeId=<mesh node id>&playing=<1|0>&ub=<version|empty>
+ *
+ * `ub` (kiosk 1.5.3+): the update the kiosk has downloaded but Windows will not let it
+ * install, empty for none. Recorded on the registration for the admin's bay list.
  *
  * Core polling endpoint for the bay kiosk. Returns:
  *  - location kiosk settings
@@ -73,7 +76,7 @@ export async function GET(req: Request) {
     // Heartbeat. Waited for (below) so it is finished before the response goes out — a write
     // left running after the response can be paused mid-way and hold the row. It cannot
     // slow the poll down: it never waits on a lock, and a failure is only logged.
-    const seen = { now, appVersion, remoteNodeId };
+    const seen = { now, appVersion, remoteNodeId, updateBlocked: parseUpdateBlocked(searchParams.get('ub')) };
     const heartbeat = kioskHeartbeatDue(registration, seen)
       ? recordKioskHeartbeat(deviceId, seen).catch((e) => {
           console.warn('[bay-app/status] heartbeat failed', e);
