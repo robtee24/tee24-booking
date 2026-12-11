@@ -11,12 +11,17 @@ import { FinancialView } from "./_overview/FinancialView";
 import { MembersView } from "./_overview/MembersView";
 import { UsageView } from "./_overview/UsageView";
 import { ForecastView } from "./_overview/ForecastView";
+import { TodayView } from "./_overview/TodayView";
+import { DayPicker } from "@/components/admin/billing/today/DayPicker";
+import { LiveRefresh } from "@/components/admin/billing/today/LiveRefresh";
+import { DEFAULT_DAY_TZ, clockLabel, dayLongLabel, resolveDay } from "@/lib/billing-day";
 import { safe } from "./_overview/shared";
 
 export const dynamic = "force-dynamic";
 
 const VIEWS = [
   { key: "summary", label: "Summary", description: "The whole business at a glance" },
+  { key: "today", label: "Today", description: "Billing, failed payments, new memberships and cancellations for the day" },
   { key: "financial", label: "Financial", description: "Revenue, recurring dues, refunds and what is owed" },
   { key: "members", label: "Members", description: "Who needs attention, growth, and how long members stay" },
   { key: "usage", label: "Visits and bays", description: "How busy the clubs are, and when" },
@@ -38,13 +43,22 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
   const viewHref = (key: string) => (key === "summary" ? adminRoutes.home() : `${adminRoutes.home()}?view=${key}`);
   const current = VIEWS.find((v) => v.key === view)!;
   const props = { locations, now };
+  // The day picker follows the first location's clock (HQ); each location's day still runs on its own.
+  const dayZone = locations[0]?.timezone ?? DEFAULT_DAY_TZ;
+  const when = resolveDay(sp.date, now, dayZone);
+  const showDay = view === "today" && locations.length > 0 && detailed;
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Overview"
-        description={`${current.description} · ${locations.length} location${locations.length === 1 ? "" : "s"}`}
-        actions={view === "summary" ? <DateRangeSelect value={range} basePath={adminRoutes.home()} /> : undefined}
+        description={`${showDay ? `${dayLongLabel(when.day)} · ` : ""}${current.description} · ${locations.length} location${locations.length === 1 ? "" : "s"}`}
+        meta={showDay && when.isToday ? <LiveRefresh live updatedLabel={clockLabel(now, dayZone)} /> : undefined}
+        actions={
+          view === "summary" ? <DateRangeSelect value={range} basePath={adminRoutes.home()} />
+            : showDay ? <DayPicker day={when.day} today={when.today} prev={when.prev} next={when.next} basePath={adminRoutes.home()} params={{ view: "today" }} />
+            : undefined
+        }
       />
 
       <nav className="flex flex-wrap items-center gap-1 border-b border-apple-divider" aria-label="Overview views">
@@ -73,6 +87,8 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
           <p className="text-apple-sm text-apple-text-secondary">You don&apos;t have permission to view these reports. Ask a full admin to give you access to organization reports.</p>
           <Link href={adminRoutes.home()} className="mt-3 inline-block text-apple-sm font-medium text-apple-blue hover:underline">← Back to the summary</Link>
         </Card>
+      ) : view === "today" ? (
+        <TodayView {...props} day={when.day} isToday={when.isToday} />
       ) : view === "financial" ? (
         <FinancialView {...props} />
       ) : view === "members" ? (

@@ -103,6 +103,7 @@ export const adminRoutes = {
 
     billing: {
       root: (slug: string) => `/admin/locations/${enc(slug)}/billing`,
+      today: (slug: string) => `/admin/locations/${enc(slug)}/billing/today`,
       payments: (slug: string) => `/admin/locations/${enc(slug)}/billing/payments`,
       recurring: (slug: string) => `/admin/locations/${enc(slug)}/billing/recurring`,
       discounts: (slug: string) => `/admin/locations/${enc(slug)}/billing/discounts`,
@@ -238,6 +239,7 @@ export const LOCATION_NAV: NavSection[] = [
     href: adminRoutes.loc.billing.root,
     items: [
       { label: "Overview", href: adminRoutes.loc.billing.root, exact: true },
+      { label: "Today", href: adminRoutes.loc.billing.today },
       { label: "Payments", href: adminRoutes.loc.billing.payments },
       { label: "Recurring", href: adminRoutes.loc.billing.recurring },
       { label: "Discounts", href: adminRoutes.loc.billing.discounts },
@@ -370,6 +372,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   tags: "Tags",
   "custom-fields": "Custom Fields",
   billing: "Billing",
+  today: "Today",
   payments: "Payments",
   recurring: "Recurring",
   discounts: "Discounts",
