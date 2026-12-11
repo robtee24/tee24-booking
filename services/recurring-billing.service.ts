@@ -260,6 +260,16 @@ export async function generateDueInvoices(now = new Date(), opts?: { subscriptio
       }
     }
 
+    // Already set to end on or before this renewal day (a cancellation carried over from
+    // GymDesk, or one scheduled by staff without the status change): no payment is due.
+    // Hand it to the cancellation job, which ends it on its date.
+    if (sub.cancelScheduledFor && startOfUtcDay(sub.cancelScheduledFor) <= startOfUtcDay(billingDate)) {
+      await prisma.membershipSubscription.update({ where: { id: sub.id }, data: { status: "CANCEL_SCHEDULED", autoRenew: false } });
+      void audit({ action: "membership.cancel-schedule", entityType: "MembershipSubscription", entityId: sub.id, metadata: { reason: "ends on or before renewal day — not billed", cancelScheduledFor: sub.cancelScheduledFor, billingDate } });
+      result.skipped.push({ subscriptionId: sub.id, reason: `ends ${sub.cancelScheduledFor.toISOString().slice(0, 10)} — not billed` });
+      continue;
+    }
+
     try {
       // Previous period still unpaid? Last try on the card, otherwise void it and end the membership.
       const unpaid = await handleUnpaidAtRenewal(sub, billingDate, { actorId: opts?.actorId });
@@ -353,7 +363,8 @@ export async function issueInvoiceForSubscription(
       discountCents,
       taxRateBps: sub.location.taxRateBps,
       surchargeBps: sub.location.cardSurchargeBps,
-      applySurcharge: Boolean(defaultCard) && sub.location.cardSurchargeBps > 0,
+      // Memberships carried over from GymDesk keep the price they were paying there (no card surcharge).
+      applySurcharge: Boolean(defaultCard) && sub.location.cardSurchargeBps > 0 && !sub.cardSurchargeExempt,
       lines: [
         ...(sub.guestCount > 0 && sub.guestCents > 0 && sub.guestCents < sub.priceCents
           ? [

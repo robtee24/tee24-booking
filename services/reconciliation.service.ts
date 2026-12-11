@@ -15,32 +15,65 @@ import { adminNotify } from "@/lib/admin-notify";
 import { audit } from "@/lib/audit";
 import { isMigrationFrozen } from "@/lib/migration-freeze";
 
+/**
+ * How many leftover Kisi logins (people with no door access whose Kisi identity is
+ * still around from the GymDesk era) one nightly run may delete. Off unless
+ * `KISI_STALE_CLEANUP_PER_RUN` is set: there are roughly a thousand of them, Kisi
+ * rate-limits bursts, and real door changes must never queue behind housekeeping.
+ */
+function staleCleanupBudget(): number {
+  const n = Number(process.env.KISI_STALE_CLEANUP_PER_RUN ?? 0);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
 export async function reconcileAllMemberAccess() {
   const prisma = getPrisma();
   const members = await prisma.member.findMany({
     where: { status: { in: ["ACTIVE", "FROZEN", "PENDING", "VISITOR", "CANCELLED"] } },
     select: { id: true, kisiAccessEnabled: true, kisiUserId: true },
   });
+  // Only someone holding a live membership can come out "enabled"; everyone else is
+  // off without any further lookups (most of the member table is past members).
+  const [live, frozen] = await Promise.all([
+    prisma.membershipSubscription.findMany({ where: { status: { in: ["ACTIVE", "CANCEL_SCHEDULED", "COMP"] } }, select: { memberId: true }, distinct: ["memberId"] }),
+    prisma.membershipSubscription.findMany({ where: { status: "FROZEN" }, select: { memberId: true }, distinct: ["memberId"] }),
+  ]);
+  const liveIds = new Set(live.map((s) => s.memberId));
+  const frozenIds = new Set(frozen.map((s) => s.memberId));
 
   let drifted = 0;
   let healed = 0;
+  let staleBudget = staleCleanupBudget();
+  let staleLeft = 0;
   for (const m of members) {
-    const desired = await computeDesiredAccessState(m.id);
-    // Drift = mirror disagrees, or access is off but a Kisi identity is still attached
+    const hasLive = liveIds.has(m.id);
+    // Nothing to do: no membership, mirror already off, no Kisi identity attached.
+    if (!hasLive && !m.kisiAccessEnabled && !m.kisiUserId) continue;
+    const desired = hasLive
+      ? await computeDesiredAccessState(m.id)
+      : { enabled: false, reason: frozenIds.has(m.id) ? ("freeze_start" as const) : ("membership_cancelled" as const), desiredGroupIds: [] as number[] };
+    // Drift = the mirror disagrees with what the member should have.
+    const mirrorWrong = desired.enabled !== m.kisiAccessEnabled;
+    // Housekeeping = access is already off but a Kisi identity is still attached
     // (quota revokes keep the identity on purpose — the member is back next period).
-    if (desired.enabled !== m.kisiAccessEnabled || (!desired.enabled && m.kisiUserId && !desired.keepKisiUser)) {
+    const staleIdentity = !mirrorWrong && !desired.enabled && Boolean(m.kisiUserId) && !desired.keepKisiUser;
+    if (staleIdentity) {
+      if (staleBudget <= 0) { staleLeft++; continue; }
+      staleBudget--;
+    }
+    if (mirrorWrong || staleIdentity) {
       drifted++;
       await applyAccessState(m.id, desired).catch((e) => console.warn("[reconcile] apply failed", m.id, e));
       healed++;
     }
   }
 
-  const remote = await reconcileKisiOrphans().catch((e) => {
+  const remote = await reconcileKisiOrphans({ maxDeletes: staleBudget }).catch((e) => {
     console.warn("[reconcile] kisi orphan sweep failed", e);
     return { scanned: 0, deleted: 0, unknown: 0, skippedStaff: 0 };
   });
 
-  return { checked: members.length, drifted, healed, kisi: remote };
+  return { checked: members.length, drifted, healed, staleIdentitiesLeft: staleLeft, kisi: remote };
 }
 
 /**
@@ -48,7 +81,7 @@ export async function reconcileAllMemberAccess() {
  * member without door access. Staff (Admin accounts) and emails we don't know
  * are never deleted — unknowns are surfaced to the admin inbox for review.
  */
-export async function reconcileKisiOrphans(opts: { dryRun?: boolean } = {}) {
+export async function reconcileKisiOrphans(opts: { dryRun?: boolean; maxDeletes?: number } = {}) {
   const prisma = getPrisma();
   if (!kisiConfigured() || isMigrationFrozen()) return { scanned: 0, deleted: 0, unknown: 0, skippedStaff: 0 };
 
@@ -57,6 +90,7 @@ export async function reconcileKisiOrphans(opts: { dryRun?: boolean } = {}) {
 
   let deleted = 0;
   let skippedStaff = 0;
+  let skippedOverCap = 0;
   const unknown: string[] = [];
   const removed: string[] = [];
 
@@ -74,6 +108,8 @@ export async function reconcileKisiOrphans(opts: { dryRun?: boolean } = {}) {
     if ((member.kisiAccessReason ?? "").startsWith("Visit limit reached")) continue; // quota revoke: identity kept on purpose
 
     if (opts.dryRun) { removed.push(`${member.firstName} ${member.lastName} <${email}>`); deleted++; continue; }
+    // The nightly run passes a cap (see staleCleanupBudget); the admin's own sweep button does not.
+    if (opts.maxDeletes != null && deleted >= opts.maxDeletes) { skippedOverCap++; continue; }
     try {
       await kisiDeleteMember({ userId: km.user_id ?? km.id, email });
       await prisma.member.updateMany({ where: { id: member.id, kisiUserId: userId ?? undefined }, data: { kisiUserId: null } });
@@ -105,5 +141,5 @@ export async function reconcileKisiOrphans(opts: { dryRun?: boolean } = {}) {
     });
   }
 
-  return { scanned: kisiMembers.length, deleted, unknown: unknown.length, skippedStaff, removed, unknownEmails: unknown };
+  return { scanned: kisiMembers.length, deleted, unknown: unknown.length, skippedStaff, skippedOverCap, removed, unknownEmails: unknown };
 }

@@ -647,6 +647,9 @@ model MembershipSubscription {
   // Recurring billing
   nextInvoiceDate     DateTime?
   autoRenew           Boolean   @default(true)
+  // Renewals skip the location's card surcharge (memberships carried over from
+  // GymDesk keep the amount they were paying there).
+  cardSurchargeExempt Boolean   @default(false)
   cancelRequestedAt   DateTime?
   cancelRequestReason String?
 

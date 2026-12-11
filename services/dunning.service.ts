@@ -251,6 +251,9 @@ export async function sendUpcomingPaymentReminders(now = new Date()) {
   return { upcoming, ...cards };
 }
 
+/** Memberships that still have a payment coming (now, or once a freeze ends). */
+const BILLED_STATUSES = ["ACTIVE", "CANCEL_SCHEDULED", "FROZEN", "FREEZE_SCHEDULED", "PENDING"];
+
 /**
  * Cards are valid through the last day of `expMonth`. On the 1st of the expiry
  * month we emit `card.expiring`; on the 1st of the following month we flip the
@@ -269,8 +272,17 @@ export async function checkCardExpiry(now = new Date(), opts?: { force?: boolean
     where: { status: { not: "EXPIRED" }, OR: [{ expYear: { lt: y } }, { expYear: y, expMonth: { lt: m } }] },
     include: { member: { select: { id: true, locationId: true, organizationId: true, firstName: true } } },
   });
+  // Only someone we still bill needs to hear about their card: past members and
+  // one-time visitors keep a card on file but have nothing coming up to pay.
+  const cardOwnerIds = [...new Set(expiredCards.map((pm) => pm.memberId))];
+  const billed = new Set(
+    cardOwnerIds.length
+      ? (await prisma.membershipSubscription.findMany({ where: { memberId: { in: cardOwnerIds }, status: { in: BILLED_STATUSES } }, select: { memberId: true }, distinct: ["memberId"] })).map((s) => s.memberId)
+      : [],
+  );
   for (const pm of expiredCards) {
     await prisma.paymentMethod.update({ where: { id: pm.id }, data: { status: "EXPIRED" } });
+    if (!billed.has(pm.memberId)) continue;
     await emitMemberEvent("card.expired", {
       memberId: pm.memberId,
       locationId: pm.member.locationId,
@@ -282,7 +294,7 @@ export async function checkCardExpiry(now = new Date(), opts?: { force?: boolean
 
   if (now.getUTCDate() === 1 || opts?.force) {
     const expiringCards = await prisma.paymentMethod.findMany({
-      where: { status: { not: "EXPIRED" }, expYear: y, expMonth: m },
+      where: { status: { not: "EXPIRED" }, expYear: y, expMonth: m, member: { membershipSubscriptions: { some: { status: { in: BILLED_STATUSES } } } } },
       include: { member: { select: { id: true, locationId: true, organizationId: true, firstName: true } } },
     });
     for (const pm of expiringCards) {

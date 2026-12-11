@@ -11,6 +11,8 @@
  */
 
 const BASE = "https://api.kisi.io";
+/** Retries after a 429. Never applied to unlock calls: a door must not open seconds after the tap was given up on. */
+const KISI_RATE_LIMIT_RETRIES = 5;
 
 function getApiKey(): string | undefined {
   return process.env.KISI_API_KEY;
@@ -20,14 +22,23 @@ async function kisiFetch<T = any>(path: string, init: RequestInit = {}): Promise
   const key = getApiKey();
   if (!key) throw new Error("[kisi] KISI_API_KEY missing");
 
-  const res = await fetch(`${BASE}${path}`, {
-    ...init,
-    headers: {
-      Authorization: `KISI-LOGIN ${key}`,
-      "Content-Type": "application/json",
-      ...(init.headers ?? {}),
-    },
-  });
+  // Kisi rate-limits bursts (429). A door change is several calls, and a reconciliation
+  // run is many door changes — wait and retry rather than leave one half applied.
+  let res: Response;
+  for (let attempt = 0; ; attempt++) {
+    res = await fetch(`${BASE}${path}`, {
+      ...init,
+      headers: {
+        Authorization: `KISI-LOGIN ${key}`,
+        "Content-Type": "application/json",
+        ...(init.headers ?? {}),
+      },
+    });
+    if (res.status !== 429 || attempt >= KISI_RATE_LIMIT_RETRIES || /\/unlock\b/.test(path)) break;
+    const retryAfter = Number(res.headers.get("retry-after"));
+    const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 30_000) : Math.min(2000 * 2 ** attempt, 20_000);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     throw new Error(`[kisi] ${path} failed (${res.status}): ${text}`);
