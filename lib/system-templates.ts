@@ -32,6 +32,9 @@ export const SYSTEM_MERGE_FIELDS: { key: string; label: string }[] = [
   { key: "due_date", label: "Due / effective date" },
   { key: "invoice_url", label: "Invoice link" },
   { key: "portal_url", label: "Member portal link" },
+  { key: "booking_url", label: "Book-a-bay link for the member's club" },
+  { key: "app_download", label: "App Store and Google Play buttons (email only)" },
+  { key: "app_tour", label: "Screenshots of the Tee24 app with captions (email only)" },
   { key: "location_name", label: "Location name" },
   { key: "sign_url", label: "Document signing link" },
   { key: "document_name", label: "Document name" },
@@ -56,11 +59,70 @@ export const TEE24_GOOGLE_PLAY_URL = "https://play.google.com/store/apps/details
 
 const appDownloadLinks = `iPhone: <a href="${TEE24_APP_STORE_URL}"><strong>Download on the App Store</strong></a><br>Android: <a href="${TEE24_GOOGLE_PLAY_URL}"><strong>Get it on Google Play</strong></a>`;
 
+/**
+ * Screenshots of the Tee24 app (the ones on its App Store page), served from
+ * public/email/ on the booking site. An email is opened long after it is sent,
+ * so these files keep their names: replace the picture, not the path.
+ */
+export const EMAIL_IMAGE_BASE = "https://reservations.tee24.golf/email";
+
+const APP_TOUR: { image: string; alt: string; title: string; text: string }[] = [
+  { image: "app-unlock.jpg", alt: "The Unlock screen in the Tee24 app", title: "Unlock the door", text: "Tap Unlock when you're at the entrance, any hour of the day." },
+  { image: "app-book.jpg", alt: "The Book a bay screen in the Tee24 app", title: "Book a bay", text: "Reserve a simulator and see your upcoming reservations." },
+  { image: "app-improve.jpg", alt: "The Improve screen in the Tee24 app", title: "Improve your game", text: "Build a practice plan, analyze a swing video and bring in your GSPro shots." },
+  { image: "app-membership.jpg", alt: "The Settings screen in the Tee24 app", title: "Manage your membership", text: "See your plan and visits, your card on file and your notifications." },
+];
+
+const pill = (href: string, label: string, background: string) =>
+  `<a href="${href}" style="display:inline-block;background:${background};color:#ffffff;padding:12px 22px;border-radius:999px;text-decoration:none;font-weight:600;margin:0 8px 8px 0;">${label}</a>`;
+
+const tourCell = (s: (typeof APP_TOUR)[number]) =>
+  `<td width="50%" valign="top" align="center" style="padding:0 8px 22px;">` +
+  `<img src="${EMAIL_IMAGE_BASE}/${s.image}" alt="${s.alt}" width="220" style="display:block;width:100%;max-width:220px;height:auto;margin:0 auto;border-radius:18px;">` +
+  `<div style="font-weight:700;margin-top:10px;">${s.title}</div>` +
+  `<div style="font-size:13px;line-height:1.45;color:#475569;">${s.text}</div>` +
+  `</td>`;
+
+/**
+ * Ready-made pieces of an email, dropped in with a merge field like any other
+ * ({app_download}, {app_tour}). They keep the stored wording short enough to
+ * edit in Admin → Messaging, and a new screenshot or store link changes here
+ * without rewriting the copies in the database. Email only: in a text message
+ * they come out empty.
+ */
+export const EMAIL_BLOCKS: Record<string, string> = {
+  app_download: pill(TEE24_APP_STORE_URL, "Download on the App Store", "#0f172a") + pill(TEE24_GOOGLE_PLAY_URL, "Get it on Google Play", "#0f172a"),
+  app_tour:
+    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;">` +
+    `<tr>${tourCell(APP_TOUR[0])}${tourCell(APP_TOUR[1])}</tr>` +
+    `<tr>${tourCell(APP_TOUR[2])}${tourCell(APP_TOUR[3])}</tr>` +
+    `</table>`,
+};
+
+const heading = (text: string) => `<div style="font-size:17px;font-weight:700;margin:26px 0 6px;">${text}</div>`;
+
+// What both "you're in" emails share: the app with its screenshots, where to book, where to sign in.
+const appTour = `${heading("What you can do in the app")}<div style="margin-top:14px;">{app_tour}</div>`;
+const bookAndAccount =
+  `${heading("Book a bay")}Reserve a simulator in the app, or book online any time.<br><br>${pill("{booking_url}", "Book a bay", "#16a34a")}` +
+  `${heading("Your account")}Sign in at <a href="${portal}">${portal}</a> with your mobile number to manage your membership, update your card on file and find your signed waiver.`;
+
 // Signup emails send new members to the app first. Exported because templates are
-// copied into the database the first time they are used: the migration
-// 20261210000000_signup_emails_download_app rewrites those copies with exactly
-// this wording (lib/signup-email-templates.test.ts keeps the two in step).
-export const MEMBER_WELCOME_EMAIL_BODY = `Hi {first_name},<br><br>Welcome to {location_name}! <strong>{plan_name}</strong> is all set and your account is ready.<br><br><strong>Next step: download the Tee24 app.</strong> It is your door key. Sign in with your mobile number (no password) and unlock the door from your phone, 24/7.<br><br>${appDownloadLinks}<br><br><strong>Your account:</strong> <a href="${portal}">${portal}</a> — book bays, manage your membership and card on file, and find your signed waiver.<br><br>Your referral code is <strong>{referral_code}</strong> — share it with friends.<br><br>See you on the sim!`;
+// copied into the database the first time they are used, and the copy is what gets
+// sent: the migration 20261211130000_welcome_email_app_tour rewrites those copies
+// with exactly this wording (lib/signup-email-templates.test.ts keeps them in step).
+export const MEMBER_WELCOME_EMAIL_BODY =
+  `Hi {first_name},<br><br>Welcome to {location_name}! <strong>{plan_name}</strong> is all set and your account is ready. Here is everything you need to get started.` +
+  `${heading("Next step: download the Tee24 app")}It is your door key. Sign in with your mobile number (we text you a code, so there is no password) and unlock the door from your phone, 24/7.<br><br>{app_download}` +
+  appTour +
+  bookAndAccount +
+  `<br><br>Your referral code is <strong>{referral_code}</strong> — share it with friends.<br><br>See you on the sim!`;
+export const ACCESS_ENABLED_EMAIL_BODY =
+  `Hi {first_name},<br><br>Your 24/7 door access at {location_name} is active ({reason}). <strong>The Tee24 app is your door key.</strong> Open the app when you're at the door and tap Unlock.` +
+  `${heading("Get the Tee24 app")}Don't have the app yet? Download it and sign in with your mobile number. We text you a code, so there is no password.<br><br>{app_download}` +
+  appTour +
+  bookAndAccount +
+  `<br><br>Questions? Reply to this email and we'll help.`;
 export const MEMBER_SIGNUP_EMAIL_BODY = `Hi {first_name},<br><br>Thanks for signing up at {location_name}. <strong>Next step: download the Tee24 app.</strong> It is your door key. Sign in with your mobile number (no password) to unlock the door from your phone.<br><br>${appDownloadLinks}<br><br>We'll send your welcome details shortly.<br><br>Portal: <a href="${portal}">${portal}</a>`;
 
 export const SYSTEM_TEMPLATES: SystemTemplateDef[] = [
@@ -69,7 +131,7 @@ export const SYSTEM_TEMPLATES: SystemTemplateDef[] = [
     eventKey: "member.welcome",
     group: "Members",
     label: "Welcome / account access",
-    description: "The one informational email after signup: account ready, download the Tee24 app (App Store and Google Play links), portal link, referral code.",
+    description: "The getting-started email after signup: account ready, download the Tee24 app (store buttons and screenshots of the app), the booking link, their account link and referral code.",
     email: {
       defaultOn: true,
       subject: "Welcome to {location_name}, {first_name}!",
@@ -317,8 +379,8 @@ export const SYSTEM_TEMPLATES: SystemTemplateDef[] = [
     eventKey: "access.enabled",
     group: "Attendance",
     label: "Door access turned on",
-    description: "Sent when 24/7 door access is granted or restored. Points the member to the Tee24 app, which is their door key.",
-    email: { defaultOn: true, subject: "Your door access is active", body: `Hi {first_name},<br><br>Your 24/7 door access at {location_name} is active ({reason}). <strong>The Tee24 app is your door key.</strong> Open the app when you're at the door and tap Unlock.<br><br>Don't have the app yet? Download it and sign in with your mobile number (no password).<br><br>${appDownloadLinks}` },
+    description: "Sent when 24/7 door access is granted or restored (every new member gets it once their first payment goes through). The app is their door key: store buttons, screenshots of the app, the booking link and their account link.",
+    email: { defaultOn: true, subject: "Your door access is active", body: ACCESS_ENABLED_EMAIL_BODY },
     sms: { defaultOn: true, body: `Your door access at {location_name} is active. The Tee24 app is your door key: open it at the door and tap Unlock.` },
   },
   {
@@ -368,6 +430,8 @@ export function escapeHtml(s: string): string {
 export function renderSystemTemplate(tpl: string | null | undefined, vars: Record<string, unknown>, opts?: { html?: boolean }): string {
   if (!tpl) return "";
   const lookup = (key: string): string => {
+    // Our own markup, not member data, so it goes in as written.
+    if (opts?.html && Object.hasOwn(EMAIL_BLOCKS, key)) return EMAIL_BLOCKS[key];
     const snake = key.replace(/([A-Z])/g, (m) => `_${m.toLowerCase()}`);
     const camel = key.replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase());
     const v = vars[key] ?? vars[snake] ?? vars[camel];
@@ -390,6 +454,7 @@ export const SAMPLE_MEMBER_VARS: Record<string, string> = {
   due_date: "Nov 1, 2026",
   invoice_url: "https://tee24.golf/portal/invoices/INV-1001",
   portal_url: "https://tee24.golf/portal",
+  booking_url: "https://reservations.tee24.golf/book/clarksville",
   location_name: "Tee24 Clarksville",
   sign_url: "https://tee24.golf/sign/abc123",
   document_name: "Member Waiver",

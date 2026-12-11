@@ -11,6 +11,7 @@
  * are NOT consulted here — system/transactional messages always go out.
  */
 import { getPrisma } from "@/lib/db";
+import { bookingUrl } from "@/lib/public-url";
 import { appBaseUrl, deliverEmail, deliverMemberMessage, deliverSms, memberHasPush, type DeliverResult } from "@/lib/notify";
 import {
   NON_MEMBER_FACING_EVENTS,
@@ -135,6 +136,7 @@ export function buildMemberVars(member: MemberForVars, extra?: Record<string, un
     plan_name: member.membershipType ?? "",
     location_name: member.location?.name ?? "",
     portal_url: `${base}/portal`,
+    booking_url: bookingUrl(member.location?.slug),
     referral_code: member.referralCode ?? "",
     amount: "",
     due_date: "",

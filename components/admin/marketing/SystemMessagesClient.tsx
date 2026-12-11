@@ -112,7 +112,8 @@ function EditDrawer({ entry, row, adminEmail, adminPhone, onClose, onSaved, onTe
   const [testing, setTesting] = React.useState(false);
   const bodyRef = React.useRef<HTMLTextAreaElement>(null);
   const isEmail = row.channel === "EMAIL";
-  const preview = renderSystemTemplate(body, SAMPLE_MEMBER_VARS);
+  // Emails render the way they are sent, so the store buttons and app screenshots show up here too.
+  const preview = renderSystemTemplate(body, SAMPLE_MEMBER_VARS, { html: isEmail });
   const previewSubject = renderSystemTemplate(subject, SAMPLE_MEMBER_VARS);
 
   async function save(reset = false) {

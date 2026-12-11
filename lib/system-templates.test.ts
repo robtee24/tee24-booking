@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SYSTEM_TEMPLATES } from "./system-templates";
+import { SAMPLE_MEMBER_VARS, SYSTEM_TEMPLATES, renderSystemTemplate } from "./system-templates";
 
 describe("member emails and texts", () => {
   it("never mention Kisi: the Tee24 app is the member's door key", () => {
@@ -11,9 +11,10 @@ describe("member emails and texts", () => {
 
   it("send new door access to the Tee24 app, with both store links", () => {
     const t = SYSTEM_TEMPLATES.find((x) => x.eventKey === "access.enabled");
-    expect(t?.email?.body).toContain("Tee24 app");
-    expect(t?.email?.body).toContain("App Store");
-    expect(t?.email?.body).toContain("Google Play");
+    const html = renderSystemTemplate(t?.email?.body, SAMPLE_MEMBER_VARS, { html: true });
+    expect(html).toContain("Tee24 app");
+    expect(html).toContain("App Store");
+    expect(html).toContain("Google Play");
     expect(t?.sms?.body).toContain("Tee24 app");
   });
 });
