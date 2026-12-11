@@ -1,12 +1,20 @@
 name: Kiosk release
 
 # Builds the Windows installer for the Tee24 Bay Kiosk and publishes it as a
-# GitHub release. The kiosk auto-updates from these releases (electron-updater),
-# and reservations.tee24.golf/desktop-app/download always points at the newest one.
+# GitHub PRE-RELEASE. The kiosk auto-updates from the repo's *latest* release
+# (electron-updater), and reservations.tee24.golf/desktop-app/download points at
+# the newest one that is not a pre-release, so nothing reaches a bay until the
+# build is promoted.
 #
-# Release a new version:
-#   git tag kiosk-v1.2.3 && git push origin kiosk-v1.2.3
-# or run this workflow manually with a version.
+# 1. Build:    git tag kiosk-v1.2.3 && git push origin kiosk-v1.2.3
+#              (or run this workflow manually with a version)
+# 2. Try it on the test PC first. The installer is unsigned, and Windows Smart
+#    App Control refuses some builds and not others (it refused 1.5.1); a kiosk
+#    that is offered a refused installer quits and does not come back. See
+#    "Releasing a kiosk build" in docs/kiosk-handoff.md.
+# 3. Promote:  gh release edit kiosk-v1.2.3 --prerelease=false --latest
+#              (or on github.com: edit the release, untick "Set as a pre-release",
+#              tick "Set as the latest release")
 
 on:
   push:
@@ -67,12 +75,13 @@ jobs:
           # electron-updater reads latest.yml from the repo's *latest* release and
           # downloads the installer from releases/download/<tag>/. The tag name itself
           # can be anything, so we keep the kiosk-v prefix.
+          # Published as a pre-release: kiosks only see it once it is promoted to latest.
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" release/*.exe release/*.blockmap release/latest.yml --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" release/*.exe release/*.blockmap release/latest.yml \
               --repo "$GITHUB_REPOSITORY" \
               --title "Tee24 Bay Kiosk v${{ steps.ver.outputs.version }}" \
-              --notes "Windows installer for the Tee24 Bay Kiosk. Installed kiosks update to this version automatically the next time they open. Download: https://reservations.tee24.golf/desktop-app" \
-              --latest
+              --notes "Windows installer for the Tee24 Bay Kiosk. Once this release is promoted to latest, installed kiosks update to it automatically the next time they open. Download: https://reservations.tee24.golf/desktop-app" \
+              --prerelease
           fi
