@@ -108,7 +108,8 @@ model Location {
   bayAppAutoCancelOnTimeout Boolean @default(false)
   /// Kiosk reads GSPro's player count and charges/alerts for unauthorized guests. Off = reservation unlock only.
   bayAppGuestEnforcement    Boolean @default(false)
-  /// Kiosk Play asks a walk-in how long they want and their phone number, and reserves the bay for them. Off = Play just starts GSPro.
+  /// Kiosk Play asks for a member's phone number (kiosk 1.5+: sign-in, guest allowance, and a reservation
+  /// from now when the bay has none; kiosks up to 1.4.x: duration and phone only). Off = Play just starts GSPro.
   bayAppWalkInBooking       Boolean @default(false)
 
   // Attendance / Door dedupe window (hours between unlocks counted as same visit)
@@ -598,6 +599,9 @@ model MembershipPlan {
   guestAddonCents         Int?
   maxGuests               Int           @default(0)
   dayPassGuestPricing     Json?
+  // Holders play with no guest limit at the bay kiosk (the PGA membership): the
+  // kiosk never shows them the too-many-players prompt.
+  bayUnlimitedGuests      Boolean       @default(false)
   sortOrder               Int           @default(0)
 
   createdAt DateTime @default(now())
@@ -1812,6 +1816,8 @@ model BookingCompanion {
   memberId       String
   /// Playing guests this member's membership includes per visit, at the time they were added
   includedGuests Int      @default(0)
+  /// Their plan has no guest limit at the bay (MembershipPlan.bayUnlimitedGuests), at the time they were added
+  unlimitedGuests Boolean @default(false)
   createdAt      DateTime @default(now())
 
   booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
@@ -1852,6 +1858,43 @@ model GuestViolation {
   @@index([locationId, createdAt])
   @@index([bookingId])
   @@index([memberId])
+}
+
+/// Who is signed in at a bay kiosk. One row per sign-in (Play, or unlocking a
+/// reservation); `endedAt` is set when they sign out, the kiosk closes the
+/// session for inactivity, GSPro exits, or someone else signs in on that kiosk.
+/// A session whose booking has ended counts as over even if `endedAt` is null.
+model BaySession {
+  id              String    @id @default(cuid())
+  locationId      String
+  bayNumber       Int
+  deviceId        String
+  /// The reservation this session plays on (null for an admin on a free bay)
+  bookingId       String?
+  /// How the session relates to that reservation:
+  /// CREATED (made by this sign-in, Play on a free bay) | HOLDER (their own reservation)
+  /// | COMPANION (a member added to it) | STAFF (an admin unlocked it)
+  bookingRole     String?
+  memberId        String?
+  adminId         String?
+  /// MEMBER | PGA | ADMIN | GUEST (a reservation holder who is not a member)
+  kind            String
+  /// Shown on the kiosk: first name and last initial only
+  firstName       String    @default("")
+  lastInitial     String    @default("")
+  /// No guest limit for this session (admins, and plans with bayUnlimitedGuests)
+  unlimitedGuests Boolean   @default(false)
+  startedAt       DateTime  @default(now())
+  /// Last time the kiosk reported GSPro running under this session. Keeps the
+  /// session alive after its reservation has ended while they are still playing.
+  lastActiveAt    DateTime  @default(now())
+  endedAt         DateTime?
+  /// SIGN_OUT | IDLE | GSPRO_EXIT | CANCELLED | REPLACED | EXPIRED
+  endReason       String?
+
+  @@index([deviceId, endedAt])
+  @@index([memberId, endedAt])
+  @@index([bookingId])
 }
 
 model BayAppRegistration {

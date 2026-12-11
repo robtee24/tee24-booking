@@ -1,31 +1,18 @@
 import { useEffect, useState } from 'react';
 import { kiosk, isErr, useServerNow, formatCountdown } from '../shared/bridge';
-import type { KioskState, WalkInPlan } from '../shared/types';
+import type { KioskState } from '../shared/types';
 import { PlayIcon, WrenchIcon, GearIcon, HelpIcon, CalendarIcon } from '../shared/Icons';
 import { Logo } from '../shared/Logo';
-import { PlayFlow } from './PlayFlow';
+import { AppBanner } from './AppBanner';
 import { TodaySchedule } from './TodaySchedule';
-
-type AskPlan = Exclude<WalkInPlan, { mode: 'launch' }>;
 
 export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; onSetupHelp: () => void; onSettings: () => void }) {
   const [launching, setLaunching] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [plan, setPlan] = useState<AskPlan | null>(null);
-  // Bumped every time the player is asked, so a re-check starts the flow again from its first step.
-  const [asked, setAsked] = useState(0);
   const [err, setErr] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
-  const [booked, setBooked] = useState(0);
   const now = useServerNow(state.serverOffsetMs);
   const s = state.settings;
   const bayLabel = s.bayName ? `Bay ${s.bayNumber} · ${s.bayName}` : `Bay ${s.bayNumber}`;
   const running = state.launcher.running;
-
-  // The "reserved until" note belongs to one session; drop it when that session is over.
-  useEffect(() => {
-    if (!running) setNote(null);
-  }, [running]);
 
   // A start that fails after Play has returned (GSPro never appeared, or closed
   // while starting) only arrives through the state stream. It used to be dropped,
@@ -39,36 +26,13 @@ export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; on
     return () => clearTimeout(t);
   }, [launchErr, running]);
 
-  /** Ask the server what Play should do. Anything but "ask the player" means launch. */
-  async function check(): Promise<AskPlan | null> {
-    const r: unknown = await kiosk.playCheck();
-    if (isErr(r)) return null;
-    const p = r as WalkInPlan;
-    return p.mode === 'confirm' || p.mode === 'walkin' ? p : null;
-  }
-
+  /**
+   * Play starts GSPro straight away. Where sign-in is switched on, main puts the
+   * sign-in modal over the screen while GSPro loads, and closes GSPro again if
+   * nobody signs in.
+   */
   async function play() {
-    if (checking || launching) return;
-    setErr(null);
-    setNote(null);
-    setChecking(true);
-    const p = await check();
-    setChecking(false);
-    if (p) return ask(p);
-    await launch();
-  }
-
-  function ask(p: AskPlan) {
-    setAsked((n) => n + 1);
-    setPlan(p);
-  }
-
-  async function launch(reservedNote?: string) {
-    setPlan(null);
-    if (reservedNote) {
-      setNote(reservedNote);
-      setBooked((n) => n + 1);
-    }
+    if (launching) return;
     setLaunching(true);
     setErr(null);
     const r = await kiosk.play();
@@ -79,24 +43,14 @@ export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; on
     else if (st.lastError) setErr(`GSPro started. Launch monitor: ${st.lastError}`);
   }
 
-  /** The bay was booked by someone else while this player was choosing. */
-  async function replan(message: string) {
-    setPlan(null);
-    setChecking(true);
-    const p = await check();
-    setChecking(false);
-    if (!p) return launch();
-    // The "booked at…" modal explains itself; a fresh set of durations needs the reason.
-    if (p.mode === 'walkin') setErr(message);
-    ask(p);
-  }
-
   const cd = state.countdown;
   const cdLeft = cd ? new Date(cd.until).getTime() - now : null;
   // Play pressed, GSPro process not seen yet: keep the home screen up with a status.
   const starting = running && !state.launcher.gsproPid;
   const signingOut = state.signingOut;
-  const busy = launching || checking || starting || signingOut;
+  const busy = launching || starting || signingOut;
+  // Signed in with GSPro closed: they unlocked a reservation from this screen, or closed GSPro themselves.
+  const session = !running && !signingOut ? state.session : null;
 
   return (
     <div className="home">
@@ -128,13 +82,16 @@ export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; on
 
       <div className="home-center">
         <div style={{ width: 'min(980px, 100%)' }}>
+          <AppBanner />
           <div className="home-actions">
             <button className="tile tile-play" onClick={play} disabled={busy}>
               <span className="tile-icon">{busy ? <span className="spinner" /> : <PlayIcon size={34} />}</span>
-              <h2>{signingOut ? 'Signing out…' : starting ? 'Starting GSPro…' : 'Play'}</h2>
+              <h2>{signingOut ? (state.closingUnsigned ? 'Closing GSPro…' : 'Signing out…') : starting ? 'Starting GSPro…' : 'Play'}</h2>
               <p>
                 {signingOut
-                  ? 'Closing GSPro and the launch monitor. Play is ready again in a few seconds.'
+                  ? state.closingUnsigned
+                    ? 'Nobody signed in. Play is ready again in a few seconds.'
+                    : 'Closing GSPro and the launch monitor. Play is ready again in a few seconds.'
                   : starting
                     ? 'This can take up to a minute. The screen switches to GSPro as soon as it opens.'
                     : /IDRAMonitor\.exe$/i.test(s.launchMonitorPath) ? 'Starts GSPro with the IDRA launch monitor.' : 'Starts the launch monitor and GSPro.'}
@@ -146,12 +103,21 @@ export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; on
               <p>Bay setup walkthrough and the troubleshooting guide.</p>
             </button>
           </div>
-          {note && !err && <div className="success" style={{ marginTop: 20 }}>{note}</div>}
-          {err && !plan && <div className="error" style={{ marginTop: 20 }}>{err}</div>}
+          {session && !err && (
+            <div className="success row between" style={{ marginTop: 20 }}>
+              <span>
+                Signed in as <b>{session.firstName}{session.lastInitial ? ` ${session.lastInitial}.` : ''}</b>. Press Play to start.
+              </span>
+              <button className="btn" style={{ minHeight: 40, padding: '6px 16px', fontSize: 16 }} onClick={() => kiosk.signOut()}>
+                Sign out
+              </button>
+            </div>
+          )}
+          {err && <div className="error" style={{ marginTop: 20 }}>{err}</div>}
           {state.lastError && !state.online && (
             <div className="hint" style={{ marginTop: 14, textAlign: 'center' }}>Offline — reservations will sync when the connection returns.</div>
           )}
-          <TodaySchedule now={now} bayNumber={s.bayNumber} refreshKey={`${running}|${state.status?.currentBooking?.id ?? ''}|${booked}`} />
+          <TodaySchedule now={now} bayNumber={s.bayNumber} refreshKey={`${running}|${state.status?.currentBooking?.id ?? ''}|${state.session?.id ?? ''}`} />
         </div>
       </div>
 
@@ -160,7 +126,6 @@ export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; on
         <span>Tee24 Bay Kiosk v{state.version}</span>
       </div>
 
-      {plan && <PlayFlow key={asked} plan={plan} bayLabel={`Bay ${s.bayNumber}`} notice={err} onLaunch={launch} onCancel={() => { setPlan(null); setErr(null); }} onReplan={replan} />}
     </div>
   );
 }

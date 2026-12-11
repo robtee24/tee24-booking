@@ -177,6 +177,14 @@ a {
   min-height: 76px;
   font-variant-numeric: tabular-nums;
 }
+/* PhonePad's field only shows the number (keys are read from the window), so it always looks ready. */
+.phone-display {
+  border-color: var(--green);
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25);
+  user-select: none;
+  cursor: default;
+  caret-color: transparent;
+}
 .label {
   display: block;
   font-size: 14px;
@@ -313,6 +321,71 @@ a {
   flex: 1;
   display: grid;
   place-items: center;
+}
+/* "Download the Tee24 Mobile App", above the Play / Setup Help tiles */
+.app-banner {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  margin-bottom: 24px;
+  padding: 18px 22px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(34, 197, 94, 0.35);
+  background: linear-gradient(120deg, rgba(34, 197, 94, 0.16) 0%, var(--card) 55%);
+}
+.app-banner-icon {
+  flex: 0 0 auto;
+  width: 96px;
+  height: 96px;
+  border-radius: 22px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+.app-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+.app-banner-text h3 {
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  line-height: 1.15;
+}
+.app-banner-text p {
+  margin-top: 6px;
+  font-size: 18px;
+  color: var(--text-2);
+}
+.app-banner-stores {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 18px;
+}
+.app-store {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.app-store-badge {
+  height: 40px;
+  width: auto;
+  display: block;
+}
+/* QR codes are always dark on white, whatever is behind them, so phones read them. */
+.qr {
+  display: block;
+  background: #fff;
+  border-radius: 10px;
+  padding: 5px;
+}
+@media (max-height: 900px) {
+  .tile {
+    min-height: 220px;
+  }
+  .app-banner {
+    margin-bottom: 16px;
+    padding: 12px 18px;
+  }
 }
 .home-actions {
   display: grid;
@@ -922,6 +995,14 @@ a {
   color: var(--text);
   font-variant-numeric: tabular-nums;
 }
+/* An hour or more away (h:mm:ss): smaller, so it stays inside the chip. */
+.fab-countdown b.long {
+  font-size: 14px;
+}
+.fab-tab b.long {
+  font-size: 10px;
+  text-transform: none;
+}
 
 /* "Back to kiosk" card shown in the (widened) strip while an admin is in an IDRA tool */
 .maint {
@@ -1096,6 +1177,104 @@ a {
 .players-actions .btn {
   flex: 1 1 220px;
 }
+/* Too-many-players: figures on the left, the other member's phone number on the right */
+.players-body {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  gap: 28px;
+  align-items: start;
+}
+.players-summary-col {
+  grid-template-columns: 1fr;
+  margin-bottom: 0;
+}
+.players-summary-col .players-stat {
+  padding: 12px;
+}
+.players-ask {
+  font-size: 24px;
+  font-weight: 800;
+  margin-bottom: 4px;
+}
+.players-foot {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+}
+/* What it costs when a guest is not covered: under the buttons it applies to */
+.fine-print {
+  margin-top: 14px;
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.08);
+  color: #fde68a;
+  font-size: 16px;
+  line-height: 1.4;
+  text-align: center;
+}
+.players-foot .fine-print {
+  margin-top: 0;
+}
+/* This modal carries a keypad and two rows of buttons: keep it clear of scrolling. */
+.players-body {
+  padding-top: 18px;
+  padding-bottom: 18px;
+}
+.players-body .keypad {
+  margin-top: 12px;
+  gap: 8px;
+}
+.players-body .key {
+  height: 54px;
+}
+/* The hint under the question, or the answer to the last number entered. Fixed height. */
+.players-msg {
+  min-height: 52px;
+  max-width: 600px;
+  margin: 0 auto 10px;
+  padding: 4px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 1.35;
+}
+.players-msg.muted {
+  font-size: 16px;
+}
+.players-body .input-xl {
+  min-height: 64px;
+  font-size: 30px;
+}
+.players-foot {
+  padding-top: 16px;
+  padding-bottom: 20px;
+}
+.modal-error {
+  margin: 16px auto 0;
+  max-width: 480px;
+}
+/* "No active membership": two QR codes side by side */
+.join-options {
+  display: flex;
+  justify-content: center;
+  gap: 48px;
+}
+.join-option {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.join-option strong {
+  margin-top: 8px;
+  font-size: 20px;
+}
+.join-option span {
+  font-size: 14px;
+  color: var(--text-3);
+}
 
 .countdown-big {
   font-size: 72px;
@@ -1131,6 +1310,11 @@ a {
 }
 .key:active {
   background: rgba(255, 255, 255, 0.16);
+}
+.key-go,
+.key-go:hover {
+  background: var(--green);
+  color: #052e16;
 }
 .sched {
   list-style: none;
@@ -1825,4 +2009,40 @@ a {
   width: 36px;
   height: 36px;
   border-width: 4px;
+}
+
+/* Short screens (a 1080p display at 150%, a laptop): smaller keys in every modal.
+   Last in the file so it wins over the rules above. */
+@media (max-height: 820px) {
+  .modal-head {
+    padding-top: 20px;
+  }
+  .modal-head h1 {
+    font-size: 30px;
+  }
+  .modal-body {
+    padding-top: 16px;
+    padding-bottom: 16px;
+  }
+  .keypad {
+    margin-top: 12px;
+    gap: 8px;
+  }
+  .key,
+  .players-body .key {
+    height: 52px;
+    font-size: 24px;
+  }
+  .input-xl,
+  .players-body .input-xl {
+    min-height: 56px;
+    font-size: 28px;
+  }
+  .modal-foot {
+    padding-top: 14px;
+    padding-bottom: 18px;
+  }
+  .countdown-big {
+    font-size: 48px;
+  }
 }

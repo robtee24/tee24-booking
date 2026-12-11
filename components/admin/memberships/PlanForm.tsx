@@ -64,6 +64,7 @@ export function PlanForm({
         guestAddonCents: !isDayPass && form.guestAddon.trim() !== "" ? toCents(form.guestAddon) : null,
         maxGuests: isDayPass ? tiers.length : form.guestAddon.trim() !== "" ? Number(form.maxGuests) || 0 : 0,
         dayPassGuestPricing: isDayPass && tiers.length ? tiers : null,
+        bayUnlimitedGuests: form.bayUnlimitedGuests,
         sortOrder: Number(form.sortOrder) || 0,
         archived: form.archived,
       };
@@ -156,6 +157,13 @@ export function PlanForm({
             </div>
           )}
           {!isDayPass && !isRecurring && <p className="mt-2 text-apple-xs text-apple-text-tertiary">Guest add-ons are billed with each period; for one-off plans the add-on is charged once.</p>}
+          <label className="mt-4 flex items-start gap-2 text-apple-sm text-apple-text">
+            <input type="checkbox" checked={form.bayUnlimitedGuests} onChange={(e) => set("bayUnlimitedGuests", e.target.checked)} className="mt-0.5 h-4 w-4 rounded accent-apple-blue" />
+            <span>
+              No guest limit at the bay
+              <span className="block text-apple-xs text-apple-text-tertiary">For the PGA membership. Holders sign in at the bay kiosk with their phone number and are never asked about extra players or guest fees.</span>
+            </span>
+          </label>
         </Card>
 
         <Card>

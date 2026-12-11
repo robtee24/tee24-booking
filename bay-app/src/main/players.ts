@@ -1,20 +1,23 @@
 import log from 'electron-log';
-import { addCompanionMember, createGuestViolation, type Booking, type PlayerAllowance } from './api';
+import { addCompanionMember, createGuestViolation, type Booking, type SessionPlayers } from './api';
 import type { GsproScreen } from './screen';
 
 /**
  * Too-many-players enforcement.
  *
- * The server tells us how many people the current booking allows on the bay
- * (member + their guest allowance + any other members who identified
- * themselves at the kiosk). The screen watcher tells us how many players
- * GSPro shows. When players > allowed we raise an alert the overlay renders as
- * a blocking modal; the player can
- *   - fix it (remove a player / exit the game — exiting is reported to the
- *     admin console with a timestamp, nothing is charged),
- *   - identify other members by phone (raises the allowance), or
- *   - acknowledge the per-guest charge and proceed, which records a violation
- *     the admin console shows as an alert.
+ * The server tells us how many people may play on the bay (the signed-in
+ * member + their guest allowance + any other members who identified themselves
+ * at the kiosk + guests paid for at the kiosk). The screen watcher tells us how
+ * many players GSPro shows. When players > allowed we raise an alert the
+ * overlay renders as a blocking modal; the player can
+ *   - enter another member's phone number (raises the allowance),
+ *   - add a guest for the guest fee (raises the allowance by one),
+ *   - press "Additional players are authorized", which lets them play on and
+ *     records the event for a manual review in the admin console, or
+ *   - go back and remove a player in GSPro.
+ *
+ * Admins and members on a plan with no guest limit are never checked: the
+ * server sends no allowance for them.
  */
 
 export interface PlayersAlert {
@@ -26,23 +29,31 @@ export interface PlayersAlert {
   bookingId: string;
 }
 
+/** What the last add-member / add-guest answer said about this bay (for the modal). */
+export interface LocalAllowance {
+  allowedPlayers: number | null;
+  companions: { firstName: string; lastInitial: string }[];
+}
+
 export interface PlayersState {
   alert: PlayersAlert | null;
-  /** Last allowance returned by the server after "Other players are members" (for the modal) */
-  allowance: PlayerAllowance | null;
-  /** Just acknowledged: the modal shows a short "you're good to go" until dismissed */
+  /** Latest allowance learned at the kiosk, before the next status poll catches up */
+  allowance: LocalAllowance | null;
+  /** "Additional players are authorized" was just pressed: the modal says what happens next until dismissed */
   done: PlayersAlert | null;
 }
 
 const SNOOZE_MS = 30_000;
 const DONE_VISIBLE_MS = 15_000;
+/** Stands in for "no limit" when an added member lifts it (a PGA membership holder). */
+const NO_LIMIT = 99;
 
 let snoozedUntil = 0;
-/** bookingId → highest player count already acknowledged (charged) */
+/** bookingId → highest player count already answered with "Additional players are authorized" */
 const acknowledged = new Map<string, number>();
-/** bookingId → allowance learned from add-member before the next status poll */
+/** bookingId → allowance learned at the kiosk before the next status poll */
 const localAllowed = new Map<string, number>();
-let lastAllowance: PlayerAllowance | null = null;
+let lastAllowance: LocalAllowance | null = null;
 let done: { alert: PlayersAlert; until: number } | null = null;
 
 export function getPlayersState(alert: PlayersAlert | null): PlayersState {
@@ -54,7 +65,7 @@ export function dismissDone() {
   done = null;
 }
 
-export function evaluatePlayers(booking: Booking | null, screen: GsproScreen): PlayersAlert | null {
+export function evaluatePlayers(booking: Pick<Booking, 'id' | 'players'> | null, screen: GsproScreen): PlayersAlert | null {
   if (!booking || !booking.players) return null;
   const serverAllowed = booking.players.allowedPlayers;
   if (serverAllowed == null) return null; // not enforced for this booking
@@ -75,47 +86,42 @@ export function evaluatePlayers(booking: Booking | null, screen: GsproScreen): P
   };
 }
 
-/** Player ticked the box and pressed Proceed / Continue: charge + admin alert. */
-export async function proceed(alert: PlayersAlert) {
+/**
+ * "Additional players are authorized": they play on, and the admin console gets
+ * an alert to review. The same count is not asked about again on this booking.
+ */
+export async function authorize(alert: PlayersAlert) {
   const v = await createGuestViolation({
     bookingId: alert.bookingId,
     screen: alert.screen,
-    action: 'PROCEEDED',
+    action: 'AUTHORIZED',
     playerCount: alert.playerCount,
     allowedPlayers: alert.allowedPlayers,
   });
   acknowledged.set(alert.bookingId, Math.max(acknowledged.get(alert.bookingId) ?? 0, alert.playerCount));
-  log.warn(`[players] violation ${v.id}: ${alert.playerCount} players / ${alert.allowedPlayers} allowed (${alert.screen}), $${v.feeCents / 100}`);
+  log.warn(`[players] flagged for review ${v.id}: ${alert.playerCount} players / ${alert.allowedPlayers} allowed (${alert.screen}); said the extra players are authorized`);
   done = { alert, until: Date.now() + DONE_VISIBLE_MS };
   return v;
 }
 
-/** Player chose "Exit the game": no charge, but the admin console gets a timestamped alert. */
-export async function reportExit(alert: PlayersAlert) {
-  try {
-    const v = await createGuestViolation({
-      bookingId: alert.bookingId,
-      screen: alert.screen,
-      action: 'EXITED',
-      playerCount: alert.playerCount,
-      allowedPlayers: alert.allowedPlayers,
-    });
-    log.info(`[players] exit reported (${v.id}): ${alert.playerCount} players / ${alert.allowedPlayers} allowed (${alert.screen})`);
-  } catch (e) {
-    log.warn('[players] could not report exit', (e as Error).message);
-  }
+/** The server's answer after a member or a guest was added through the signed-in session. */
+export function noteAllowance(bookingId: string, p: SessionPlayers | null) {
+  if (!p) return;
+  lastAllowance = { allowedPlayers: p.allowedPlayers, companions: p.companions.map((c) => ({ firstName: c.firstName, lastInitial: c.lastInitial })) };
+  localAllowed.set(bookingId, p.allowedPlayers ?? NO_LIMIT);
+  log.info(`[players] allowance on ${bookingId} is now ${p.allowedPlayers ?? 'unlimited'}`);
 }
 
-/** "Other players are members": add one by phone; returns the new allowance. */
-export async function addMember(bookingId: string, phone: string) {
+/** Add a member by phone where nobody is signed in (sign-in at Play switched off). */
+export async function addMemberWithoutSession(bookingId: string, phone: string) {
   const a = await addCompanionMember(bookingId, phone);
-  lastAllowance = a;
-  if (a.allowedPlayers != null) localAllowed.set(bookingId, a.allowedPlayers);
-  log.info(`[players] companion added (${a.added?.firstName ?? '?'}); allowed now ${a.allowedPlayers}`);
-  return a;
+  lastAllowance = { allowedPlayers: a.allowedPlayers, companions: a.companions.map((c) => ({ firstName: c.firstName, lastInitial: c.lastInitial })) };
+  localAllowed.set(bookingId, a.allowedPlayers ?? NO_LIMIT);
+  log.info(`[players] companion added (${a.added?.firstName ?? '?'}); allowed now ${a.allowedPlayers ?? 'unlimited'}`);
+  return { added: a.added ?? null, allowedPlayers: a.allowedPlayers };
 }
 
-/** "Remove a player" / exiting: hide the modal briefly so they can act in GSPro. */
+/** "Remove a player": hide the modal briefly so they can act in GSPro. */
 export function snooze(ms = SNOOZE_MS) {
   snoozedUntil = Date.now() + ms;
 }

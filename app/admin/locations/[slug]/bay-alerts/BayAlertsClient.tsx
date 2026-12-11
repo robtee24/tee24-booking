@@ -92,6 +92,10 @@ export function BayAlertsClient({ slug, timezone, initialItems, focusId }: { slu
                         <Badge tone="info" size="sm">
                           <LogOut className="h-3 w-3" /> Exited the game · no charge
                         </Badge>
+                      ) : it.action === "AUTHORIZED" ? (
+                        <Badge tone="warn" size="sm">
+                          Said {it.extraGuests} extra {it.extraGuests === 1 ? "player is" : "players are"} authorized · {usd(it.feeCents)} if not
+                        </Badge>
                       ) : (
                         <Badge tone="warn" size="sm">
                           Continued · {it.extraGuests} unauthorized · {usd(it.feeCents)}
@@ -109,7 +113,7 @@ export function BayAlertsClient({ slug, timezone, initialItems, focusId }: { slu
                       )}
                     </div>
                     <div className="mt-1 text-apple-xs text-apple-text-secondary">
-                      {it.action === "EXITED" ? "Exited" : "Acknowledged"} {fmt(it.acknowledgedAt, timezone, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })}
+                      {it.action === "EXITED" ? "Exited" : it.action === "AUTHORIZED" ? "Pressed “Additional players are authorized”" : "Acknowledged"} {fmt(it.acknowledgedAt, timezone, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" })}
                       {it.booking ? (
                         <>
                           {" · "}
@@ -140,7 +144,7 @@ export function BayAlertsClient({ slug, timezone, initialItems, focusId }: { slu
                       rows={4}
                       value={notes[it.id] ?? it.reviewNotes ?? ""}
                       onChange={(e) => setNotes((n) => ({ ...n, [it.id]: e.target.value }))}
-                      placeholder={it.action === "EXITED" ? "e.g. Spoke with the member; group left after the warning." : "e.g. Charged $100 to card on file."}
+                      placeholder={it.action === "EXITED" ? "e.g. Spoke with the member; group left after the warning." : it.action === "AUTHORIZED" ? "e.g. Checked the cameras: the extra player was a member. No charge." : "e.g. Charged $100 to card on file."}
                     />
                     <Button size="sm" onClick={() => void review(it.id)} loading={busy === "review" + it.id} iconLeft={<Check className="h-4 w-4" />}>
                       {it.reviewedAt ? "Update review" : "Mark reviewed"}

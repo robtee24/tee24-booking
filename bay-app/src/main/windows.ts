@@ -1,5 +1,5 @@
 import { BrowserWindow, screen, app } from 'electron';
-import { execFile } from 'child_process';
+import { execFile, spawn, type ChildProcess } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import log from 'electron-log';
@@ -71,11 +71,12 @@ export function createHome(): BrowserWindow {
 
 /**
  * Toolbar layouts (width × height in DIP):
- *  - strip: the collapse handle, five 76 px buttons and the countdown chip;
+ *  - strip: the collapse handle, four 76 px buttons (Help, League, Export,
+ *           Sign Out) and the next-reservation countdown chip;
  *  - tab:   the strip collapsed to a single "expand" handle on the screen edge;
  *  - wide:  the "Back to kiosk" card used while an admin is in an IDRA tool.
  */
-const TOOLBAR_STRIP = { width: 92, height: 490 };
+const TOOLBAR_STRIP = { width: 92, height: 404 };
 /** Extra height while the reservation countdown chip is showing under the buttons. */
 const TOOLBAR_COUNTDOWN = 96;
 const TOOLBAR_TAB = { width: 46, height: 104 };
@@ -121,7 +122,7 @@ function toolbarTarget(): Electron.Rectangle {
   return { x: right - strip.width - TOOLBAR_MARGIN, y: top, ...strip };
 }
 
-/** Narrow always-on-top strip hugging the right edge: collapse / Help / Schedule / League / Export / Sign Out / countdown. */
+/** Narrow always-on-top strip hugging the right edge: collapse / Help / League / Export / Sign Out / countdown. */
 export function createToolbar(): BrowserWindow {
   const existing = get('toolbar');
   if (existing) return existing;
@@ -241,21 +242,105 @@ export function createOverlay(): BrowserWindow {
   return win;
 }
 
-export function showOverlay() {
+/**
+ * `keyboard` is false for the countdowns nobody types into (idle, restart).
+ * Taking the keyboard can mean pressing Alt (see focus-window.ps1), which
+ * Windows counts as someone using the PC: the idle warning reset the very
+ * idle clock it was counting down and vanished a second after it appeared,
+ * so an empty bay was never closed.
+ */
+export function showOverlay(keyboard = true) {
   const w = createOverlay();
   if (!w.isVisible()) w.show();
   w.setAlwaysOnTop(true, 'screen-saver');
   w.focus();
+  // The strip is a new window each time it is shown, and a new window opens
+  // on top: without this its buttons sat over the sign-in modal, undimmed.
+  w.moveTop();
+  if (keyboard) keepKeyboardOn(w);
+  else stopKeepingKeyboard();
+}
+
+function focusScript(): string {
+  const packaged = path.join(process.resourcesPath, 'focus-window.ps1');
+  if (app.isPackaged && fs.existsSync(packaged)) return packaged;
+  const dev = path.join(__dirname, '..', '..', 'resources', 'focus-window.ps1');
+  return fs.existsSync(dev) ? dev : packaged;
+}
+
+/**
+ * A modal that is up must have the keyboard, and focus() above cannot make
+ * sure of it: Windows refuses to move the foreground away from a program that
+ * has just had input (the too-many-players modal opens right after a click in
+ * GSPro), other windows take it while the modal is up (the launch monitor and
+ * GSPro opening behind the sign-in modal), and isFocused() goes on saying true
+ * throughout. What was typed then went to GSPro behind the modal: a phone
+ * number ending in Enter started the round.
+ *
+ * resources/focus-window.ps1 watches the real foreground for as long as the
+ * modal is on screen and takes the keyboard back when it is lost. One runs per
+ * modal: started here, stopped in hideOverlay(), and it ends by itself when
+ * the window is hidden. If it gives up (something keeps taking the keyboard)
+ * it is not started again for the same modal.
+ */
+let keeper: ChildProcess | null = null;
+let keeperGaveUp = false;
+function keepKeyboardOn(w: BrowserWindow) {
+  if (keeper || keeperGaveUp || process.platform !== 'win32') return;
+  try {
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', focusScript(), '-Hwnd', w.getNativeWindowHandle().readBigUInt64LE(0).toString()],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    keeper = child;
+    child.stdout?.on('data', (d: Buffer) => {
+      for (const line of String(d).split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+        if (line.startsWith('gave up')) keeperGaveUp = true;
+        log.info(`[windows] modal: ${line}`);
+      }
+    });
+    const gone = () => {
+      if (keeper === child) keeper = null;
+    };
+    child.on('exit', gone);
+    child.on('error', (e) => {
+      // Could not start PowerShell (PC out of memory). Clicks and taps still work.
+      keeperGaveUp = true;
+      log.warn(`[windows] could not watch the keyboard for the modal: ${e.message}`);
+      gone();
+    });
+  } catch (e) {
+    keeperGaveUp = true;
+    log.warn(`[windows] could not watch the keyboard for the modal: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+function stopKeepingKeyboard() {
+  const child = keeper;
+  keeper = null;
+  keeperGaveUp = false;
+  try {
+    child?.kill();
+  } catch {
+    // already gone
+  }
 }
 
 export function hideOverlay() {
+  stopKeepingKeyboard();
   get('overlay')?.hide();
 }
 
 export function showToolbar() {
   const w = createToolbar();
   positionToolbar(w);
-  if (!w.isVisible()) w.showInactive();
+  if (!w.isVisible()) {
+    w.showInactive();
+    // A modal that is up stays over the strip (see showOverlay).
+    const modal = get('overlay');
+    if (modal?.isVisible()) modal.moveTop();
+  }
 }
 
 /**
@@ -337,14 +422,19 @@ function parkScript(): string {
 let parking = false;
 let parkedForPid: number | null = null;
 /** A forced park asked for while one was running; run again when it finishes. */
-let parkQueued: { pid: number; stillWanted: () => boolean } | null = null;
-export function parkHomeBehind(gsproPid: number, force = false, stillWanted: () => boolean = () => true) {
+let parkQueued: { pid: number; stillWanted: () => boolean; giveKeyboard: boolean } | null = null;
+/**
+ * `giveKeyboard: false` only orders the windows and leaves the keyboard where
+ * it is: one of the kiosk's modals is up (sign-in while GSPro loads), and
+ * handing GSPro the keyboard sent what was typed into the modal to GSPro.
+ */
+export function parkHomeBehind(gsproPid: number, force = false, stillWanted: () => boolean = () => true, giveKeyboard = true) {
   const home = get('home');
   if (!home) return;
   if (parking) {
     // The running helper may already be past the point where it looked at the
     // foreground (a modal closed meanwhile), so a forced request must not be lost.
-    if (force) parkQueued = { pid: gsproPid, stillWanted };
+    if (force) parkQueued = { pid: gsproPid, stillWanted, giveKeyboard };
     return;
   }
   if (!force && parkedForPid === gsproPid && !home.isFocused()) return; // already parked
@@ -360,7 +450,7 @@ export function parkHomeBehind(gsproPid: number, force = false, stillWanted: () 
   try {
     execFile(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', parkScript(), '-GsproPid', String(gsproPid), '-HomeHwnd', hwnd, '-WaitMs', '5000'],
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', parkScript(), '-GsproPid', String(gsproPid), '-HomeHwnd', hwnd, '-WaitMs', '5000', ...(giveKeyboard ? [] : ['-KeepForeground'])],
       { windowsHide: true, timeout: 20_000 },
       (err, stdout) => {
         parking = false;
@@ -370,7 +460,7 @@ export function parkHomeBehind(gsproPid: number, force = false, stillWanted: () 
         else giveWay(`exit ${String(code)}${err?.message ? `: ${err.message.split('\n')[0]}` : ''}`);
         const q = parkQueued;
         parkQueued = null;
-        if (q && q.stillWanted()) parkHomeBehind(q.pid, true, q.stillWanted);
+        if (q && q.stillWanted()) parkHomeBehind(q.pid, true, q.stillWanted, q.giveKeyboard);
       },
     );
   } catch (e) {

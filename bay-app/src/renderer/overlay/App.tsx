@@ -1,17 +1,19 @@
 import { useEffect, useState } from 'react';
-import { kiosk, isErr, useKioskState, useServerNow, formatCountdown, formatTime, formatPhoneInput, bookingName } from '../shared/bridge';
+import { kiosk, useKioskState, useServerNow, formatCountdown, formatTime, bookingName } from '../shared/bridge';
 import type { Booking, KioskState } from '../shared/types';
 import { TroubleshootFlow } from '../shared/TroubleshootFlow';
 import { ScheduleView } from '../shared/ScheduleView';
 import { ExportFlow } from '../shared/ExportFlow';
 import { LeagueOverlay } from './LeagueOverlay';
 import { PlayersFlow } from './PlayersFlow';
+import { SignInFlow } from './SignInFlow';
 import { Logo } from '../shared/Logo';
-import { CloseIcon, LockIcon, DeleteIcon, CheckIcon } from '../shared/Icons';
+import { CloseIcon } from '../shared/Icons';
 
 /**
  * Transparent always-on-top overlay. Shows exactly one modal at a time, driven
- * by main's state machine: unlock → upcoming → help/schedule/export (user-initiated).
+ * by main's state machine: sign-in (Play, or a reservation starting) → upcoming →
+ * help/schedule/export (user-initiated).
  */
 export function App() {
   const state = useKioskState();
@@ -23,7 +25,7 @@ export function App() {
 
   return (
     <div className="overlay">
-      {mode === 'unlock' && booking && deadline && <Unlock booking={booking} deadline={deadline} now={now} tz={tz} />}
+      {mode === 'signin' && state.signin && <SignInFlow prompt={state.signin} booking={booking} deadline={deadline} now={now} tz={tz} state={state} />}
       {mode === 'upcoming' && booking && <Upcoming booking={booking} now={now} tz={tz} state={state} />}
       {mode === 'help' && (
         <Modal title="Help" eyebrow="Troubleshooting" wide onClose={() => kiosk.openOverlay('none')}>
@@ -41,7 +43,7 @@ export function App() {
         </Modal>
       )}
       {mode === 'league' && <LeagueOverlay onClose={() => kiosk.openOverlay('none')} />}
-      {mode === 'signout' && <SignOutConfirm />}
+      {mode === 'signout' && <SignOutConfirm name={state.session?.firstName ?? null} />}
       {mode === 'idle' && deadline && <IdleWarning deadline={deadline} minutes={state.settings.idleCloseMinutes} />}
       {mode === 'restart' && deadline && <RestartNotice deadline={deadline} />}
       {mode === 'players' && (state.players.alert || state.players.done) && (
@@ -50,6 +52,7 @@ export function App() {
           done={!state.players.alert && !!state.players.done}
           allowance={state.players.allowance}
           booking={booking}
+          session={state.session}
         />
       )}
     </div>
@@ -87,14 +90,17 @@ function IdleWarning({ deadline, minutes }: { deadline: string; minutes: number 
 
 // ---------- Sign out: one confirmation, because it closes GSPro mid-round ----------
 
-function SignOutConfirm() {
+function SignOutConfirm({ name }: { name: string | null }) {
   const [busy, setBusy] = useState(false);
   return (
     <div className="modal" style={{ textAlign: 'center' }}>
       <div className="modal-head" style={{ textAlign: 'center' }}>
         <div className="eyebrow">Sign out</div>
         <h1>Finished playing?</h1>
-        <p>Signing out closes GSPro and the launch monitor and returns this bay to the home screen. A round in progress is not saved.</p>
+        <p>
+          Signing out {name ? `signs ${name} out of this bay, ` : ''}closes GSPro and the launch monitor and returns the bay to the home screen for the next member. A round in
+          progress is not saved.
+        </p>
       </div>
       <div className="modal-foot" style={{ justifyContent: 'center', borderTop: 'none', paddingTop: 28 }}>
         <button className="btn btn-lg" disabled={busy} onClick={() => kiosk.openOverlay('none')}>
@@ -165,104 +171,26 @@ export function Modal({ title, eyebrow, children, onClose, wide, footer, logo }:
   );
 }
 
-// ---------- Unlock: reservation has started; member enters phone ----------
-
-function Unlock({ booking, deadline, now, tz }: { booking: Booking; deadline: string; now: number; tz?: string }) {
-  const [phone, setPhone] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [done, setDone] = useState(false);
-  const left = new Date(deadline).getTime() - now;
-  const digits = phone.replace(/\D/g, '');
-
-  useEffect(() => {
-    // New booking → reset form
-    setPhone('');
-    setErr(null);
-    setDone(false);
-  }, [booking.id]);
-
-  async function submit() {
-    if (digits.length < 10) return setErr('Enter the 10-digit phone number used for the reservation.');
-    setBusy(true);
-    setErr(null);
-    const r = await kiosk.checkIn(booking.id, digits);
-    setBusy(false);
-    if (isErr(r)) return setErr(r.status === 403 ? 'That number doesn’t match this reservation. Try the number you booked with.' : r.error);
-    setDone(true);
-  }
-
-  function key(k: string) {
-    if (k === 'del') return setPhone((p) => p.replace(/\D/g, '').slice(0, -1));
-    setPhone((p) => (p.replace(/\D/g, '') + k).slice(0, 10));
-  }
-
-  if (done) {
-    return (
-      <div className="modal" style={{ textAlign: 'center', padding: 48 }}>
-        <div style={{ width: 88, height: 88, borderRadius: '50%', background: 'rgba(34,197,94,0.2)', color: '#86efac', display: 'grid', placeItems: 'center', margin: '0 auto 20px' }}>
-          <CheckIcon size={44} />
-        </div>
-        <h1 style={{ fontSize: 36, fontWeight: 800 }}>You’re all set, {booking.firstName}!</h1>
-        <p className="muted" style={{ marginTop: 10, fontSize: 20 }}>Bay unlocked until {formatTime(booking.end, tz)}. Have a great round.</p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="modal">
-      <div className="modal-head" style={{ textAlign: 'center' }}>
-        <div className="eyebrow">Reservation starting</div>
-        <h1>Reservation for {bookingName(booking)}</h1>
-        <p>{formatTime(booking.start, tz)} – {formatTime(booking.end, tz)} · Enter the phone number you booked with to unlock the bay.</p>
-      </div>
-      <div className="modal-body" style={{ textAlign: 'center' }}>
-        <div className={`countdown-big ${left < 60_000 ? 'bad' : left < 180_000 ? 'warn' : ''}`}>{formatCountdown(left)}</div>
-        <div className="tiny" style={{ marginTop: 6 }}>to unlock before this reservation is released</div>
-
-        <div style={{ maxWidth: 380, margin: '22px auto 0' }}>
-          <input
-            className="input input-xl"
-            inputMode="tel"
-            autoFocus
-            placeholder="(555) 555-5555"
-            value={formatPhoneInput(phone)}
-            onChange={(e) => setPhone(e.target.value.replace(/\D/g, '').slice(0, 10))}
-            onKeyDown={(e) => e.key === 'Enter' && submit()}
-          />
-        </div>
-        <div className="keypad">
-          {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((k) => (
-            <button key={k} className="key" onClick={() => key(k)}>{k}</button>
-          ))}
-          <button className="key" onClick={() => key('del')} aria-label="Delete"><DeleteIcon size={26} /></button>
-          <button className="key" onClick={() => key('0')}>0</button>
-          <button className="key" style={{ background: 'var(--green)', color: '#052e16' }} disabled={busy || digits.length < 10} onClick={submit} aria-label="Unlock">
-            {busy ? <span className="spinner" /> : <LockIcon size={26} />}
-          </button>
-        </div>
-        {err && <div className="error" style={{ marginTop: 16, maxWidth: 480, marginLeft: 'auto', marginRight: 'auto' }}>{err}</div>}
-      </div>
-    </div>
-  );
-}
-
 // ---------- Upcoming: heads-up N minutes before a reservation ----------
 
 function Upcoming({ booking, now, tz, state }: { booking: Booking; now: number; tz?: string; state: KioskState }) {
   const left = new Date(booking.start).getTime() - now;
   const mins = Math.max(1, Math.ceil(left / 60_000));
-  const warn = state.status?.location.bayAppWarningMinutes ?? 10;
+  const name = bookingName(booking);
+  const locks = !!state.status?.location.bayAppEnabled;
   return (
     <div className="modal">
       <div className="modal-head" style={{ textAlign: 'center' }}>
         <div className="eyebrow">Heads up</div>
-        <h1>Reservation in {mins} min for {bookingName(booking)}</h1>
-        <p>This bay is reserved from {formatTime(booking.start, tz)} to {formatTime(booking.end, tz)}. Please wrap up your round so the bay is ready on time.</p>
+        <h1>A reservation starts in {mins} {mins === 1 ? 'minute' : 'minutes'}</h1>
+        <p>
+          {name} has this bay from {formatTime(booking.start, tz)} to {formatTime(booking.end, tz)}.
+          {locks ? ` This screen locks at ${formatTime(booking.start, tz)}, when the reservation starts.` : ''} Please wrap up your round so the bay is ready on time.
+        </p>
       </div>
       <div className="modal-body" style={{ textAlign: 'center' }}>
         <div className={`countdown-big ${left < 120_000 ? 'bad' : left < 300_000 ? 'warn' : ''}`}>{formatCountdown(left)}</div>
-        <div className="tiny" style={{ marginTop: 6 }}>until the reservation starts (notified {warn} minutes ahead)</div>
+        <div className="tiny" style={{ marginTop: 6 }}>{locks ? 'until the screen locks for this reservation' : 'until the reservation starts'}</div>
       </div>
       <div className="modal-foot" style={{ justifyContent: 'center' }}>
         <button className="btn btn-primary btn-lg" onClick={() => kiosk.acceptUpcoming(booking.id)}>

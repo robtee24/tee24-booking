@@ -1,0 +1,579 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+// ---------- A small in-memory stand-in for the tables the service touches ----------
+
+type Row = Record<string, unknown>;
+const tables = {
+  booking: [] as Row[],
+  baySession: [] as Row[],
+  bookingCompanion: [] as Row[],
+  admin: [] as Row[],
+  member: [] as Row[],
+  visit: [] as Row[],
+};
+let registrations: Record<string, Row> = {};
+let bayDisabled = false;
+let seq = 0;
+
+/** Just enough of Prisma's `where`: equality, null, in, not, date ranges and OR. */
+function matches(row: Row, where: Row | undefined): boolean {
+  if (!where) return true;
+  for (const [key, cond] of Object.entries(where)) {
+    if (key === "OR") {
+      if (!(cond as Row[]).some((w) => matches(row, w))) return false;
+      continue;
+    }
+    const v = row[key];
+    if (cond === null) {
+      if (v != null) return false;
+    } else if (cond instanceof Date) {
+      if (!(v instanceof Date) || v.getTime() !== cond.getTime()) return false;
+    } else if (typeof cond === "object") {
+      const c = cond as { in?: unknown[]; not?: unknown; lt?: Date; lte?: Date; gt?: Date; gte?: Date };
+      if (c.in && !c.in.includes(v)) return false;
+      if ("not" in c && v === c.not) return false;
+      const t = v instanceof Date ? v.getTime() : null;
+      if (c.lt && !(t != null && t < c.lt.getTime())) return false;
+      if (c.lte && !(t != null && t <= c.lte.getTime())) return false;
+      if (c.gt && !(t != null && t > c.gt.getTime())) return false;
+      if (c.gte && !(t != null && t >= c.gte.getTime())) return false;
+    } else if (v !== cond) return false;
+  }
+  return true;
+}
+
+function apply(row: Row, data: Row) {
+  for (const [k, v] of Object.entries(data)) {
+    if (v && typeof v === "object" && !(v instanceof Date) && "increment" in (v as Row)) row[k] = ((row[k] as number) ?? 0) + ((v as { increment: number }).increment);
+    else row[k] = v;
+  }
+}
+
+const byStart = (order: Row | undefined) => (a: Row, b: Row) => {
+  const [field, dir] = Object.entries(order ?? { start: "asc" })[0];
+  const d = (a[field] as Date).getTime() - (b[field] as Date).getTime();
+  return dir === "desc" ? -d : d;
+};
+
+/** A booking as the service reads it, with the members added to it. */
+const withCompanions = (b: Row | undefined) =>
+  b
+    ? {
+        ...b,
+        companions: tables.bookingCompanion
+          .filter((c) => c.bookingId === b.id)
+          .map((c) => ({ ...c, member: tables.member.find((m) => m.id === c.memberId) })),
+      }
+    : null;
+
+const db = {
+  bayAppRegistration: { findUnique: vi.fn(async ({ where }: { where: { deviceId: string } }) => registrations[where.deviceId] ?? null) },
+  bay: { findUnique: vi.fn(async () => ({ disabled: bayDisabled })), findFirst: vi.fn(async () => ({ id: "bay-row" })) },
+  admin: { findUnique: vi.fn(async ({ where }: { where: Row }) => tables.admin.find((a) => matches(a, where)) ?? null) },
+  member: {
+    findUnique: vi.fn(async ({ where }: { where: Row }) => tables.member.find((m) => matches(m, where)) ?? null),
+    findFirst: vi.fn(async () => null),
+  },
+  booking: {
+    findFirst: vi.fn(async ({ where, orderBy }: { where: Row; orderBy?: Row }) => withCompanions(tables.booking.filter((b) => matches(b, where)).sort(byStart(orderBy))[0])),
+    findUnique: vi.fn(async ({ where }: { where: Row }) => withCompanions(tables.booking.find((b) => matches(b, where)))),
+    findMany: vi.fn(async ({ where }: { where: Row }) => tables.booking.filter((b) => matches(b, where))),
+    create: vi.fn(async ({ data }: { data: Row }) => {
+      const row = { id: `bk${++seq}`, canceledAt: null, guestCount: 0, paidGuestCount: 0, guestFeeCents: 0, guestInvoiceId: null, ...data };
+      tables.booking.push(row);
+      return row;
+    }),
+    update: vi.fn(async ({ where, data }: { where: Row; data: Row }) => {
+      const row = tables.booking.find((b) => matches(b, where))!;
+      apply(row, data);
+      return row;
+    }),
+    updateMany: vi.fn(async ({ where, data }: { where: Row; data: Row }) => {
+      const rows = tables.booking.filter((b) => matches(b, where));
+      rows.forEach((r) => apply(r, data));
+      return { count: rows.length };
+    }),
+  },
+  baySession: {
+    findFirst: vi.fn(async ({ where }: { where: Row }) => tables.baySession.filter((s) => matches(s, where)).sort(byStart({ startedAt: "desc" }))[0] ?? null),
+    findMany: vi.fn(async ({ where }: { where: Row }) => tables.baySession.filter((s) => matches(s, where))),
+    create: vi.fn(async ({ data }: { data: Row }) => {
+      const row = { id: `s${++seq}`, endedAt: null, endReason: null, ...data };
+      tables.baySession.push(row);
+      return row;
+    }),
+    updateMany: vi.fn(async ({ where, data }: { where: Row; data: Row }) => {
+      const rows = tables.baySession.filter((s) => matches(s, where));
+      rows.forEach((r) => apply(r, data));
+      return { count: rows.length };
+    }),
+  },
+  bookingCompanion: {
+    findMany: vi.fn(async ({ where }: { where: Row }) => tables.bookingCompanion.filter((c) => matches(c, where))),
+    upsert: vi.fn(async ({ where, create, update }: { where: { bookingId_memberId: Row }; create: Row; update: Row }) => {
+      const hit = tables.bookingCompanion.find((c) => matches(c, where.bookingId_memberId));
+      if (hit) return apply(hit, update);
+      tables.bookingCompanion.push({ id: `c${++seq}`, createdAt: NOW, ...create });
+    }),
+  },
+  visit: {
+    findFirst: vi.fn(async ({ where }: { where: Row }) => tables.visit.find((v) => matches(v, where)) ?? null),
+    create: vi.fn(async ({ data }: { data: Row }) => {
+      const row = { id: `v${++seq}`, ...data };
+      tables.visit.push(row);
+      return row;
+    }),
+  },
+};
+vi.mock("@/lib/db", () => ({ getPrisma: () => db }));
+vi.mock("@/lib/events", () => ({ emitMemberEvent: vi.fn() }));
+vi.mock("@/lib/admin-notify", () => ({ adminNotify: vi.fn() }));
+
+/** Phone (last 10 digits) -> member, the way findMemberByPhone answers. */
+const phoneBook: Record<string, string> = {};
+vi.mock("@/services/mobile-auth.service", () => ({
+  findMemberByPhone: vi.fn(async (e164: string) => {
+    const id = phoneBook[e164.replace(/\D/g, "").slice(-10)];
+    return id ? tables.member.find((m) => m.id === id) : null;
+  }),
+}));
+
+type Access = { eligible: boolean; included: number; unlimited: boolean };
+const access: Record<string, Access> = {};
+vi.mock("@/services/mobile-booking-access.service", () => ({
+  GUEST_PLAY_FEE_CENTS: 2500,
+  UNAUTHORIZED_GUEST_FEE_CENTS: 5000,
+  getBookingAccess: vi.fn(async (memberId: string) => {
+    const a = access[memberId] ?? { eligible: false, included: 0, unlimited: false };
+    return { eligible: a.eligible, reason: a.eligible ? "ACTIVE" : "NO_MEMBERSHIP", title: a.eligible ? "The Gilmore" : "No active membership", message: "Only active members and pass holders can reserve bays.", guests: { included: a.included, unlimited: a.unlimited } };
+  }),
+}));
+
+const billing = { createInvoice: vi.fn(), chargeInvoiceWithDefaultCard: vi.fn() };
+vi.mock("@/services/billing.service", () => billing);
+
+import { addGuest, addMember, getLiveSession, sessionIsLive, signIn, signOut, SESSION_ACTIVE_GRACE_MS } from "./bay-session.service";
+
+// ---------- Fixtures ----------
+
+const NOW = new Date("2026-12-11T20:00:20.000Z");
+const at = (minutesFromNow: number) => new Date(Date.UTC(2026, 11, 11, 20, 0, 0) + minutesFromNow * 60_000);
+const later = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+
+const ANNA = "9315550101"; // member, covers herself only
+const BEN = "9315550102"; // member with one included guest
+const PGA = "9315550103"; // PGA membership: no guest limit
+const LAPSED = "9315550104"; // a member record with no active membership
+const STAFF = "9315550199"; // admin
+const STRANGER = "9315550000";
+
+function register(deviceId: string, bayNumber: number, location: Row = {}) {
+  registrations[deviceId] = {
+    locationId: "loc1",
+    bayNumber,
+    location: { timezone: "America/Chicago", organizationId: "org1", bayAppEnabled: true, bayAppWalkInBooking: true, maxBookingMinutes: 180, ...location },
+  };
+}
+
+function member(id: string, phone: string, firstName: string, lastName: string, a: Access) {
+  tables.member.push({ id, firstName, lastName, email: `${firstName.toLowerCase()}@example.com`, organizationId: "org1" });
+  phoneBook[phone] = id;
+  access[id] = a;
+}
+
+function reservation(row: Row) {
+  const b = { canceledAt: null, checkedInAt: null, memberId: null, phone: "", lastName: "", guestCount: 0, paidGuestCount: 0, guestFeeCents: 0, guestInvoiceId: null, locationId: "loc1", bayNumber: 11, ...row };
+  tables.booking.push(b);
+  return b;
+}
+
+const session = (id: string) => tables.baySession.find((s) => s.id === id)!;
+const booking = (id: string) => tables.booking.find((b) => b.id === id)!;
+
+async function play(phone: string, minutes = 60, deviceId = "dev11", when = NOW) {
+  const r = await signIn({ deviceId, phone, minutes }, when);
+  if (r.step !== "ready") throw new Error(`expected ready, got ${r.step}`);
+  return r;
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  for (const t of Object.values(tables)) t.length = 0;
+  for (const k of Object.keys(phoneBook)) delete phoneBook[k];
+  for (const k of Object.keys(access)) delete access[k];
+  registrations = {};
+  bayDisabled = false;
+  seq = 0;
+  register("dev11", 11);
+  register("dev12", 12);
+  member("m-anna", ANNA, "Anna", "Reyes", { eligible: true, included: 0, unlimited: false });
+  member("m-ben", BEN, "Ben", "Ortiz", { eligible: true, included: 1, unlimited: false });
+  member("m-pga", PGA, "Matt", "Snyder", { eligible: true, included: 0, unlimited: true });
+  member("m-lapsed", LAPSED, "Lee", "Park", { eligible: false, included: 0, unlimited: false });
+  tables.admin.push({ id: "a1", phone: `+1${STAFF}`, name: "Robert Gilliam", role: "FULL", locations: [] });
+  billing.createInvoice.mockImplementation(async () => ({ id: `inv${++seq}` }));
+  billing.chargeInvoiceWithDefaultCard.mockResolvedValue({});
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+
+// ---------- Tests ----------
+
+describe("sessionIsLive", () => {
+  const s = { endedAt: null, lastActiveAt: NOW };
+  it("is live while its reservation is running, however long ago the kiosk reported in", () => {
+    expect(sessionIsLive({ ...s, lastActiveAt: later(-120) }, { end: later(5), canceledAt: null }, NOW)).toBe(true);
+  });
+  it("outlives the reservation only while the kiosk keeps reporting GSPro running", () => {
+    const ended = { end: later(-30), canceledAt: null };
+    expect(sessionIsLive({ ...s, lastActiveAt: later(-1) }, ended, NOW)).toBe(true);
+    expect(sessionIsLive({ ...s, lastActiveAt: new Date(NOW.getTime() - SESSION_ACTIVE_GRACE_MS) }, ended, NOW)).toBe(false);
+    expect(sessionIsLive({ ...s, lastActiveAt: later(-10) }, null, NOW)).toBe(false);
+  });
+  it("is over once signed out, and a cancelled reservation does not hold it open", () => {
+    expect(sessionIsLive({ ...s, endedAt: NOW }, { end: later(5), canceledAt: null }, NOW)).toBe(false);
+    expect(sessionIsLive({ ...s, lastActiveAt: later(-10) }, { end: later(5), canceledAt: NOW }, NOW)).toBe(false);
+  });
+});
+
+describe("signIn on a free bay", () => {
+  it("refuses a number that is not a member, and a member with no active membership", async () => {
+    await expect(signIn({ deviceId: "dev11", phone: STRANGER }, NOW)).rejects.toMatchObject({ status: 404, code: "MEMBER_NOT_FOUND" });
+    await expect(signIn({ deviceId: "dev11", phone: LAPSED }, NOW)).rejects.toMatchObject({ status: 403, code: "MEMBERSHIP_INACTIVE", data: { firstName: "Lee" } });
+    await expect(signIn({ deviceId: "dev11", phone: "555" }, NOW)).rejects.toMatchObject({ status: 400, code: "INVALID_PHONE" });
+    expect(tables.booking).toHaveLength(0);
+    expect(tables.baySession).toHaveLength(0);
+  });
+
+  it("is off unless the location has sign-in or the locks switched on", async () => {
+    register("dev11", 11, { bayAppEnabled: false, bayAppWalkInBooking: false });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 409, code: "SIGN_IN_OFF" });
+    // Locks only: there is no reservation to unlock, and Play does not reserve the bay.
+    register("dev11", 11, { bayAppEnabled: true, bayAppWalkInBooking: false });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 409, code: "SIGN_IN_OFF" });
+    await expect(signIn({ deviceId: "nope", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 404, code: "DEVICE_NOT_REGISTERED" });
+  });
+
+  it("asks an active member how long they want, without reserving anything yet", async () => {
+    const r = await signIn({ deviceId: "dev11", phone: `(931) 555-0101` }, NOW);
+    if (r.step !== "duration") throw new Error(`expected duration, got ${r.step}`);
+    expect(r.member).toEqual({ firstName: "Anna", lastInitial: "R" });
+    expect(r.options.map((o) => o.minutes)).toEqual([30, 60, 90, 120, 150, 180]);
+    expect(r.options[0].end).toBe(at(30).toISOString());
+    expect(r.next).toBeNull();
+    expect(tables.booking).toHaveLength(0);
+    expect(tables.baySession).toHaveLength(0);
+  });
+
+  it("reserves the bay from now in the member's name, checked in, and signs them in", async () => {
+    const r = await play(BEN, 90);
+    const b = booking(r.booking!.id);
+    expect(b).toMatchObject({ locationId: "loc1", bayNumber: 11, memberId: "m-ben", firstName: "Ben", lastName: "Ortiz", email: "ben@example.com", phone: `+1${BEN}`, checkedInAt: NOW });
+    expect(b.start).toEqual(at(0));
+    expect(b.end).toEqual(at(90));
+    expect(r.created).toBe(true);
+    expect(r.session).toMatchObject({ kind: "MEMBER", firstName: "Ben", lastInitial: "O", unlimitedGuests: false, bookingId: b.id });
+    expect(session(r.session.id)).toMatchObject({ bookingRole: "CREATED", memberId: "m-ben", deviceId: "dev11", bayNumber: 11 });
+    // Ben plus the one guest his membership includes.
+    expect(r.players).toMatchObject({ allowedPlayers: 2, includedGuests: 1, unlimited: false, guestFeeCents: 2500, unauthorizedGuestFeeCents: 5000, canAddGuest: true });
+    expect(tables.visit).toHaveLength(1);
+    expect(tables.visit[0]).toMatchObject({ memberId: "m-ben", bookingId: b.id, type: "WALK_IN", source: "BAY_APP" });
+  });
+
+  it("never runs into the next reservation", async () => {
+    reservation({ id: "nx", firstName: "Chris", lastName: "Brown", phone: "+19315550777", start: at(105), end: at(165) });
+    const plan = await signIn({ deviceId: "dev11", phone: ANNA }, NOW);
+    if (plan.step !== "duration") throw new Error("expected duration");
+    expect(plan.options.map((o) => o.minutes)).toEqual([30, 60, 90, 105]);
+    expect(plan.next).toMatchObject({ id: "nx", firstName: "Chris", lastInitial: "B" });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA, minutes: 180 }, NOW)).rejects.toMatchObject({ status: 400, code: "INVALID_DURATION" });
+    const r = await play(ANNA, 105);
+    expect(booking(r.booking!.id).end).toEqual(at(105));
+  });
+
+  it("refuses when someone else's reservation is about to start", async () => {
+    reservation({ id: "nx", firstName: "Chris", lastName: "Brown", phone: "+19315550777", start: later(0.5), end: at(60) });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 409, code: "RESERVATION_SOON" });
+  });
+
+  it("lets a member in early on their own reservation instead of making a second one", async () => {
+    reservation({ id: "mine", memberId: "m-anna", firstName: "Anna", lastName: "Reyes", phone: `+1${ANNA}`, start: at(20), end: at(80) });
+    const r = await signIn({ deviceId: "dev11", phone: ANNA }, NOW);
+    if (r.step !== "ready") throw new Error("expected ready");
+    expect(r.created).toBe(false);
+    expect(r.booking).toMatchObject({ id: "mine", checkedInAt: NOW.toISOString() });
+    expect(tables.booking).toHaveLength(1);
+    expect(session(r.session.id)).toMatchObject({ bookingRole: "HOLDER", bookingId: "mine" });
+  });
+
+  it("refuses a closed bay", async () => {
+    bayDisabled = true;
+    await expect(signIn({ deviceId: "dev11", phone: ANNA, minutes: 60 }, NOW)).rejects.toMatchObject({ status: 409, code: "BAY_DISABLED" });
+  });
+});
+
+describe("signIn on a reserved bay", () => {
+  it("checks in the holder by the phone number on the reservation, member or not", async () => {
+    reservation({ id: "cur", firstName: "Chris", lastName: "Brown", phone: "(931) 555-0777", start: at(0), end: at(60) });
+    const r = await signIn({ deviceId: "dev11", phone: "9315550777" }, NOW);
+    if (r.step !== "ready") throw new Error("expected ready");
+    expect(booking("cur").checkedInAt).toEqual(NOW);
+    expect(r.session).toMatchObject({ kind: "GUEST", firstName: "Chris", lastInitial: "B" });
+    // No member on the reservation: nothing to check players against.
+    expect(r.players).toMatchObject({ allowedPlayers: null, canAddGuest: false });
+  });
+
+  it("checks in the member the reservation belongs to even with a lapsed membership", async () => {
+    reservation({ id: "cur", memberId: "m-lapsed", firstName: "Lee", lastName: "Park", phone: "+19315559999", start: at(0), end: at(60) });
+    const r = await signIn({ deviceId: "dev11", phone: LAPSED }, NOW);
+    expect(r).toMatchObject({ step: "ready", session: { kind: "MEMBER", firstName: "Lee" } });
+  });
+
+  it("refuses anyone else, and tells them who has the bay", async () => {
+    reservation({ id: "cur", memberId: "m-ben", firstName: "Ben", lastName: "Ortiz", phone: `+1${BEN}`, start: at(0), end: at(60) });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA, minutes: 60 }, NOW)).rejects.toMatchObject({ status: 403, code: "RESERVED", data: { booking: { id: "cur", firstName: "Ben", lastInitial: "O" } } });
+    await expect(signIn({ deviceId: "dev11", phone: STRANGER }, NOW)).rejects.toMatchObject({ code: "RESERVED" });
+    expect(booking("cur").checkedInAt).toBeNull();
+    expect(tables.baySession).toHaveLength(0);
+  });
+
+  it("lets a member who was added to the bay back in, once the holder has unlocked it", async () => {
+    reservation({ id: "cur", memberId: "m-ben", firstName: "Ben", lastName: "Ortiz", phone: `+1${BEN}`, start: at(0), end: at(60) });
+    tables.bookingCompanion.push({ id: "c0", bookingId: "cur", memberId: "m-anna", includedGuests: 0, unlimitedGuests: false, createdAt: NOW });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ code: "RESERVED" });
+    booking("cur").checkedInAt = NOW;
+    const r = await signIn({ deviceId: "dev11", phone: ANNA }, NOW);
+    if (r.step !== "ready") throw new Error("expected ready");
+    expect(session(r.session.id)).toMatchObject({ bookingRole: "COMPANION", memberId: "m-anna" });
+  });
+});
+
+describe("admins and the PGA membership", () => {
+  it("an admin unlocks someone else's reservation with no guest limit", async () => {
+    reservation({ id: "cur", memberId: "m-ben", firstName: "Ben", lastName: "Ortiz", phone: `+1${BEN}`, start: at(0), end: at(60) });
+    const r = await signIn({ deviceId: "dev11", phone: STAFF }, NOW);
+    if (r.step !== "ready") throw new Error("expected ready");
+    expect(r.session).toMatchObject({ kind: "ADMIN", firstName: "Robert", lastInitial: "G", unlimitedGuests: true, bookingId: "cur" });
+    expect(r.players).toMatchObject({ allowedPlayers: null, unlimited: true, canAddGuest: false });
+    expect(booking("cur").checkedInAt).toEqual(NOW);
+    expect(session(r.session.id)).toMatchObject({ bookingRole: "STAFF", adminId: "a1", memberId: null });
+  });
+
+  it("an admin plays on a free bay without reserving it or picking a time", async () => {
+    const r = await signIn({ deviceId: "dev11", phone: STAFF }, NOW);
+    expect(r).toMatchObject({ step: "ready", booking: null, players: null, session: { kind: "ADMIN", unlimitedGuests: true, bookingId: null } });
+    expect(tables.booking).toHaveLength(0);
+  });
+
+  it("an admin without access to this location is treated like anyone else", async () => {
+    tables.admin[0].role = "SCOPED";
+    await expect(signIn({ deviceId: "dev11", phone: STAFF }, NOW)).rejects.toMatchObject({ code: "MEMBER_NOT_FOUND" });
+    tables.admin[0].locations = [{ locationId: "loc1" }];
+    expect(await signIn({ deviceId: "dev11", phone: STAFF }, NOW)).toMatchObject({ step: "ready", session: { kind: "ADMIN" } });
+  });
+
+  it("a PGA membership holder signs in like a member but has no guest limit", async () => {
+    const r = await play(PGA, 60);
+    expect(r.session).toMatchObject({ kind: "PGA", firstName: "Matt", unlimitedGuests: true });
+    expect(r.players).toMatchObject({ allowedPlayers: null, unlimited: true, canAddGuest: false });
+    expect(booking(r.booking!.id)).toMatchObject({ memberId: "m-pga" });
+  });
+});
+
+describe("one kiosk at a time", () => {
+  it("refuses a member who is signed in on another bay until they sign out there", async () => {
+    await play(ANNA, 60, "dev11");
+    await expect(signIn({ deviceId: "dev12", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 409, code: "ALREADY_SIGNED_IN", data: { bayNumber: 11 } });
+    await signOut({ deviceId: "dev11", reason: "SIGN_OUT" }, later(5));
+    expect(await signIn({ deviceId: "dev12", phone: ANNA }, later(5))).toMatchObject({ step: "duration" });
+  });
+
+  it("holds the rule on their own reservation too", async () => {
+    await play(ANNA, 60, "dev11");
+    reservation({ id: "second", bayNumber: 12, memberId: "m-anna", firstName: "Anna", lastName: "Reyes", phone: `+1${ANNA}`, start: at(0), end: at(60) });
+    await expect(signIn({ deviceId: "dev12", phone: ANNA }, NOW)).rejects.toMatchObject({ code: "ALREADY_SIGNED_IN" });
+    expect(booking("second").checkedInAt).toBeNull();
+  });
+
+  it("counts a member who was added to another bay", async () => {
+    await play(BEN, 60, "dev11");
+    await addMember({ deviceId: "dev11", phone: ANNA }, NOW);
+    await expect(signIn({ deviceId: "dev12", phone: ANNA }, NOW)).rejects.toMatchObject({ code: "ALREADY_SIGNED_IN", data: { bayNumber: 11 } });
+  });
+
+  it("does not let a member who is playing elsewhere be added to this bay", async () => {
+    await play(ANNA, 60, "dev12");
+    await play(BEN, 60, "dev11");
+    await expect(addMember({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 409, code: "ALREADY_SIGNED_IN", data: { bayNumber: 12 } });
+    expect(tables.bookingCompanion).toHaveLength(0);
+  });
+
+  it("lets the same member back in on the same kiosk", async () => {
+    const first = await play(ANNA, 60);
+    // GSPro closed without Sign Out reaching the server: the reservation is still theirs.
+    const again = await signIn({ deviceId: "dev11", phone: ANNA }, later(10));
+    if (again.step !== "ready") throw new Error("expected ready");
+    expect(again.booking!.id).toBe(first.booking!.id);
+    expect(session(first.session.id)).toMatchObject({ endReason: "REPLACED" });
+    expect(tables.booking).toHaveLength(1);
+  });
+
+  it("does not hold admins to it", async () => {
+    await signIn({ deviceId: "dev11", phone: STAFF }, NOW);
+    expect(await signIn({ deviceId: "dev12", phone: STAFF }, NOW)).toMatchObject({ step: "ready" });
+  });
+
+  it("forgets a session nobody is using any more", async () => {
+    const r = await play(ANNA, 30, "dev11");
+    // Their half hour ended and the kiosk has not reported GSPro running since.
+    expect(await signIn({ deviceId: "dev12", phone: ANNA }, later(45))).toMatchObject({ step: "duration" });
+    expect(await getLiveSession("dev11", { now: later(45) })).toBeNull();
+    expect(session(r.session.id)).toMatchObject({ endReason: "EXPIRED" });
+  });
+});
+
+describe("a session that runs past its reservation", () => {
+  it("stays in use while the kiosk reports GSPro running", async () => {
+    const r = await play(ANNA, 30);
+    for (const m of [10, 20, 29, 31, 33, 35, 37, 39]) expect(await getLiveSession("dev11", { playing: true, now: later(m) })).not.toBeNull();
+    // A poll that says GSPro is not running does not end it straight away...
+    expect(await getLiveSession("dev11", { playing: false, now: later(40) })).not.toBeNull();
+    await expect(signIn({ deviceId: "dev12", phone: ANNA }, later(40))).rejects.toMatchObject({ code: "ALREADY_SIGNED_IN" });
+    // ...but it lapses once the kiosk has been quiet for a few minutes.
+    expect(await getLiveSession("dev11", { playing: false, now: later(43) })).toBeNull();
+    expect(session(r.session.id).endedAt).toEqual(later(43));
+  });
+});
+
+describe("signOut", () => {
+  it("ends the reservation the sign-in made, so the bay is free again", async () => {
+    const r = await play(ANNA, 120);
+    expect(await signOut({ deviceId: "dev11", reason: "SIGN_OUT" }, later(40))).toMatchObject({ ended: 1, released: 1 });
+    expect(booking(r.booking!.id).end).toEqual(later(40));
+    expect(session(r.session.id)).toMatchObject({ endedAt: later(40), endReason: "SIGN_OUT" });
+    expect(await signIn({ deviceId: "dev11", phone: BEN }, later(41))).toMatchObject({ step: "duration" });
+  });
+
+  it("does the same for the inactivity close and for GSPro closing, and for a reservation made in advance", async () => {
+    for (const reason of ["IDLE", "GSPRO_EXIT"] as const) {
+      const id = `adv-${reason}`;
+      reservation({ id, bayNumber: 12, memberId: "m-ben", firstName: "Ben", lastName: "Ortiz", phone: `+1${BEN}`, start: at(0), end: at(60) });
+      await signIn({ deviceId: "dev12", phone: BEN }, NOW);
+      expect(await signOut({ deviceId: "dev12", reason }, later(15))).toMatchObject({ released: 1 });
+      expect(booking(id).end).toEqual(later(15));
+      booking(id).canceledAt = NOW; // out of the way for the next round
+    }
+  });
+
+  it("leaves a reservation that has not started yet", async () => {
+    reservation({ id: "mine", memberId: "m-anna", firstName: "Anna", lastName: "Reyes", phone: `+1${ANNA}`, start: at(20), end: at(80) });
+    await signIn({ deviceId: "dev11", phone: ANNA }, NOW);
+    expect(await signOut({ deviceId: "dev11", reason: "SIGN_OUT" }, later(5))).toMatchObject({ ended: 1, released: 0 });
+    expect(booking("mine").end).toEqual(at(80));
+  });
+
+  it("never ends someone else's reservation when an admin or an added member leaves", async () => {
+    reservation({ id: "cur", memberId: "m-ben", firstName: "Ben", lastName: "Ortiz", phone: `+1${BEN}`, start: at(0), end: at(60) });
+    await signIn({ deviceId: "dev11", phone: STAFF }, NOW);
+    expect(await signOut({ deviceId: "dev11", reason: "SIGN_OUT" }, later(5))).toMatchObject({ ended: 1, released: 0 });
+    tables.bookingCompanion.push({ id: "c0", bookingId: "cur", memberId: "m-anna", includedGuests: 0, unlimitedGuests: false, createdAt: NOW });
+    await signIn({ deviceId: "dev11", phone: ANNA }, later(6));
+    expect(await signOut({ deviceId: "dev11", reason: "IDLE" }, later(20))).toMatchObject({ ended: 1, released: 0 });
+    expect(booking("cur").end).toEqual(at(60));
+  });
+
+  it("is harmless when nobody is signed in", async () => {
+    expect(await signOut({ deviceId: "dev11", reason: "SIGN_OUT" }, NOW)).toEqual({ ok: true, ended: 0, released: 0 });
+  });
+});
+
+describe("addMember", () => {
+  it("adds the other member's own allowance to the bay", async () => {
+    const r = await play(ANNA, 60);
+    expect(r.players!.allowedPlayers).toBe(1);
+    const added = await addMember({ deviceId: "dev11", phone: BEN }, NOW);
+    expect(added.added).toMatchObject({ firstName: "Ben", lastInitial: "O", includedGuests: 1 });
+    // Anna + Ben + Ben's included guest.
+    expect(added.players).toMatchObject({ allowedPlayers: 3, companions: [{ firstName: "Ben", lastInitial: "O", includedGuests: 1 }] });
+  });
+
+  it("lifts the limit when the added member holds the PGA membership", async () => {
+    await play(ANNA, 60);
+    expect((await addMember({ deviceId: "dev11", phone: PGA }, NOW)).players).toMatchObject({ allowedPlayers: null, unlimited: true });
+  });
+
+  it("refuses a stranger, an inactive member, the player themselves, and a bay with nobody signed in", async () => {
+    await expect(addMember({ deviceId: "dev11", phone: BEN }, NOW)).rejects.toMatchObject({ status: 409, code: "NOT_SIGNED_IN" });
+    await play(ANNA, 60);
+    await expect(addMember({ deviceId: "dev11", phone: STRANGER }, NOW)).rejects.toMatchObject({ status: 404, code: "MEMBER_NOT_FOUND" });
+    await expect(addMember({ deviceId: "dev11", phone: LAPSED }, NOW)).rejects.toMatchObject({ status: 403, code: "MEMBER_NOT_ACTIVE" });
+    await expect(addMember({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 409, code: "IS_BOOKER" });
+    await expect(addMember({ deviceId: "dev11", phone: "12" }, NOW)).rejects.toMatchObject({ status: 400, code: "INVALID_PHONE" });
+  });
+});
+
+describe("addGuest", () => {
+  it("bills the signed-in member $25 and raises the bay's allowance by one", async () => {
+    const r = await play(BEN, 60); // Ben + 1 included guest
+    const g = await addGuest({ deviceId: "dev11" }, NOW);
+    expect(g).toMatchObject({ feeCents: 2500, charged: true, players: { allowedPlayers: 3, paidGuests: 1 } });
+    expect(billing.createInvoice).toHaveBeenCalledTimes(1);
+    expect(billing.createInvoice.mock.calls[0][0]).toMatchObject({ memberId: "m-ben", locationId: "loc1", organizationId: "org1", dueDate: NOW, lines: [{ quantity: 1, unitCents: 2500 }] });
+    expect(billing.chargeInvoiceWithDefaultCard).toHaveBeenCalledWith(g.invoiceId);
+    expect(booking(r.booking!.id)).toMatchObject({ guestCount: 2, paidGuestCount: 1, guestFeeCents: 2500, guestInvoiceId: g.invoiceId });
+
+    const again = await addGuest({ deviceId: "dev11" }, NOW);
+    expect(again.players).toMatchObject({ allowedPlayers: 4, paidGuests: 2 });
+    // The first invoice stays linked to the reservation; the second is its own invoice.
+    expect(booking(r.booking!.id)).toMatchObject({ guestCount: 3, paidGuestCount: 2, guestFeeCents: 5000, guestInvoiceId: g.invoiceId });
+    expect(billing.createInvoice).toHaveBeenCalledTimes(2);
+  });
+
+  it("bills $25 for each guest when several are added at once, on one invoice", async () => {
+    const r = await play(ANNA, 60); // Anna alone
+    const g = await addGuest({ deviceId: "dev11", count: 2 }, NOW);
+    expect(g).toMatchObject({ feeCents: 5000, count: 2, charged: true, players: { allowedPlayers: 3, paidGuests: 2 } });
+    expect(billing.createInvoice).toHaveBeenCalledTimes(1);
+    expect(billing.createInvoice.mock.calls[0][0]).toMatchObject({ memberId: "m-anna", lines: [{ quantity: 2, unitCents: 2500 }] });
+    expect(booking(r.booking!.id)).toMatchObject({ guestCount: 2, paidGuestCount: 2, guestFeeCents: 5000, guestInvoiceId: g.invoiceId });
+  });
+
+  it("charges nothing when more guests are asked for than the bay has room for", async () => {
+    const r = await play(ANNA, 60);
+    await expect(addGuest({ deviceId: "dev11", count: 8 }, NOW)).rejects.toMatchObject({ status: 409, code: "BAY_FULL", data: { room: 7 } });
+    await expect(addGuest({ deviceId: "dev11", count: 0 }, NOW)).rejects.toMatchObject({ status: 400, code: "INVALID_COUNT" });
+    expect(billing.createInvoice).not.toHaveBeenCalled();
+    expect(booking(r.booking!.id)).toMatchObject({ guestCount: 0, paidGuestCount: 0, guestFeeCents: 0 });
+    expect(await addGuest({ deviceId: "dev11", count: 7 }, NOW)).toMatchObject({ feeCents: 17500, players: { allowedPlayers: 8, canAddGuest: false } });
+  });
+
+  it("still adds the guest when there is no card to charge: the invoice stays on the account", async () => {
+    await play(ANNA, 60);
+    billing.chargeInvoiceWithDefaultCard.mockRejectedValue(new Error("No card on file"));
+    expect(await addGuest({ deviceId: "dev11" }, NOW)).toMatchObject({ charged: false, players: { allowedPlayers: 2 } });
+  });
+
+  it("changes nothing when the invoice cannot be created", async () => {
+    const r = await play(ANNA, 60);
+    billing.createInvoice.mockRejectedValue(new Error("db down"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(addGuest({ deviceId: "dev11" }, NOW)).rejects.toMatchObject({ status: 502, code: "INVOICE_FAILED" });
+    expect(booking(r.booking!.id)).toMatchObject({ guestCount: 0, paidGuestCount: 0, guestFeeCents: 0 });
+  });
+
+  it("stops at eight players on a bay (GSPro's player slots)", async () => {
+    await play(ANNA, 60);
+    for (let i = 0; i < 7; i++) await addGuest({ deviceId: "dev11" }, NOW);
+    await expect(addGuest({ deviceId: "dev11" }, NOW)).rejects.toMatchObject({ status: 409, code: "BAY_FULL" });
+    expect(billing.createInvoice).toHaveBeenCalledTimes(7);
+  });
+
+  it("is refused where no limit applies or nobody is signed in", async () => {
+    await expect(addGuest({ deviceId: "dev11" }, NOW)).rejects.toMatchObject({ code: "NOT_SIGNED_IN" });
+    await play(PGA, 60);
+    await expect(addGuest({ deviceId: "dev11" }, NOW)).rejects.toMatchObject({ status: 409, code: "NOT_NEEDED" });
+    await signIn({ deviceId: "dev12", phone: STAFF }, NOW);
+    await expect(addGuest({ deviceId: "dev12" }, NOW)).rejects.toMatchObject({ code: "NO_RESERVATION" });
+    expect(billing.createInvoice).not.toHaveBeenCalled();
+  });
+});

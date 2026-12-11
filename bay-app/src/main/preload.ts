@@ -24,17 +24,20 @@ const api = {
 
   // Player actions
   play: () => ipcRenderer.invoke('kiosk:play'),
-  /** Before Play: should we warn about a reservation, book a walk-in, or just launch? Never rejects. */
-  playCheck: () => ipcRenderer.invoke('kiosk:playCheck'),
-  /** Reserve this bay from now for `minutes` under `phone` (walk-in). */
-  walkIn: (minutes: number, phone: string) => ipcRenderer.invoke('kiosk:walkIn', minutes, phone),
-  /** Close GSPro and the launch-monitor software and return to the kiosk home screen. */
+  /** Sign the member out, close GSPro and the launch-monitor software and return to the kiosk home screen. */
   signOut: () => ipcRenderer.invoke('kiosk:signOut'),
+  /** Phone number on the sign-in modal. `minutes`: how long to reserve a free bay for, once the server has offered durations. */
+  sessionSignIn: (phone: string, minutes?: number | null) => ipcRenderer.invoke('kiosk:sessionSignIn', phone, minutes ?? null),
+  /** Cancel on the Play sign-in: GSPro closes again. */
+  sessionCancel: () => ipcRenderer.invoke('kiosk:sessionCancel'),
+  /** "Start playing" on the summary after sign-in. `play` starts GSPro if it is not running. */
+  sessionDone: (play?: boolean) => ipcRenderer.invoke('kiosk:sessionDone', !!play),
+  sessionAddMember: (phone: string) => ipcRenderer.invoke('kiosk:sessionAddMember', phone),
+  sessionAddGuest: () => ipcRenderer.invoke('kiosk:sessionAddGuest'),
   openOverlay: (mode: 'help' | 'schedule' | 'export' | 'league' | 'signout' | 'none') => ipcRenderer.invoke('kiosk:overlay', mode),
   /** Tuck the in-game strip against the screen edge (true) or bring its buttons back (false). */
   setToolbarCollapsed: (collapsed: boolean) => ipcRenderer.invoke('kiosk:toolbarCollapsed', !!collapsed),
   acceptUpcoming: (bookingId: string) => ipcRenderer.invoke('kiosk:acceptUpcoming', bookingId),
-  checkIn: (bookingId: string, phone: string) => ipcRenderer.invoke('kiosk:checkIn', bookingId, phone),
   getSchedule: (dateISO?: string) => ipcRenderer.invoke('kiosk:schedule', dateISO),
   getHelp: () => ipcRenderer.invoke('kiosk:help'),
   // GSPro shot-data export → Tee24 app / email
@@ -42,11 +45,13 @@ const api = {
   sendExports: (input: { paths: string[]; delivery: 'APP' | 'EMAIL' | 'BOTH'; bookingId?: string | null; phone?: string | null; email?: string | null }) =>
     ipcRenderer.invoke('kiosk:sendExports', input),
   // Too-many-players modal
-  playersProceed: () => ipcRenderer.invoke('kiosk:playersProceed'),
+  /** "Additional players are authorized": play on, flagged for a manual review. */
+  playersAuthorize: () => ipcRenderer.invoke('kiosk:playersAuthorize'),
   playersAddMember: (phone: string) => ipcRenderer.invoke('kiosk:playersAddMember', phone),
+  /** One more guest for the guest fee, billed to the signed-in member. */
+  playersAddGuest: (count: number) => ipcRenderer.invoke('kiosk:playersAddGuest', count),
   playersSnooze: () => ipcRenderer.invoke('kiosk:playersSnooze'),
   playersDismiss: () => ipcRenderer.invoke('kiosk:playersDismiss'),
-  playersExitGame: () => ipcRenderer.invoke('kiosk:playersExitGame'),
   cancelRestart: () => ipcRenderer.invoke('kiosk:cancelRestart'),
   // League
   leagues: (force?: boolean) => ipcRenderer.invoke('kiosk:leagues', !!force),

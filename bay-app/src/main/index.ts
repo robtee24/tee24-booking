@@ -129,49 +129,40 @@ function registerIpc() {
   handle('kiosk:play', () => {
     poller.setHomeForced(false);
     const st = launchPlay();
-    poller.forcePublish();
+    // Where sign-in is switched on, this is also what puts the sign-in modal
+    // over the screen while GSPro loads.
+    poller.refresh();
     return st;
-  });
-  // Asked before Play starts GSPro: is there a reservation to warn about, or a walk-in to book?
-  // Never blocks play: offline, an older server without the endpoint, or any error all mean "just launch".
-  handle('kiosk:playCheck', async (): Promise<api.WalkInPlan> => {
-    if (!isRegistered()) return { mode: 'launch', reason: 'UNREGISTERED' };
-    if (getLauncherState().running) return { mode: 'launch', reason: 'SESSION_RUNNING' };
-    try {
-      const plan = await api.getWalkInPlan();
-      if (plan?.mode === 'confirm' && plan.next) return plan;
-      if (plan?.mode === 'walkin' && plan.options?.length) return plan;
-      return { mode: 'launch', reason: plan?.mode === 'launch' ? plan.reason : 'NO_OPTIONS' };
-    } catch (e) {
-      log.warn('[walk-in] check failed; starting GSPro without it:', e instanceof Error ? e.message.slice(0, 200) : e);
-      return { mode: 'launch', reason: 'UNAVAILABLE' };
-    }
-  });
-  handle('kiosk:walkIn', async (minutes: number, phone: string) => {
-    const r = await api.createWalkIn(Number(minutes), String(phone ?? ''));
-    log.info(`[walk-in] reserved ${r.booking.id} until ${r.booking.end}`);
-    void poller.pollNow(); // countdown and schedule pick up the new reservation
-    return r;
   });
   handle('kiosk:signOut', () => poller.signOut());
   handle('kiosk:overlay', (mode: 'help' | 'schedule' | 'export' | 'league' | 'signout' | 'none') => poller.setUserMode(mode));
   handle('kiosk:toolbarCollapsed', (collapsed: boolean) => poller.setToolbarCollapsed(!!collapsed));
   handle('kiosk:acceptUpcoming', (id: string) => poller.acceptUpcoming(id));
-  handle('kiosk:checkIn', async (bookingId: string, phone: string) => {
-    const r = await api.checkIn(bookingId, phone);
-    poller.afterCheckIn();
+  // Sign-in modal (Play, and the lock when a reservation starts)
+  handle('kiosk:sessionSignIn', (phone: string, minutes?: number | null) => poller.sessionSignIn(String(phone ?? ''), minutes == null ? null : Number(minutes)));
+  handle('kiosk:sessionCancel', () => poller.sessionCancel());
+  handle('kiosk:sessionDone', (play?: boolean) => {
+    const r = poller.sessionDone();
+    // Signed in from the home screen (the lock came up with GSPro closed): "Start playing" is Play.
+    if (play && !getLauncherState().running) {
+      poller.setHomeForced(false);
+      launchPlay();
+      poller.refresh();
+    }
     return r;
   });
+  handle('kiosk:sessionAddMember', (phone: string) => poller.sessionAddMember(String(phone ?? '')));
+  handle('kiosk:sessionAddGuest', () => poller.sessionAddGuest());
   handle('kiosk:schedule', (dateISO?: string) => api.getSchedule(dateISO));
   handle('kiosk:help', () => api.getHelp());
   handle('kiosk:findExports', () => exportsMod.findRecentCsvs());
   handle('kiosk:sendExports', (input: Parameters<typeof exportsMod.sendExports>[0]) => exportsMod.sendExports(input));
   // Too-many-players modal
-  handle('kiosk:playersProceed', () => poller.playersProceed());
-  handle('kiosk:playersAddMember', (phone: string) => poller.playersAddMember(phone));
+  handle('kiosk:playersAuthorize', () => poller.playersAuthorize());
+  handle('kiosk:playersAddMember', (phone: string) => poller.playersAddMember(String(phone ?? '')));
+  handle('kiosk:playersAddGuest', (count?: number) => poller.playersAddGuest(count == null ? 1 : Number(count)));
   handle('kiosk:playersSnooze', () => poller.playersSnooze());
   handle('kiosk:playersDismiss', () => poller.playersDismiss());
-  handle('kiosk:playersExitGame', () => poller.playersExitGame());
   handle('kiosk:cancelRestart', () => poller.cancelRestart());
   // League
   handle('kiosk:leagues', (force?: boolean) => league.getLeagues(!!force));

@@ -1,9 +1,10 @@
 import { app, powerMonitor } from 'electron';
 import { execFile } from 'child_process';
 import log from 'electron-log';
-import { getStatus, cancelTimeout, type StatusResponse, type Booking } from './api';
+import * as api from './api';
+import { getStatus, cancelTimeout, ApiError, type StatusResponse, type Booking, type SessionInfo, type SessionEndReason, type SignInReady, type SignInResult } from './api';
 import { getSettings, isRegistered, updateSettings, type KioskSettings } from './store';
-import { getLauncherState, onLauncherChange, closeSession, restartSession, type LauncherState } from './launcher';
+import { getLauncherState, onLauncherChange, closeSession, type LauncherState } from './launcher';
 import { rememberRemoteInfo, agentInstalled, readNodeId } from './remote';
 import * as windows from './windows';
 import * as screenWatch from './screen';
@@ -19,15 +20,38 @@ import { courseWipeDue, wipeCourses } from './maintenance';
  * the admin console. Countdowns use server time (serverNow offset) so a wrong
  * PC clock can never fire the wrong modal.
  *
- *  - currentBooking, not checked in  → "unlock" modal (phone entry) until
- *    start + unlockMinutes; then dismissed (and the server is asked to apply
- *    its opt-in auto-cancel rule).
- *  - nextBooking within warning window → "upcoming" modal until accepted;
- *    after accept the toolbar shows a countdown to the start time.
- *  - help / schedule modes are user-initiated from the toolbar or home screen.
+ *  - currentBooking, not checked in  → the screen locks: "signin" modal (phone
+ *    entry, reason "lock") until start + unlockMinutes; then dismissed (and the
+ *    server is asked to apply its opt-in auto-cancel rule). A round already on
+ *    screen stays open behind the modal.
+ *  - nextBooking within warning window → "upcoming" modal until accepted.
+ *  - nextReservation (any time in the next day) → the strip and the home
+ *    screen count down to it. Nothing counts down to the end of the member's
+ *    own reservation, and nothing happens when it ends: they stay signed in
+ *    until they sign out, go idle, close GSPro, or the next reservation locks.
+ *  - help is user-initiated from the strip or the home screen; the schedule
+ *    only from the home screen.
+ *
+ * Sign-in (location switch `bayAppSignIn`): GSPro may only run with someone
+ * signed in on this kiosk. Play starts GSPro straight away and the "signin"
+ * modal (reason "play") covers it while it loads; if nobody signs in, GSPro is
+ * closed again. The server owns who may sign in and what a session is; this
+ * file only shows the modal, reports when the session ends (Sign Out, the
+ * inactivity close, GSPro closing) and never blocks play when the server
+ * cannot be reached.
  */
 
-export type OverlayMode = 'none' | 'unlock' | 'upcoming' | 'help' | 'schedule' | 'export' | 'league' | 'signout' | 'idle' | 'players' | 'restart';
+export type OverlayMode = 'none' | 'signin' | 'upcoming' | 'help' | 'schedule' | 'export' | 'league' | 'signout' | 'idle' | 'players' | 'restart';
+
+/** Why the sign-in modal is up, and how far along it is. */
+export interface SignInPrompt {
+  /** play: GSPro was started and nobody is signed in. lock: a reservation has started on this bay. */
+  reason: 'play' | 'lock';
+  /** phone: waiting for a phone number. summary: signed in; shows who they are and how many may play. */
+  stage: 'phone' | 'summary';
+  /** The server's answer, once signed in */
+  result: SignInReady | null;
+}
 
 /** An admin opened an IDRA tool (GolfIn Launcher); home is hidden until they come back. */
 export type Maintenance = { tool: IdraTool; exe: string; viaLauncher: boolean; startedAt: string } | null;
@@ -41,6 +65,10 @@ export interface KioskState {
   serverOffsetMs: number;
   status: StatusResponse | null;
   overlay: { mode: OverlayMode; booking: Booking | null; deadline: string | null };
+  /** Set while the overlay mode is 'signin' */
+  signin: SignInPrompt | null;
+  /** Who is signed in on this kiosk (the server's answer, corrected by what just happened here) */
+  session: SessionInfo | null;
   /** Countdown shown in the toolbar (ISO server time) */
   countdown: { label: string; until: string } | null;
   launcher: LauncherState;
@@ -53,6 +81,8 @@ export interface KioskState {
   maintenance: Maintenance;
   /** Sign Out was pressed: home is up and GSPro / the launch monitor are being closed */
   signingOut: boolean;
+  /** `signingOut` with nobody signed in (sign-in cancelled or timed out): home says "Closing GSPro", not "Signing out" */
+  closingUnsigned: boolean;
   /** The player tucked the in-game strip away against the screen edge (resets every session) */
   toolbarCollapsed: boolean;
 }
@@ -69,6 +99,8 @@ let state: KioskState = {
   serverOffsetMs: 0,
   status: null,
   overlay: { mode: 'none', booking: null, deadline: null },
+  signin: null,
+  session: null,
   countdown: null,
   launcher: getLauncherState(),
   settings: getSettings(),
@@ -76,14 +108,103 @@ let state: KioskState = {
   players: players.getPlayersState(null),
   maintenance: null,
   signingOut: false,
+  closingUnsigned: false,
   toolbarCollapsed: false,
 };
 
 const acceptedUpcoming = new Set<string>();
 const dismissedUnlock = new Set<string>();
 const cancelRequested = new Set<string>();
-type UserMode = Exclude<OverlayMode, 'unlock' | 'upcoming' | 'idle' | 'players' | 'restart'>;
+type UserMode = Exclude<OverlayMode, 'signin' | 'upcoming' | 'idle' | 'players' | 'restart'>;
 let userMode: UserMode = 'none';
+
+// ---------- Sign-in ----------
+
+/** How long GSPro stays open waiting for a phone number after Play. Every attempt starts it again. */
+const PLAY_SIGNIN_MS = 3 * 60_000;
+/** How long the "you're signed in" summary stays up if nobody presses Start. Every action on it starts it again. */
+const SUMMARY_MS = 2 * 60_000;
+
+/**
+ * What this kiosk knows about the session that the last status poll does not:
+ * someone just signed in, or just signed out. Dropped by the first poll that
+ * started after it was set.
+ */
+let sessionOverride: { value: SessionInfo | null; at: number } | null = null;
+/** A sign-out the server has not confirmed yet. Sent again before every poll until it gets through. */
+let pendingSignOut: SessionEndReason | null = null;
+let signOutInFlight: Promise<void> | null = null;
+/** Sign Out or the inactivity close already told the server; GSPro closing right after must not report again. */
+let sessionEndReported = false;
+/** When "GSPro is running and nobody is signed in" was first seen, and when GSPro closes because of it. */
+let signInSince = 0;
+let signInDeadline = 0;
+/** The server could not be reached when they tried to sign in: this GSPro session runs without one. */
+let signInWaived = false;
+/** Signed in a moment ago; the summary is on screen. */
+let summary: { reason: SignInPrompt['reason']; result: SignInReady; until: number } | null = null;
+/** Reservations unlocked on this kiosk, until the status poll shows them checked in. */
+const unlockedHere = new Set<string>();
+/**
+ * A reservation lock opened while the server could not be reached. An outage
+ * must not keep a member out of the bay they booked, so the lock opens on the
+ * number entered and that number is checked as soon as the server answers
+ * again (verifyProvisional). Held in memory only.
+ */
+let provisional: { bookingId: string; phone: string } | null = null;
+let verifyingProvisional = false;
+
+function currentSession(): SessionInfo | null {
+  if (pendingSignOut) return null;
+  if (sessionOverride) return sessionOverride.value;
+  return state.status?.session ?? null;
+}
+
+function sessionsInUse(st: StatusResponse | null): boolean {
+  return !!st && (!!st.location.bayAppSignIn || st.location.bayAppEnabled);
+}
+
+async function flushSignOut(): Promise<void> {
+  if (signOutInFlight) return signOutInFlight;
+  const reason = pendingSignOut;
+  if (!reason) return;
+  signOutInFlight = api
+    .sessionSignOut(reason)
+    .then((r) => {
+      log.info(`[session] signed out on the server (${reason}): ${r.ended} session(s) ended, ${r.released} reservation(s) released`);
+      if (pendingSignOut === reason) pendingSignOut = null;
+    })
+    .catch((e) => {
+      // Kept for the next poll. Until it gets through the kiosk treats the bay as signed out.
+      log.warn(`[session] sign-out (${reason}) did not reach the server; will retry:`, e instanceof Error ? e.message.slice(0, 200) : e);
+    })
+    .finally(() => {
+      signOutInFlight = null;
+    });
+  return signOutInFlight;
+}
+
+/** The session on this kiosk is over: forget it here and tell the server. */
+function endServerSession(reason: SessionEndReason) {
+  summary = null;
+  if (!isRegistered() || !sessionsInUse(state.status)) return;
+  sessionOverride = { value: null, at: Date.now() };
+  pendingSignOut = reason;
+  void flushSignOut().then(() => schedulePoll(250));
+}
+
+/** Is the sign-in modal owed right now? (GSPro running, sign-in switched on, nobody signed in.) */
+function signInRequired(st: StatusResponse | null, launcher: LauncherState, session: SessionInfo | null): boolean {
+  if (!st || !st.location.bayAppSignIn || st.bay.disabled) return false;
+  if (!launcher.running || session || signInWaived || signingOut || idleClosing) return false;
+  if (!state.online) {
+    // Cannot reach the server, so nobody could sign in anyway. Never block play for that.
+    signInWaived = true;
+    log.warn('[session] offline while GSPro is starting; this session runs without sign-in');
+    return false;
+  }
+  return true;
+}
 
 // ---------- Idle timeout ----------
 //
@@ -104,7 +225,7 @@ function idleWarnSeconds(limitSec: number) {
 }
 let idleClosing = false;
 /**
- * Last moment a reservation prompt (unlock / upcoming / players) covered the
+ * Last moment a reservation prompt (sign-in / upcoming / players) covered the
  * screen. Those prompts block GSPro, so the people at the bay cannot generate
  * input even if they want to keep playing; counting that time as "idle" would
  * close GSPro the instant the unlock window expires (both default to 10 min).
@@ -152,6 +273,10 @@ function evaluateIdle(promptShowing: boolean): KioskState['overlay'] | null {
     log.info(
       `[idle] nothing for ${idle}s (limit ${limit}s; last input ${inputIdle}s ago, last play on screen ${Number.isFinite(playIdle) ? `${playIdle}s ago` : 'never'}, screen ${screenWatch.getScreen().kind}); closing the session`,
     );
+    // Whoever was signed in has left: sign them out so they can use another bay
+    // and this one is free for the next member.
+    sessionEndReported = true;
+    endServerSession('IDLE');
     void closeSession(`idle ${idleCloseMinutes} min`).then(() => afterIdleClose());
     return null;
   }
@@ -259,7 +384,7 @@ function publish() {
   }
   // The strip opens expanded for every new group; collapsing it is one player's choice.
   if (!launcher.running || !launcher.gsproPid) toolbarCollapsed = false;
-  state = { ...state, registered: isRegistered(), settings: getSettings(), launcher, screen: screenWatch.getScreen(), maintenance, signingOut, toolbarCollapsed };
+  state = { ...state, registered: isRegistered(), settings: getSettings(), launcher, screen: screenWatch.getScreen(), maintenance, signingOut, closingUnsigned: signingOut && closingUnsigned, toolbarCollapsed };
   windows.broadcast('kiosk:state', state);
   applyWindows();
 }
@@ -269,7 +394,9 @@ let overlayWasUp = false;
 function applyWindows() {
   const { overlay, launcher } = state;
   const overlayUp = overlay.mode !== 'none';
-  if (overlayUp) windows.showOverlay();
+  // The idle and restart countdowns must not take the keyboard: doing so can
+  // count as input and reset the idle clock they are counting down.
+  if (overlayUp) windows.showOverlay(overlay.mode !== 'idle' && overlay.mode !== 'restart');
   else windows.hideOverlay();
   // A modal just closed. Windows leaves the keyboard with our hidden window
   // rather than giving it back to GSPro, so do that explicitly below.
@@ -302,8 +429,10 @@ function applyWindows() {
   if (inSession) {
     // Home stays visible *under* GSPro (see windows.parkHomeBehind), so GSPro
     // closing reveals the kiosk, never the desktop. Parking also hands GSPro
-    // the keyboard, which is why it runs again whenever a modal closes.
-    windows.parkHomeBehind(launcher.gsproPid!, !wasInSession || modalClosed, sessionStillWanted);
+    // the keyboard, which is why it runs again whenever a modal closes. While
+    // a modal is up the keyboard stays with the modal (the sign-in modal is up
+    // when GSPro's window first appears).
+    windows.parkHomeBehind(launcher.gsproPid!, !wasInSession || modalClosed, sessionStillWanted, !overlayUp);
     windows.showToolbar();
   } else if (inMaintenance) {
     windows.hideHome();
@@ -343,31 +472,32 @@ export function setHomeForced(v: boolean) {
 // ---------- Sign out (toolbar) ----------
 
 let signingOut = false;
+let closingUnsigned = false;
 
 /**
- * The player is done: bring the kiosk home screen up straight away, then close
- * GSPro, the launch-monitor software and the GolfIn Launcher behind it. Home
- * shows "Signing out…" (Play disabled) until GSPro is really gone, so a quick
- * second tap cannot attach to the session that is being closed.
- *
- * The bay's reservation is left alone; this only ends what is on screen.
+ * Bring the kiosk home screen up straight away, then close GSPro, the
+ * launch-monitor software and the GolfIn Launcher behind it: the same close the
+ * inactivity timeout does. Home shows "Signing out…" (Play disabled) until
+ * GSPro is really gone, so a quick second tap cannot attach to the session that
+ * is being closed.
  */
-export async function signOut(): Promise<{ ok: true }> {
+async function closeToHome(why: string): Promise<void> {
   userMode = 'none';
-  if (signingOut) return { ok: true };
+  if (signingOut) return;
   if (!getLauncherState().running) {
     evaluate();
     publish();
-    return { ok: true };
+    return;
   }
   signingOut = true;
+  closingUnsigned = why !== 'player signed out';
   homeForced = true; // home over GSPro now, the same way Ctrl+Shift+T does it
   maintenance = null;
-  log.info('[signout] player signed out; closing the session');
+  log.info(`[signout] ${why}; closing the session`);
   evaluate();
   publish();
   try {
-    await closeSession('sign out');
+    await closeSession(why);
     // The watcher needs a couple of polls to confirm GSPro is gone. Dropping
     // homeForced before that would park home behind a window that is closing.
     const deadline = Date.now() + 15_000;
@@ -379,7 +509,169 @@ export async function signOut(): Promise<{ ok: true }> {
     evaluate();
     publish();
   }
+}
+
+/**
+ * The Sign Out button (in the game strip, or on the home screen while someone
+ * is still signed in): sign the member out on the server, which frees them to
+ * use another bay and ends the time they reserved here, and close everything
+ * back to the home screen.
+ */
+export async function signOut(): Promise<{ ok: true }> {
+  if (signingOut) return { ok: true };
+  // GSPro closing a moment from now must not report a second sign-out.
+  if (getLauncherState().running) sessionEndReported = true;
+  endServerSession('SIGN_OUT');
+  await closeToHome('player signed out');
   return { ok: true };
+}
+
+// ---------- Sign-in actions (overlay) ----------
+
+/** A failed sign-in that is the server's or the network's fault, not the player's. */
+function signInUnavailable(e: unknown): boolean {
+  if (!(e instanceof ApiError)) return true; // no answer at all (offline, timed out)
+  if (e.code === 'SIGN_IN_OFF') return true; // switched off since the last poll
+  if (e.status >= 500) return true;
+  return !e.code && (e.status === 404 || e.status === 405); // a server that predates sign-in
+}
+
+/** No answer at all (offline, timed out), or the server itself failing. */
+function serverDown(e: unknown): boolean {
+  return !(e instanceof ApiError) || e.status >= 500;
+}
+
+/**
+ * The server answers again: check the number that opened a lock during the
+ * outage. The right number becomes a normal sign-in. A wrong one puts the lock
+ * back (or, past the unlock window, asks whoever is playing to sign in).
+ */
+async function verifyProvisional() {
+  const p = provisional;
+  if (!p || verifyingProvisional) return;
+  const cur = state.status?.currentBooking;
+  if (cur?.id !== p.bookingId) {
+    // The reservation is over or was cancelled: nothing to check.
+    provisional = null;
+    return;
+  }
+  verifyingProvisional = true;
+  try {
+    const r = await api.sessionSignIn(p.phone, null);
+    if (provisional !== p) return;
+    if (r.step !== 'ready') throw new ApiError(409, 'That number is not on this reservation.', 'RESERVED');
+    provisional = null;
+    log.info(`[session] ${r.session.firstName} ${r.session.lastInitial}. signed in (${r.session.kind}; number entered during the outage, now confirmed)`);
+    sessionOverride = { value: { ...r.session, guestFeeCents: r.players?.guestFeeCents }, at: Date.now() };
+    pendingSignOut = null;
+    sessionEndReported = false;
+    if (r.booking) unlockedHere.add(r.booking.id);
+    schedulePoll(500);
+  } catch (e) {
+    if (provisional !== p || serverDown(e)) return; // still down: the next poll tries again
+    provisional = null;
+    unlockedHere.delete(p.bookingId);
+    signInWaived = false;
+    log.warn(`[session] the number entered during the outage was refused for reservation ${p.bookingId}; asking again:`, e instanceof Error ? e.message.slice(0, 200) : e);
+  } finally {
+    verifyingProvisional = false;
+    evaluate();
+    publish();
+  }
+}
+
+/**
+ * Phone number entered on the sign-in modal. With no `minutes` on a free bay
+ * the server answers with the durations to offer (`step: 'duration'`).
+ * `step: 'waived'` means the server could not be reached and play goes ahead.
+ */
+export async function sessionSignIn(phone: string, minutes?: number | null): Promise<SignInResult | { step: 'waived' }> {
+  const reason = state.signin?.reason ?? 'play';
+  // They are at the keypad: give them the full time again.
+  if (signInSince) signInDeadline = Date.now() + PLAY_SIGNIN_MS;
+  // A sign-out still on its way has to land first, or it would end the session this creates.
+  await flushSignOut();
+  let r: SignInResult;
+  try {
+    r = await api.sessionSignIn(phone, minutes ?? null);
+  } catch (e) {
+    if (reason === 'play' && signInUnavailable(e)) {
+      signInWaived = true;
+      log.warn('[session] sign-in is unavailable; letting this session play without one:', e instanceof Error ? e.message.slice(0, 200) : e);
+      evaluate();
+      publish();
+      return { step: 'waived' };
+    }
+    const locked = state.overlay.mode === 'signin' ? state.overlay.booking : null;
+    if (reason === 'lock' && locked && serverDown(e)) {
+      provisional = { bookingId: locked.id, phone };
+      unlockedHere.add(locked.id);
+      signInWaived = true;
+      log.warn(`[session] the server cannot be reached; reservation ${locked.id} is unlocked for now and the number will be checked when it answers:`, e instanceof Error ? e.message.slice(0, 200) : e);
+      evaluate();
+      publish();
+      return { step: 'waived' };
+    }
+    if (signInSince) signInDeadline = Date.now() + PLAY_SIGNIN_MS;
+    throw e;
+  }
+  if (signInSince) signInDeadline = Date.now() + PLAY_SIGNIN_MS;
+  if (r.step !== 'ready') return r;
+
+  log.info(`[session] ${r.session.firstName} ${r.session.lastInitial}. signed in (${r.session.kind}${r.created ? ', bay reserved from now' : ''}${r.booking ? `, reservation ${r.booking.id}` : ''})`);
+  sessionOverride = { value: { ...r.session, guestFeeCents: r.players?.guestFeeCents }, at: Date.now() };
+  pendingSignOut = null;
+  sessionEndReported = false;
+  if (r.booking) unlockedHere.add(r.booking.id);
+  players.resetForSession();
+  summary = { reason, result: r, until: Date.now() + SUMMARY_MS };
+  evaluate();
+  publish();
+  schedulePoll(500); // schedule, countdown and the allowance now come from the server
+  return r;
+}
+
+/** "Cancel" on the Play sign-in: nobody signed in, so GSPro closes again. */
+export async function sessionCancel(): Promise<{ ok: true }> {
+  if (state.signin?.reason !== 'play' || state.signin.stage !== 'phone') return { ok: true };
+  await closeToHome('sign-in cancelled');
+  return { ok: true };
+}
+
+/** "Start playing" on the summary shown after sign-in. */
+export function sessionDone(): { ok: true } {
+  summary = null;
+  evaluate();
+  publish();
+  return { ok: true };
+}
+
+function applyPlayers(p: api.SessionPlayers | null) {
+  const bookingId = currentSession()?.bookingId ?? null;
+  if (bookingId) players.noteAllowance(bookingId, p);
+  if (summary) summary = { ...summary, result: { ...summary.result, players: p ?? summary.result.players }, until: Date.now() + SUMMARY_MS };
+  evaluate();
+  publish();
+  schedulePoll(500);
+}
+
+/** Another member's phone number: their own allowance is added to this bay. */
+export async function sessionAddMember(phone: string) {
+  if (summary) summary.until = Date.now() + SUMMARY_MS;
+  const r = await api.sessionAddMember(phone);
+  log.info(`[session] added member ${r.added.firstName} ${r.added.lastInitial}.; allowed now ${r.players?.allowedPlayers ?? 'unlimited'}`);
+  applyPlayers(r.players);
+  return r;
+}
+
+/** `count` more guests, billed to the signed-in member at the guest fee each. */
+export async function sessionAddGuest(count = 1) {
+  if (summary) summary.until = Date.now() + SUMMARY_MS;
+  const n = Math.max(1, Math.floor(Number(count) || 1));
+  const r = await api.sessionAddGuest(n);
+  log.info(`[session] ${n} guest(s) added for $${(r.feeCents / 100).toFixed(2)} (invoice ${r.invoiceId}, ${r.charged ? 'card charged' : 'left on the account'}); allowed now ${r.players?.allowedPlayers ?? 'unlimited'}`);
+  applyPlayers(r.players);
+  return r;
 }
 
 // ---------- IDRA tools (maintenance mode) ----------
@@ -405,8 +697,42 @@ export function endMaintenance() {
   publish();
 }
 
+let launcherWasRunning = false;
+/** A GSPro process was seen during the current session (Play can also fail before one ever appears). */
+let gsproWasUp = false;
+
+/** GSPro starting or going away is what opens and closes a signed-in session. */
+function onLauncher() {
+  const l = getLauncherState();
+  if (l.running && !launcherWasRunning) {
+    sessionEndReported = false;
+    signInWaived = false;
+    signInSince = 0;
+    gsproWasUp = false;
+  }
+  if (l.running && l.gsproPid) gsproWasUp = true;
+  if (!l.running && launcherWasRunning) {
+    // GSPro was closed from inside the game, or crashed: that is the end of the
+    // visit. A Play that never produced a GSPro leaves the member signed in.
+    if (gsproWasUp && !sessionEndReported) {
+      log.info('[session] GSPro closed; signing out');
+      endServerSession('GSPRO_EXIT');
+    }
+    sessionEndReported = false;
+    signInWaived = false;
+    signInSince = 0;
+    // They have left: do not sign them in later on a number entered during an outage.
+    if (gsproWasUp) provisional = null;
+    gsproWasUp = false;
+  }
+  launcherWasRunning = l.running;
+  evaluate();
+  publish();
+}
+
 export function start() {
-  onLauncherChange(() => publish());
+  launcherWasRunning = getLauncherState().running;
+  onLauncherChange(onLauncher);
   screenWatch.onScreenChange(() => {
     evaluate();
     publish();
@@ -433,7 +759,7 @@ export async function pollNow() {
   polling = true;
   try {
     if (!isRegistered()) {
-      state = { ...state, status: null, overlay: { mode: userMode, booking: null, deadline: null }, countdown: null };
+      state = { ...state, status: null, overlay: { mode: userMode, booking: null, deadline: null }, signin: null, session: null, countdown: null };
       publish();
       return;
     }
@@ -448,9 +774,19 @@ export async function pollNow() {
         s = getSettings();
       }
     }
-    const res = await getStatus({ nodeId: s.remoteNodeId });
+    // A sign-out that did not get through goes first, so this poll already reflects it.
+    if (pendingSignOut) await flushSignOut();
+    const pollStartedAt = Date.now();
+    const res = await getStatus({ nodeId: s.remoteNodeId, playing: getLauncherState().running });
     const offset = new Date(res.serverNow).getTime() - Date.now();
     rememberRemoteInfo(res.remote);
+    // This answer is newer than what the kiosk remembered about its own sign-in / sign-out.
+    if (sessionOverride && sessionOverride.at < pollStartedAt) sessionOverride = null;
+    for (const id of unlockedHere) {
+      const b = res.currentBooking?.id === id ? res.currentBooking : res.nextBooking?.id === id ? res.nextBooking : null;
+      if (!b || b.checkedInAt) unlockedHere.delete(id);
+    }
+    if (provisional) setTimeout(() => void verifyProvisional(), 0);
 
     // Keep the local copy of bay details fresh (admin may rename the bay from the web).
     const patch: Partial<KioskSettings> = {};
@@ -473,7 +809,10 @@ export async function pollNow() {
       // Registration was removed server-side (admin reassigned the bay). Fall back to setup.
       log.warn('[poller] device no longer registered');
       updateSettings({ locationId: null, bayNumber: null, bayId: null, setupCompletedAt: null });
-      state = { ...state, status: null, overlay: { mode: 'none', booking: null, deadline: null }, countdown: null, lastError: 'This computer is no longer assigned to a bay.' };
+      sessionOverride = null;
+      pendingSignOut = null;
+      summary = null;
+      state = { ...state, status: null, overlay: { mode: 'none', booking: null, deadline: null }, signin: null, session: null, countdown: null, lastError: 'This computer is no longer assigned to a bay.' };
       publish();
     } else {
       state = { ...state, online: false, lastError: err.message ?? 'Network error' };
@@ -481,7 +820,7 @@ export async function pollNow() {
     }
   } finally {
     polling = false;
-    const active = state.overlay.mode === 'unlock' || state.overlay.mode === 'upcoming';
+    const active = state.overlay.mode === 'signin' || state.overlay.mode === 'upcoming';
     schedulePoll(active ? POLL_ACTIVE_MS : POLL_IDLE_MS);
   }
 }
@@ -489,15 +828,22 @@ export async function pollNow() {
 /** Re-derive overlay + countdown from status and server time. Runs every second. */
 function evaluate() {
   const st = state.status;
+  const launcher = getLauncherState();
+  const session = currentSession();
   let overlay: KioskState['overlay'] = { mode: userMode, booking: null, deadline: null };
   let countdown: KioskState['countdown'] = null;
+  let signin: SignInPrompt | null = null;
+
+  // Just signed in: who they are and how many may play, until they press Start.
+  if (summary && (Date.now() >= summary.until || session?.id !== summary.result.session.id)) summary = null;
 
   if (st && st.location.bayAppEnabled && !st.bay.disabled) {
     const now = serverNow();
     const cur = st.currentBooking;
     const next = st.nextBooking;
+    const unlocked = (b: Booking) => !!b.checkedInAt || unlockedHere.has(b.id);
 
-    if (cur && !cur.checkedInAt) {
+    if (cur && !unlocked(cur)) {
       const deadline = new Date(cur.start).getTime() + st.location.bayAppUnlockMinutes * 60_000;
       if (now >= deadline) {
         if (!dismissedUnlock.has(cur.id)) {
@@ -512,35 +858,72 @@ function evaluate() {
             .catch((err) => log.warn('[poller] cancel-timeout failed', err?.message));
         }
       } else if (!dismissedUnlock.has(cur.id)) {
-        overlay = { mode: 'unlock', booking: cur, deadline: new Date(deadline).toISOString() };
-        countdown = { label: 'Unlock by', until: new Date(deadline).toISOString() };
-      }
-    } else if (cur && cur.checkedInAt) {
-      countdown = { label: 'Session ends', until: cur.end };
-      // Keep the "You're all set" confirmation on screen briefly after check-in.
-      if (celebrate && celebrate.bookingId === cur.id && Date.now() < celebrate.until) {
-        overlay = { mode: 'unlock', booking: cur, deadline: cur.end };
+        // The reservation has started: the screen locks until its holder signs
+        // in. A round on screen stays open behind the lock.
+        overlay = { mode: 'signin', booking: cur, deadline: new Date(deadline).toISOString() };
+        signin = { reason: 'lock', stage: 'phone', result: null };
+        countdown = { label: 'Sign in by', until: new Date(deadline).toISOString() };
       }
     }
 
-    if (overlay.mode !== 'unlock' && next) {
+    // The heads-up is for whoever is on the bay now, not for the member whose
+    // reservation it is (they may have signed in a few minutes early).
+    if (overlay.mode !== 'signin' && next && !unlocked(next) && next.id !== session?.bookingId) {
       if (!acceptedUpcoming.has(next.id)) {
         overlay = { mode: 'upcoming', booking: next, deadline: next.start };
       }
-      if (!countdown) countdown = { label: `${next.firstName}${next.lastInitial ? ` ${next.lastInitial}.` : ''} starts in`, until: next.start };
     }
   }
 
-  // Too many players in GSPro for this booking: blocks until resolved. Sits
-  // above help/schedule/export but below the unlock modal (no booking yet).
-  const alert = overlay.mode === 'unlock' ? null : players.evaluatePlayers(st?.currentBooking ?? null, screenWatch.getScreen());
+  // The strip and the home screen count down to the next reservation on this
+  // bay. There is no timer on the member's own reservation: when it ends and
+  // nobody is booked behind them they stay signed in and play on, and the next
+  // reservation's heads-up and lock are what end their time.
+  if (!countdown && st && !st.bay.disabled) {
+    // A server older than kiosk 1.5 only reports the next reservation inside the warning window.
+    const upcoming = st.nextReservation !== undefined ? st.nextReservation : st.nextBooking;
+    if (upcoming && upcoming.id !== session?.bookingId) countdown = { label: 'Next reservation', until: upcoming.start };
+  }
+
+  if (summary && overlay.mode !== 'signin') {
+    signInSince = 0;
+    overlay = { mode: 'signin', booking: summary.result.booking, deadline: null };
+    signin = { reason: summary.reason, stage: 'summary', result: summary.result };
+  } else if (overlay.mode !== 'signin' && signInRequired(st, launcher, session)) {
+    // GSPro is up (or starting) and nobody is signed in. It closes again if nobody does.
+    if (!signInSince) {
+      signInSince = Date.now();
+      signInDeadline = signInSince + PLAY_SIGNIN_MS;
+      log.info('[session] GSPro is running with nobody signed in; asking for a phone number');
+    }
+    if (Date.now() >= signInDeadline) {
+      signInSince = 0;
+      // closeToHome() re-evaluates and publishes before it returns here.
+      void closeToHome('nobody signed in');
+      if (overlay.mode !== 'upcoming') overlay = { mode: 'none', booking: null, deadline: null };
+    } else {
+      overlay = { mode: 'signin', booking: null, deadline: new Date(Math.round((signInDeadline + state.serverOffsetMs) / 1000) * 1000).toISOString() };
+      signin = { reason: 'play', stage: 'phone', result: null };
+    }
+  } else {
+    signInSince = 0;
+  }
+
+  // Too many players in GSPro for the reservation being played: blocks until
+  // resolved. Sits above help/schedule/export but below the sign-in modal.
+  // Admins and members on a plan with no guest limit are never counted.
+  let counted: Pick<Booking, 'id' | 'players'> | null = st?.currentBooking ?? null;
+  if (session?.unlimitedGuests) counted = null;
+  else if (session?.bookingId && session.bookingId !== counted?.id) counted = session.players ? { id: session.bookingId, players: session.players } : null;
+  const alert = overlay.mode === 'signin' ? null : players.evaluatePlayers(counted, screenWatch.getScreen());
   const playersState = players.getPlayersState(alert);
-  if (alert || (playersState.done && overlay.mode !== 'unlock')) overlay = { mode: 'players', booking: st?.currentBooking ?? null, deadline: null };
+  if (alert || (playersState.done && overlay.mode !== 'signin')) overlay = { mode: 'players', booking: st?.currentBooking ?? null, deadline: null };
 
   // Inactivity warning wins over everything: it is the last thing the player
   // can still react to before GSPro is closed. It never counts down while a
-  // reservation prompt is covering GSPro (see promptBlockedAt).
-  const idle = evaluateIdle(overlay.mode === 'unlock' || overlay.mode === 'upcoming' || overlay.mode === 'players');
+  // reservation prompt is covering GSPro (see promptBlockedAt): the sign-in
+  // modals close GSPro on their own clocks.
+  const idle = evaluateIdle(overlay.mode === 'signin' || overlay.mode === 'upcoming' || overlay.mode === 'players');
   if (idle) overlay = idle;
 
   // Maintenance restart countdown beats everything (the PC is going down).
@@ -556,12 +939,16 @@ function evaluate() {
     }
   }
 
+  if (overlay.mode !== 'signin') signin = null;
+
   const changed =
     overlay.mode !== state.overlay.mode ||
     overlay.booking?.id !== state.overlay.booking?.id ||
     overlay.deadline !== state.overlay.deadline ||
     countdown?.until !== state.countdown?.until ||
     countdown?.label !== state.countdown?.label ||
+    JSON.stringify(signin) !== JSON.stringify(state.signin) ||
+    JSON.stringify(session) !== JSON.stringify(state.session) ||
     JSON.stringify(playersState) !== JSON.stringify(state.players);
 
   // Only on a real change. This used to publish every second until the first
@@ -570,7 +957,7 @@ function evaluate() {
   // way the in-game strip got walked across the screen (see windows.toolbarTarget).
   if (changed || !evaluatedOnce) {
     evaluatedOnce = true;
-    state = { ...state, overlay, countdown, players: playersState };
+    state = { ...state, overlay, signin, session, countdown, players: playersState };
     publish();
   }
 }
@@ -578,23 +965,42 @@ let evaluatedOnce = false;
 
 // ---------- Too-many-players actions ----------
 
-export async function playersProceed() {
+/** "Additional players are authorized": play goes on and the admin console gets an alert to review. */
+export async function playersAuthorize() {
   const alert = state.players.alert;
-  if (!alert) throw new Error('Nothing to acknowledge');
-  const r = await players.proceed(alert);
+  if (!alert) throw new Error('Nothing to authorize');
+  const r = await players.authorize(alert);
   evaluate();
   publish();
   return r;
 }
 
-export async function playersAddMember(phone: string) {
+/** Another member's phone number, from the too-many-players modal. */
+export async function playersAddMember(phone: string): Promise<{ added: { firstName: string; lastInitial: string } | null; allowedPlayers: number | null }> {
+  if (currentSession()?.bookingId) {
+    const r = await sessionAddMember(phone);
+    return { added: r.added, allowedPlayers: r.players?.allowedPlayers ?? null };
+  }
+  // Nobody is signed in (sign-in at Play is switched off): add them to the reservation directly.
   const bookingId = state.players.alert?.bookingId ?? state.status?.currentBooking?.id;
   if (!bookingId) throw new Error('No reservation on this bay');
-  const r = await players.addMember(bookingId, phone);
+  const r = await players.addMemberWithoutSession(bookingId, phone);
   evaluate();
   publish();
   schedulePoll(500); // pick up the server-side allowance too
   return r;
+}
+
+/**
+ * "Add N additional guests", from the too-many-players modal: every player who
+ * is not covered, at the guest fee each. The count is the one on screen now,
+ * never more than the modal showed a price for.
+ */
+export async function playersAddGuest(count = 1) {
+  const shown = state.players.alert?.extraGuests ?? 1;
+  const n = Math.max(1, Math.min(Math.floor(Number(count) || 1), shown));
+  const r = await sessionAddGuest(n);
+  return { feeCents: r.feeCents, count: n, charged: r.charged, allowedPlayers: r.players?.allowedPlayers ?? null };
 }
 
 export function playersSnooze() {
@@ -607,18 +1013,6 @@ export function playersDismiss() {
   players.dismissDone();
   evaluate();
   publish();
-}
-
-export async function playersExitGame() {
-  const alert = state.players.alert;
-  players.snooze(90_000);
-  evaluate();
-  publish();
-  // Tell the admin console (timestamped) even though nothing is charged.
-  if (alert) void players.reportExit(alert);
-  setHomeForced(false);
-  await restartSession('too many players; player chose to exit');
-  forcePublish();
 }
 
 // ---------- Actions from renderer ----------
@@ -642,22 +1036,15 @@ export function setUserMode(mode: UserMode) {
   publish();
 }
 
-let celebrate: { bookingId: string; until: number } | null = null;
-
-export function afterCheckIn() {
-  // Optimistically reflect the check-in until the next poll confirms.
-  if (state.status?.currentBooking) {
-    celebrate = { bookingId: state.status.currentBooking.id, until: Date.now() + 5000 };
-    state = {
-      ...state,
-      status: { ...state.status, currentBooking: { ...state.status.currentBooking, checkedInAt: new Date().toISOString() } },
-    };
-  }
-  evaluate();
-  publish();
-  schedulePoll(1000);
-}
-
 export function forcePublish() {
   publish();
+}
+
+/**
+ * Play was just pressed. The launcher does not announce a session it is still
+ * starting, so pick it up here: the sign-in modal appears with the tap rather
+ * than on the next one-second tick.
+ */
+export function refresh() {
+  onLauncher();
 }

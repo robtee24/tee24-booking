@@ -86,6 +86,67 @@ export interface PlayerAllowance {
   added?: { firstName: string; lastInitial: string; includedGuests: number };
 }
 
+// ---------- Sign-in at the bay (services/bay-session.service.ts on the server) ----------
+
+/** MEMBER: an active member. PGA: a member on a plan with no guest limit. ADMIN: staff. GUEST: a reservation holder who is not a member. */
+export type SessionKind = 'MEMBER' | 'PGA' | 'ADMIN' | 'GUEST';
+
+/** Who is signed in on this kiosk. */
+export interface SessionInfo {
+  id: string;
+  kind: SessionKind;
+  firstName: string;
+  lastInitial: string;
+  /** Admins and PGA membership holders: the player count is never checked. */
+  unlimitedGuests: boolean;
+  /** The reservation they are playing on (null: an admin on a free bay). */
+  bookingId: string | null;
+  startedAt: string;
+  /** Sent by the status poll when that reservation is not the one running now (they played past its end). */
+  players?: BookingPlayers | null;
+  /** What adding a guest at the kiosk costs. */
+  guestFeeCents?: number;
+}
+
+/** How many may play on the bay, as shown after sign-in and after adding a member or a guest. */
+export interface SessionPlayers {
+  /** null = no limit applies (admin, PGA, or a reservation with no member on it) */
+  allowedPlayers: number | null;
+  unlimited: boolean;
+  includedGuests: number;
+  bookedGuests: number;
+  paidGuests: number;
+  companions: { firstName: string; lastInitial: string; includedGuests: number }[];
+  guestFeeCents: number;
+  unauthorizedGuestFeeCents: number;
+  /** The signed-in member can pay for another guest here */
+  canAddGuest: boolean;
+}
+
+export type SessionEndReason = 'SIGN_OUT' | 'IDLE' | 'GSPRO_EXIT' | 'CANCELLED';
+
+export interface SignInDuration {
+  step: 'duration';
+  member: { firstName: string; lastInitial: string };
+  options: { minutes: number; end: string }[];
+  next: Booking | null;
+  serverNow: string;
+  timezone: string;
+}
+
+export interface SignInReady {
+  step: 'ready';
+  session: SessionInfo;
+  booking: Booking | null;
+  players: SessionPlayers | null;
+  /** The bay was reserved by this sign-in */
+  created: boolean;
+  serverNow: string;
+  timezone: string;
+}
+
+export type SignInResult = SignInDuration | SignInReady;
+
 export interface StatusResponse {
   serverNow: string;
   remote: { provider: 'meshcentral'; serverUrl: string; agentUrl: string | null } | null;
@@ -103,8 +164,12 @@ export interface StatusResponse {
     bayAppAutoCancelOnTimeout: boolean;
     /** Server-side switch; when false the status carries no player allowance and the kiosk never shows the players modal. */
     bayAppGuestEnforcement?: boolean;
+    /** Server-side switch: GSPro may only run with someone signed in (Play asks for a phone number). */
+    bayAppSignIn?: boolean;
     passAccessUrl: string | null;
   };
+  /** Who is signed in on this kiosk, if anyone. Absent on servers older than kiosk 1.5. */
+  session?: SessionInfo | null;
   bay: {
     id: string | null;
     number: number;
@@ -114,7 +179,10 @@ export interface StatusResponse {
     disabled: boolean;
   };
   currentBooking: Booking | null;
+  /** Starts within the warning window: the heads-up modal. */
   nextBooking: Booking | null;
+  /** The next reservation on this bay within a day, other than the signed-in member's own: the strip counts down to it. Absent on older servers. */
+  nextReservation?: Booking | null;
 }
 
 export interface AdminLocation {
@@ -135,9 +203,10 @@ export interface AdminSession {
 
 // ---------- Public (device) endpoints ----------
 
-export function getStatus(opts: { nodeId?: string | null } = {}) {
+export function getStatus(opts: { nodeId?: string | null; playing?: boolean } = {}) {
   const s = getSettings();
-  const q = new URLSearchParams({ deviceId: s.deviceId, v: app.getVersion() });
+  // `playing` keeps the signed-in session alive on the server while GSPro is up.
+  const q = new URLSearchParams({ deviceId: s.deviceId, v: app.getVersion(), playing: opts.playing ? '1' : '0' });
   if (opts.nodeId) q.set('nodeId', opts.nodeId);
   return request<StatusResponse>('GET', `/api/bay-app/status?${q}`, undefined, null, 12000);
 }
@@ -156,15 +225,6 @@ export function getHelp() {
   return request<unknown>('GET', `/api/bay-app/help?${q}`);
 }
 
-export function checkIn(bookingId: string, phone: string) {
-  const s = getSettings();
-  return request<{ ok: boolean; alreadyCheckedIn?: boolean }>('POST', '/api/bay-app/check-in', {
-    deviceId: s.deviceId,
-    bookingId,
-    phone,
-  });
-}
-
 export function cancelTimeout(bookingId: string) {
   const s = getSettings();
   return request<{ ok: boolean; canceled?: boolean }>('POST', '/api/bay-app/cancel-timeout', {
@@ -173,34 +233,39 @@ export function cancelTimeout(bookingId: string) {
   });
 }
 
-// ---------- Walk-in reservations (Play button) ----------
-
-export type WalkInBooking = { id: string; firstName: string; lastInitial: string; start: string; end: string };
+// ---------- Sign-in at the bay ----------
 
 /**
- * What Play should do right now, decided by the server (services/bay-walkin.service.ts):
- *  - launch:  nothing to ask, start GSPro.
- *  - confirm: `next` has the bay booked within 30 minutes; ask before starting.
- *  - walkin:  bay is free; ask for a duration (one of `options`) and a phone number.
+ * Sign in with a phone number. Without `minutes` on a free bay the server
+ * answers with the durations to offer; with `minutes` it reserves the bay from
+ * now. A refusal is an ApiError with a `code` (MEMBER_NOT_FOUND,
+ * MEMBERSHIP_INACTIVE, RESERVED, ALREADY_SIGNED_IN, ...).
  */
-export type WalkInPlan =
-  | { mode: 'launch'; reason: string; serverNow?: string }
-  | { mode: 'confirm'; next: WalkInBooking; serverNow: string; timezone: string }
-  | { mode: 'walkin'; next: WalkInBooking | null; options: { minutes: number; end: string }[]; maxMinutes: number; serverNow: string; timezone: string };
-
-/** Short timeout: this runs between the Play tap and GSPro starting. */
-export function getWalkInPlan() {
+export function sessionSignIn(phone: string, minutes?: number | null) {
   const s = getSettings();
-  return request<WalkInPlan>('GET', `/api/bay-app/walk-in?deviceId=${encodeURIComponent(s.deviceId)}`, undefined, null, 6000);
+  return request<SignInResult>('POST', '/api/bay-app/session', { action: 'sign-in', deviceId: s.deviceId, phone, minutes: minutes ?? null }, null, 12000);
 }
 
-export function createWalkIn(minutes: number, phone: string) {
+export function sessionSignOut(reason: SessionEndReason) {
   const s = getSettings();
-  return request<{ booking: WalkInBooking & { checkedInAt: string }; serverNow: string }>('POST', '/api/bay-app/walk-in', { deviceId: s.deviceId, minutes, phone }, null, 12000);
+  return request<{ ok: boolean; ended: number; released: number }>('POST', '/api/bay-app/session', { action: 'sign-out', deviceId: s.deviceId, reason }, null, 10000);
+}
+
+/** Another member's phone number adds their own allowance to this bay. */
+export function sessionAddMember(phone: string) {
+  const s = getSettings();
+  return request<{ added: { firstName: string; lastInitial: string; includedGuests: number }; players: SessionPlayers | null }>('POST', '/api/bay-app/session', { action: 'add-member', deviceId: s.deviceId, phone });
+}
+
+/** `count` more playing guests, billed to the signed-in member at the guest fee each. Charges a card, so it gets a long timeout. */
+export function sessionAddGuest(count = 1) {
+  const s = getSettings();
+  return request<{ invoiceId: string; feeCents: number; count?: number; charged: boolean; players: SessionPlayers | null }>('POST', '/api/bay-app/session', { action: 'add-guest', deviceId: s.deviceId, count }, null, 40_000);
 }
 
 // ---------- Players / unauthorized guests ----------
 
+/** Used only where nobody is signed in (player count checked, sign-in at Play switched off). */
 export function addCompanionMember(bookingId: string, phone: string) {
   const s = getSettings();
   return request<PlayerAllowance>('POST', '/api/bay-app/players', { deviceId: s.deviceId, bookingId, action: 'add-member', phone });
@@ -208,12 +273,12 @@ export function addCompanionMember(bookingId: string, phone: string) {
 
 /**
  * Too-many-players event → admin alert. `action` is what the player chose:
- * PROCEEDED (accepted the per-guest charge) or EXITED (left the game instead).
+ * AUTHORIZED ("Additional players are authorized": flagged for manual review).
  */
 export function createGuestViolation(body: {
   bookingId: string | null;
   screen: 'SETUP' | 'ROUND';
-  action: 'PROCEEDED' | 'EXITED';
+  action: 'AUTHORIZED';
   playerCount: number;
   allowedPlayers: number;
 }) {

@@ -3,18 +3,23 @@ import { getPrisma } from '@/lib/db';
 import { kioskHeartbeatDue, recordKioskHeartbeat } from '@/lib/kiosk-heartbeat';
 import { remoteInfoForKiosk, normalizeNodeId } from '@/lib/remote/meshcentral';
 import { getPlayerAllowance } from '@/services/bay-players.service';
+import { sessionForStatus } from '@/services/bay-session.service';
+import { GUEST_PLAY_FEE_CENTS } from '@/services/mobile-booking-access.service';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 /**
- * GET /api/bay-app/status?deviceId=...&v=<appVersion>&nodeId=<mesh node id>
+ * GET /api/bay-app/status?deviceId=...&v=<appVersion>&nodeId=<mesh node id>&playing=<1|0>
  *
  * Core polling endpoint for the bay kiosk. Returns:
  *  - location kiosk settings
  *  - bay info (number, name, launch monitor, setup notes)
  *  - currentBooking  (active now; the kiosk shows the unlock modal until checked in)
  *  - nextBooking     (starts within the warning window; the kiosk shows the "upcoming" modal)
+ *  - nextReservation (the next reservation on this bay within a day; the in-game strip counts down to it)
+ *  - session         (who is signed in on this kiosk, kiosk 1.5+; `playing=1` keeps it alive
+ *                     after its reservation has ended while GSPro is still running)
  *  - serverNow       (so the kiosk never trusts the PC clock for countdowns)
  *
  * Also records a heartbeat (lastSeenAt / appVersion) on the registration so admins
@@ -48,6 +53,7 @@ export async function GET(req: Request) {
             bayAppWarningMinutes: true,
             bayAppAutoCancelOnTimeout: true,
             bayAppGuestEnforcement: true,
+            bayAppWalkInBooking: true,
             passAccessUrl: true,
           },
         },
@@ -74,7 +80,10 @@ export async function GET(req: Request) {
 
     const warningEnd = new Date(now.getTime() + location.bayAppWarningMinutes * 60 * 1000);
 
-    const [currentBooking, nextBooking, bay] = await Promise.all([
+    // What the in-game countdown runs to: the next reservations on this bay, however far off (within a day).
+    const laterEnd = new Date(now.getTime() + 24 * 3_600_000);
+
+    const [currentBooking, nextBooking, bay, , later] = await Promise.all([
       prisma.booking.findFirst({
         where: { locationId, bayNumber, canceledAt: null, start: { lte: now }, end: { gt: now } },
         select: { id: true, firstName: true, lastName: true, start: true, end: true, checkedInAt: true },
@@ -90,20 +99,56 @@ export async function GET(req: Request) {
         select: { id: true, number: true, name: true, launchMonitor: true, setupNotes: true, disabled: true },
       }),
       heartbeat,
+      prisma.booking.findMany({
+        where: { locationId, bayNumber, canceledAt: null, start: { gt: now, lte: laterEnd } },
+        select: { id: true, firstName: true, lastName: true, start: true, end: true },
+        orderBy: { start: 'asc' },
+        take: 2,
+      }),
     ]);
+
+    // Who is signed in on this kiosk. Only looked up where sign-in or the locks are
+    // switched on, so the poll costs nothing extra everywhere else. A failure here
+    // never breaks the poll: the kiosk then sees nobody signed in.
+    let session: Awaited<ReturnType<typeof sessionForStatus>> = null;
+    if (location.bayAppEnabled || location.bayAppWalkInBooking) {
+      try {
+        session = await sessionForStatus(deviceId, { playing: searchParams.get('playing') === '1', now });
+      } catch (e) {
+        console.warn('[bay-app/status] session lookup failed', e);
+      }
+    }
 
     // Player allowance (member + guests) so the kiosk can compare against the
     // players GSPro shows. Never let a failure here break the poll. When the
     // location has guest enforcement off we send no allowance at all — the kiosk
     // treats a missing allowance as "not enforced" and never shows the players modal.
-    let players: Awaited<ReturnType<typeof getPlayerAllowance>> | null = null;
-    if (currentBooking && location.bayAppGuestEnforcement) {
+    // The same goes for an admin or a PGA membership holder signed in on the
+    // reservation: no limit, so no allowance.
+    const allowanceFor = async (bookingId: string) => {
       try {
-        players = await getPlayerAllowance(currentBooking.id);
+        const a = await getPlayerAllowance(bookingId);
+        if (a.unlimited) return null;
+        return {
+          allowedPlayers: a.allowedPlayers,
+          includedGuests: a.booker.includedGuests,
+          bookedGuests: a.booker.bookedGuests,
+          companions: a.companions.map((c) => ({ firstName: c.firstName, lastInitial: c.lastInitial, includedGuests: c.includedGuests })),
+          unauthorizedGuestFeeCents: a.unauthorizedGuestFeeCents,
+        };
       } catch (e) {
         console.warn('[bay-app/status] player allowance failed', e);
+        return null;
       }
-    }
+    };
+    const enforce = location.bayAppGuestEnforcement;
+    const sessionOnCurrent = !!session && session.bookingId === currentBooking?.id;
+    const players = currentBooking && enforce && !(sessionOnCurrent && session!.unlimitedGuests) ? await allowanceFor(currentBooking.id) : null;
+    // Still playing on a reservation that is not the one running now (it ended, or
+    // has not started): the kiosk keeps checking players against that one.
+    const sessionPlayers = session?.bookingId && !sessionOnCurrent && enforce && !session.unlimitedGuests ? await allowanceFor(session.bookingId) : null;
+    // The next reservation that is not the signed-in member's own (they may have signed in early for theirs).
+    const nextReservation = later.find((b) => b.id !== session?.bookingId) ?? null;
 
     return NextResponse.json({
       serverNow: now.toISOString(),
@@ -120,8 +165,12 @@ export async function GET(req: Request) {
         bayAppWarningMinutes: location.bayAppWarningMinutes,
         bayAppAutoCancelOnTimeout: location.bayAppAutoCancelOnTimeout,
         bayAppGuestEnforcement: location.bayAppGuestEnforcement,
+        // Play asks for a phone number (kiosk 1.5+). Same switch as the older walk-in question.
+        bayAppSignIn: location.bayAppWalkInBooking,
         passAccessUrl: location.passAccessUrl,
       },
+      // guestFeeCents: what "add a guest" costs at the kiosk, for the button on the too-many-players modal.
+      session: session ? { ...session, players: sessionPlayers, guestFeeCents: GUEST_PLAY_FEE_CENTS } : null,
       bay: bay
         ? {
             id: bay.id,
@@ -141,15 +190,7 @@ export async function GET(req: Request) {
             start: currentBooking.start.toISOString(),
             end: currentBooking.end.toISOString(),
             checkedInAt: currentBooking.checkedInAt ? currentBooking.checkedInAt.toISOString() : null,
-            players: players
-              ? {
-                  allowedPlayers: players.allowedPlayers,
-                  includedGuests: players.booker.includedGuests,
-                  bookedGuests: players.booker.bookedGuests,
-                  companions: players.companions.map((c) => ({ firstName: c.firstName, lastInitial: c.lastInitial, includedGuests: c.includedGuests })),
-                  unauthorizedGuestFeeCents: players.unauthorizedGuestFeeCents,
-                }
-              : null,
+            players,
           }
         : null,
       nextBooking: nextBooking
@@ -159,6 +200,16 @@ export async function GET(req: Request) {
             lastInitial: (nextBooking.lastName ?? '').trim().charAt(0).toUpperCase(),
             start: nextBooking.start.toISOString(),
             end: nextBooking.end.toISOString(),
+          }
+        : null,
+      // Kiosk 1.5+: the strip counts down to this. Unlike nextBooking it is not limited to the warning window.
+      nextReservation: nextReservation
+        ? {
+            id: nextReservation.id,
+            firstName: nextReservation.firstName,
+            lastInitial: (nextReservation.lastName ?? '').trim().charAt(0).toUpperCase(),
+            start: nextReservation.start.toISOString(),
+            end: nextReservation.end.toISOString(),
           }
         : null,
     });

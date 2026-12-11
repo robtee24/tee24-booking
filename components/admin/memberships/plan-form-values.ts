@@ -19,6 +19,7 @@ export type PlanFormValues = {
   guestAddon: string; // dollars per guest per period (recurring)
   maxGuests: string;
   dayPassGuestPrices: string[]; // dollars per guest tier (day pass)
+  bayUnlimitedGuests: boolean; // no guest limit at the bay kiosk (PGA membership)
   sortOrder: string;
   archived: boolean;
 };
@@ -40,6 +41,7 @@ export const EMPTY_PLAN: PlanFormValues = {
   guestAddon: "",
   maxGuests: "0",
   dayPassGuestPrices: ["", "", ""],
+  bayUnlimitedGuests: false,
   sortOrder: "0",
   archived: false,
 };
@@ -65,6 +67,7 @@ export function planToFormValues(p: {
   guestAddonCents: number | null;
   maxGuests: number;
   dayPassGuestPricing: unknown;
+  bayUnlimitedGuests?: boolean;
   sortOrder: number;
   archived: boolean;
 }): PlanFormValues {
@@ -87,6 +90,7 @@ export function planToFormValues(p: {
     guestAddon: dollars(p.guestAddonCents),
     maxGuests: String(p.maxGuests ?? 0),
     dayPassGuestPrices: tiers,
+    bayUnlimitedGuests: p.bayUnlimitedGuests === true,
     sortOrder: String(p.sortOrder ?? 0),
     archived: p.archived,
   };

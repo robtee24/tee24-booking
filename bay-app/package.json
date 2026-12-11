@@ -1,6 +1,6 @@
 {
   "name": "tee24-bay-kiosk",
-  "version": "1.4.7",
+  "version": "1.5.0",
   "description": "Tee24 Bay Kiosk — bay computer desktop app",
   "author": "Tee24",
   "license": "UNLICENSED",
@@ -27,12 +27,14 @@
     "electron-updater": "^6.3.9"
   },
   "devDependencies": {
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.0",
     "concurrently": "^9.1.0",
     "electron": "^33.4.11",
     "electron-builder": "^25.1.0",
+    "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "typescript": "^5.7.0",

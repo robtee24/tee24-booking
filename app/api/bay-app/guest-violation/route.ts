@@ -6,11 +6,12 @@ export const dynamic = 'force-dynamic';
 
 /**
  * POST /api/bay-app/guest-violation
- *   { deviceId, bookingId?, screen: 'SETUP'|'ROUND', action: 'PROCEEDED'|'EXITED', playerCount, allowedPlayers }
+ *   { deviceId, bookingId?, screen: 'SETUP'|'ROUND', action: 'PROCEEDED'|'EXITED'|'AUTHORIZED', playerCount, allowedPlayers }
  *
- * The kiosk's too-many-players modal was answered: either the player ticked
- * "I understand" and proceeded (charged per extra guest) or chose to exit the
- * game (no charge). Either way the admin inbox gets a timestamped alert.
+ * The kiosk's too-many-players modal was answered: the player pressed
+ * "Additional players are authorized" (kiosk 1.5+, flagged for manual review),
+ * ticked "I understand" and proceeded (kiosks up to 1.4.x), or chose to exit
+ * the game (no charge). Either way the admin inbox gets a timestamped alert.
  */
 export async function POST(req: Request) {
   try {
@@ -18,7 +19,8 @@ export async function POST(req: Request) {
     const deviceId = String(body.deviceId ?? '').trim();
     if (!deviceId) return NextResponse.json({ error: 'deviceId required' }, { status: 400 });
     const screen = String(body.screen ?? '').toUpperCase() === 'ROUND' ? 'ROUND' : 'SETUP';
-    const action = String(body.action ?? '').toUpperCase() === 'EXITED' ? 'EXITED' : 'PROCEEDED';
+    const rawAction = String(body.action ?? '').toUpperCase();
+    const action = rawAction === 'EXITED' ? 'EXITED' : rawAction === 'AUTHORIZED' ? 'AUTHORIZED' : 'PROCEEDED';
     const playerCount = Number(body.playerCount);
     const allowedPlayers = Number(body.allowedPlayers);
     if (!Number.isFinite(playerCount) || !Number.isFinite(allowedPlayers)) {

@@ -24,6 +24,7 @@ export type PlanPatch = {
   guestAddonCents?: number | null;
   maxGuests?: number;
   dayPassGuestPricing?: number[] | null;
+  bayUnlimitedGuests?: boolean;
   sortOrder?: number;
   archived?: boolean;
 };
@@ -87,6 +88,7 @@ export function parsePlanBody(body: Record<string, unknown>): PlanPatch {
       out.dayPassGuestPricing = raw.map((v, i) => cents(v, `Guest ${i + 1} price`));
     } else throw new PlanInputError("dayPassGuestPricing must be a list of cents");
   }
+  if ("bayUnlimitedGuests" in body) out.bayUnlimitedGuests = !!body.bayUnlimitedGuests;
   if ("sortOrder" in body) out.sortOrder = Math.round(Number(body.sortOrder) || 0);
   if ("archived" in body) out.archived = !!body.archived;
   return out;

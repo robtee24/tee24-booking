@@ -9,7 +9,9 @@
  * ("Other players are members" → phone number).
  *
  * Bookings without a member (public web bookings) carry no guest entitlement
- * data, so they are not enforced (allowedPlayers = null).
+ * data, so they are not enforced (allowedPlayers = null). Neither is a bay
+ * where the booker or an added member holds a plan with no guest limit at the
+ * bay (`MembershipPlan.bayUnlimitedGuests`, the PGA membership).
  */
 import { getPrisma } from "@/lib/db";
 import { adminNotify } from "@/lib/admin-notify";
@@ -30,7 +32,9 @@ export type PlayerAllowance = {
   bookingId: string;
   /** null = not enforced for this booking */
   allowedPlayers: number | null;
-  booker: { memberId: string | null; firstName: string; lastInitial: string; includedGuests: number; bookedGuests: number };
+  /** The booker or an added member has no guest limit at the bay, so nothing is enforced. */
+  unlimited: boolean;
+  booker: { memberId: string | null; firstName: string; lastInitial: string; includedGuests: number; bookedGuests: number; paidGuests: number };
   companions: { memberId: string; firstName: string; lastInitial: string; includedGuests: number }[];
   unauthorizedGuestFeeCents: number;
 };
@@ -47,15 +51,18 @@ export async function getPlayerAllowance(bookingId: string): Promise<PlayerAllow
       firstName: true,
       lastName: true,
       guestCount: true,
-      companions: { select: { memberId: true, includedGuests: true, member: { select: { firstName: true, lastName: true } } }, orderBy: { createdAt: "asc" } },
+      paidGuestCount: true,
+      companions: { select: { memberId: true, includedGuests: true, unlimitedGuests: true, member: { select: { firstName: true, lastName: true } } }, orderBy: { createdAt: "asc" } },
     },
   });
   if (!booking) throw new BayPlayersError(404, "BOOKING_NOT_FOUND", "Booking not found");
 
   let includedGuests = 0;
+  let unlimited = booking.companions.some((c) => c.unlimitedGuests);
   if (booking.memberId) {
     const access = await getBookingAccess(booking.memberId);
     includedGuests = access.guests.included;
+    unlimited = unlimited || access.guests.unlimited;
   }
   const companions = booking.companions.map((c) => ({
     memberId: c.memberId,
@@ -64,14 +71,15 @@ export async function getPlayerAllowance(bookingId: string): Promise<PlayerAllow
     includedGuests: c.includedGuests,
   }));
 
-  const allowedPlayers = booking.memberId
+  const allowedPlayers = booking.memberId && !unlimited
     ? 1 + Math.max(includedGuests, booking.guestCount) + companions.reduce((n, c) => n + 1 + c.includedGuests, 0)
     : null;
 
   return {
     bookingId: booking.id,
     allowedPlayers,
-    booker: { memberId: booking.memberId, firstName: booking.firstName, lastInitial: initial(booking.lastName), includedGuests, bookedGuests: booking.guestCount },
+    unlimited,
+    booker: { memberId: booking.memberId, firstName: booking.firstName, lastInitial: initial(booking.lastName), includedGuests, bookedGuests: booking.guestCount, paidGuests: booking.paidGuestCount },
     companions,
     unauthorizedGuestFeeCents: UNAUTHORIZED_GUEST_FEE_CENTS,
   };
@@ -100,8 +108,8 @@ export async function addCompanionByPhone(bookingId: string, phoneDigits: string
 
   await prisma.bookingCompanion.upsert({
     where: { bookingId_memberId: { bookingId, memberId: member.id } },
-    create: { bookingId, memberId: member.id, includedGuests: access.guests.included },
-    update: { includedGuests: access.guests.included },
+    create: { bookingId, memberId: member.id, includedGuests: access.guests.included, unlimitedGuests: access.guests.unlimited },
+    update: { includedGuests: access.guests.included, unlimitedGuests: access.guests.unlimited },
   });
 
   const allowance = await getPlayerAllowance(bookingId);
@@ -111,8 +119,13 @@ export async function addCompanionByPhone(bookingId: string, phoneDigits: string
 // ---------- Violations ----------
 
 export type ViolationScreen = "SETUP" | "ROUND";
-/** PROCEEDED: accepted the per-guest charge. EXITED: left the game instead (no charge, still reported). */
-export type ViolationAction = "PROCEEDED" | "EXITED";
+/**
+ * PROCEEDED: accepted the per-guest charge (kiosks up to 1.4.x).
+ * EXITED: left the game instead (no charge, still reported).
+ * AUTHORIZED: pressed "Additional players are authorized" (kiosk 1.5+). Goes to
+ * manual review; `feeCents` is what applies if the review finds they were not.
+ */
+export type ViolationAction = "PROCEEDED" | "EXITED" | "AUTHORIZED";
 
 export async function recordGuestViolation(input: {
   deviceId: string;
@@ -175,6 +188,8 @@ export async function recordGuestViolation(input: {
     title: `Bay ${reg.bayNumber}: ${playerCount} players, ${allowedPlayers} allowed`,
     body: exited
       ? `${who} was warned ${where} at ${when} and chose to exit the game (${extraGuests} extra ${extraGuests === 1 ? "player" : "players"}). No charge; the bay relaunched.`
+      : input.action === "AUTHORIZED"
+      ? `${who} said the ${extraGuests} extra ${extraGuests === 1 ? "player is" : "players are"} authorized at ${when} and continued ${where}. Review needed: $${(feeCents / 100).toFixed(0)} applies if they are not.`
       : `${who} acknowledged the $${(feeCents / 100).toFixed(0)} unauthorized-guest charge (${extraGuests} extra) at ${when} and continued ${where}.`,
     link: `/admin/locations/${reg.location.slug}/bay-alerts?focus=${v.id}`,
     data: { violationId: v.id, bookingId: booking?.id ?? null, memberId: booking?.memberId ?? null, bayNumber: reg.bayNumber, playerCount, allowedPlayers, extraGuests, feeCents, screen: input.screen, action: input.action },

@@ -14,7 +14,10 @@ param(
   [Parameter(Mandatory = $true)][int]$GsproPid,
   [Parameter(Mandatory = $true)][long]$HomeHwnd,
   # How long to wait for GSPro to have a visible window before giving up.
-  [int]$WaitMs = 5000
+  [int]$WaitMs = 5000,
+  # Order the windows only and leave the keyboard where it is: one of the
+  # kiosk's modals is up and is being typed into (sign-in while GSPro loads).
+  [switch]$KeepForeground
 )
 $ErrorActionPreference = 'Stop'
 
@@ -70,7 +73,9 @@ function Test-GsproInFront([int]$waitMs) {
 }
 
 $fg = 'already'
-if ([Tee24.ParkWin]::GetForegroundWindow() -ne $gspro) {
+if ($KeepForeground) {
+  $fg = 'left alone'
+} elseif ([Tee24.ParkWin]::GetForegroundWindow() -ne $gspro) {
   [void][Tee24.ParkWin]::SetForegroundWindow($gspro)
   $fg = 'set'
   if (-not (Test-GsproInFront 400)) {

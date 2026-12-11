@@ -31,6 +31,8 @@ export type BookingAccess = {
   planName: string | null;
   guests: {
     included: number;
+    /** No guest limit at the bay kiosk (plans with `bayUnlimitedGuests`, i.e. the PGA membership). */
+    unlimited: boolean;
     extraFeeCents: number;
     unauthorizedFeeCents: number;
     maxExtra: typeof MAX_EXTRA_GUESTS;
@@ -49,12 +51,12 @@ export async function getBookingAccess(memberId: string, forDate: Date = new Dat
   });
   const subs = await prisma.membershipSubscription.findMany({
     where: { memberId, status: { in: ["ACTIVE", "COMP", "CANCEL_SCHEDULED", "FROZEN", "PENDING"] } },
-    include: { plan: { select: { name: true, productType: true, maxGuests: true, guestAddonCents: true } } },
+    include: { plan: { select: { name: true, productType: true, maxGuests: true, guestAddonCents: true, bayUnlimitedGuests: true } } },
     orderBy: { startDate: "desc" },
   });
 
   const now = forDate.getTime();
-  const live = subs.find((s) => {
+  const allLive = subs.filter((s) => {
     if (!ACTIVE.has(s.status)) return false;
     if (s.status === "CANCEL_SCHEDULED" && s.cancelScheduledFor && s.cancelScheduledFor.getTime() < now) return false;
     // A pass bought ahead for a later reservation doesn't cover an earlier day.
@@ -63,13 +65,14 @@ export async function getBookingAccess(memberId: string, forDate: Date = new Dat
     if (!RECURRING.has(s.plan.productType) && s.paidThroughDate && s.paidThroughDate.getTime() < now) return false;
     return true;
   });
+  const live = allLive[0];
 
   // Included playing guests = the guest add-on the member actually pays for
   // (subscription.guestCount; for a day pass, the guests bought with it).
   // A standard Gilmore / Noonan / Tin Cup covers the member only — plan.maxGuests
   // is just the purchasable cap, never an entitlement.
   const includedGuests = (s: (typeof subs)[number] | undefined) => (s ? Math.max(0, s.guestCount ?? 0) : 0);
-  const guests = { included: includedGuests(live), extraFeeCents: GUEST_PLAY_FEE_CENTS, unauthorizedFeeCents: UNAUTHORIZED_GUEST_FEE_CENTS, maxExtra: MAX_EXTRA_GUESTS };
+  const guests = { included: includedGuests(live), unlimited: allLive.some((s) => s.plan.bayUnlimitedGuests === true), extraFeeCents: GUEST_PLAY_FEE_CENTS, unauthorizedFeeCents: UNAUTHORIZED_GUEST_FEE_CENTS, maxExtra: MAX_EXTRA_GUESTS };
 
   if (live) {
     const validThrough = live.status === "CANCEL_SCHEDULED" ? live.cancelScheduledFor : !RECURRING.has(live.plan.productType) ? live.paidThroughDate : null;
