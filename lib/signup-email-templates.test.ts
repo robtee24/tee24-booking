@@ -29,7 +29,7 @@ const statementsOf = (sql: string) =>
     .split("\n")
     .filter((l) => !l.trim().startsWith("--"))
     .join("\n")
-    .split(";")
+    .split(/;[ \t]*(?:\n|$)/) // a statement ends its line; the emails' inline styles are full of semicolons
     .map((s) => s.trim())
     .filter(Boolean);
 
@@ -111,5 +111,29 @@ describe("migration 20261210000000_signup_emails_download_app", () => {
       expect(s).toMatch(/AND "body" = '/); // guarded on the previous wording, so edited templates are left alone
     }
     expect(migration).not.toMatch(/'SMS'/);
+  });
+});
+
+describe("migration 20261211130000_welcome_email_app_tour", () => {
+  const sql = readMigration("20261211130000_welcome_email_app_tour");
+
+  it("writes exactly the wording in the code", () => {
+    expect(sql).toContain(`SET "body" = ${sqlString(MEMBER_WELCOME_EMAIL_BODY)}`);
+    expect(sql).toContain(`SET "body" = ${sqlString(ACCESS_ENABLED_EMAIL_BODY)}`);
+  });
+
+  it("only rewrites the welcome and door-access emails, and only where the old default is still in place", () => {
+    const statements = statementsOf(sql);
+    expect(statements).toHaveLength(2);
+    for (const [i, eventKey] of ["member.welcome", "access.enabled"].entries()) {
+      const s = statements[i];
+      expect(s.startsWith('UPDATE "MessageTemplate"')).toBe(true);
+      expect(s).toContain(`"category" = 'SYSTEM' AND "eventKey" = '${eventKey}' AND "channel" = 'EMAIL'`);
+      expect(s).toMatch(/AND "body" = '/);
+    }
+    expect(sql).not.toMatch(/'SMS'/);
+    // the welcome email is matched on what the previous migration left in the database
+    const previous = migration.match(/SET "body" = ('(?:[^']|'')*')/)![1];
+    expect(statements[0]).toContain(`AND "body" = ${previous}`);
   });
 });
