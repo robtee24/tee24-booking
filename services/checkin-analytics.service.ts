@@ -1,6 +1,7 @@
 /**
  * Check-in analytics — location-level and member-level usage metrics derived
- * from Kisi check-ins (Visit rows, source = KISI).
+ * from check-ins: Visit rows made by a door opening (Kisi or the Tee24 app) or
+ * a bay kiosk sign-in, one per member per club per calendar day.
  *
  * Everything is computed in the location's timezone so "day of week", "time of
  * day" and "today" line up with what staff see on the wall clock.
@@ -8,6 +9,7 @@
  * Member base for usage metrics = members with status ACTIVE at the location.
  */
 import { getPrisma } from "@/lib/db";
+import { CHECK_IN_SOURCES } from "@/lib/check-in-day";
 import { startOfDayInTz, dayKeyInTz } from "@/services/door.service";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -194,7 +196,7 @@ export async function getCheckInAnalytics(opts: {
 
   const [visitsAll, members, earliest] = await Promise.all([
     prisma.visit.findMany({
-      where: { source: "KISI", locationId: { in: locIds }, enteredAt: { gte: prevStart, lte: now } },
+      where: { source: { in: CHECK_IN_SOURCES }, locationId: { in: locIds }, enteredAt: { gte: prevStart, lte: now } },
       select: { id: true, enteredAt: true, locationId: true, memberId: true, unlockCount: true },
       orderBy: { enteredAt: "asc" },
     }) as Promise<VisitRow[]>,
@@ -211,7 +213,7 @@ export async function getCheckInAnalytics(opts: {
         membershipStartDate: true,
       },
     }),
-    prisma.visit.findFirst({ where: { source: "KISI", locationId: { in: locIds } }, orderBy: { enteredAt: "asc" }, select: { enteredAt: true } }),
+    prisma.visit.findFirst({ where: { source: { in: CHECK_IN_SOURCES }, locationId: { in: locIds } }, orderBy: { enteredAt: "asc" }, select: { enteredAt: true } }),
   ]);
 
   const memberLite = new Map<string, MemberLite>();
@@ -258,7 +260,7 @@ export async function getCheckInAnalytics(opts: {
   if (activeIds.length) {
     const grouped = await prisma.visit.groupBy({
       by: ["memberId"],
-      where: { source: "KISI", memberId: { in: activeIds } },
+      where: { source: { in: CHECK_IN_SOURCES }, memberId: { in: activeIds } },
       _max: { enteredAt: true },
     });
     for (const g of grouped) if (g.memberId && g._max.enteredAt) lastVisitByMember.set(g.memberId, g._max.enteredAt);

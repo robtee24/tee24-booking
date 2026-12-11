@@ -19,7 +19,7 @@ export default async function CheckInsOverviewPage() {
     <div className="space-y-6">
       <PageHeader
         title="Check Ins"
-        description="Every Kisi door unlock, matched to a member by email. Totals across all locations, with the exact unlock time and door for each visit."
+        description="Door opens and bay sign-ins, one check-in per member per day. Totals across all locations, with the time and door or bay each visit started at."
         actions={
           <Link
             href={adminRoutes.checkInAnalytics()}

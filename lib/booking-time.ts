@@ -26,6 +26,25 @@ export function addDaysYmd(ymd: string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
+/**
+ * The last day reservations are open for: one calendar month ahead, the same
+ * date next month (Dec 11 → Jan 11). When next month is shorter it is that
+ * month's last day (Jan 31 → Feb 28).
+ */
+export function bookingWindowEndYmd(today: string): string {
+  const [y, m, d] = today.split("-").map(Number);
+  const lastOfNextMonth = new Date(Date.UTC(y, (m ?? 1) + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m ?? 1, Math.min(d ?? 1, lastOfNextMonth))).toISOString().slice(0, 10);
+}
+
+/** Every day a reservation can be made for, today first. */
+export function bookingDays(today: string): string[] {
+  const last = bookingWindowEndYmd(today);
+  const out: string[] = [];
+  for (let d = today; d <= last && out.length < 40; d = addDaysYmd(d, 1)) out.push(d);
+  return out;
+}
+
 export function ymdLabel(ymd: string, opts: Intl.DateTimeFormatOptions = { weekday: "short", month: "short", day: "numeric" }): string {
   return new Intl.DateTimeFormat("en-US", { ...opts, timeZone: "UTC" }).format(asUtc(ymd));
 }

@@ -12,8 +12,7 @@ import {
   durationOutOfRangeMessage,
   simultaneousBookingMessage,
 } from "@/lib/booking-rules";
-
-type IdentifyBy = "EMAIL" | "PHONE" | "EMAIL_OR_PHONE";
+import { checkBookingLimits, identifyByFrom, personConditions } from "@/lib/booking-person";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PUBLIC + ADMIN: CREATE BOOKING (unified + now supports admin bay selection)
@@ -203,6 +202,7 @@ async function resolveBooking(input: CreateBookingInput) {
   // 6. Guest / member limits (staff bookings skip these)
   await enforceGuestLimits({
     location,
+    memberId: input.memberId ?? null,
     guestEmail: email?.toLowerCase().trim() ?? null,
     guestPhone: phone?.trim() ?? null,
     startUTC,
@@ -510,27 +510,32 @@ export async function getBookingsForAdminDay(
 // ─────────────────────────────────────────────────────────────────────────────
 // Private helpers
 // ─────────────────────────────────────────────────────────────────────────────
-function identityWhere(identifyBy: IdentifyBy, guestEmail: string | null, guestPhone: string | null) {
-  if (identifyBy === "EMAIL" && guestEmail) return { email: guestEmail };
-  if (identifyBy === "PHONE" && guestPhone) return { phone: guestPhone };
-  if (identifyBy === "EMAIL_OR_PHONE") {
-    const OR: { email?: string; phone?: string }[] = [];
-    if (guestEmail) OR.push({ email: guestEmail });
-    if (guestPhone) OR.push({ phone: guestPhone });
-    if (OR.length) return { OR };
-  }
-  return null;
-}
-
+/**
+ * The per-person rules (lib/booking-person): one bay at a time, a cap on
+ * reservations held at once, a cap on back-to-back reservations.
+ *
+ * The person is whoever the reservation is for: their member record, email or
+ * phone number, in any spelling. Their reservations at every club count, so a
+ * member cannot hold Louisville and Clarksville for the same hour either.
+ * Staff bookings skip the rules.
+ */
 async function enforceGuestLimits({
   location,
+  memberId,
   guestEmail,
   guestPhone,
   startUTC,
   endUTC,
   isAdmin = false,
 }: {
-  location: any;
+  location: {
+    id: string;
+    activeBookingIdentifyBy: string | null;
+    maxActiveBookingsPerGuest: number | null;
+    maxSimultaneousBookings: number | null;
+    maxConsecutiveBookingsPerGuest: number | null;
+  };
+  memberId: string | null;
   guestEmail: string | null;
   guestPhone: string | null;
   startUTC: Date;
@@ -538,63 +543,33 @@ async function enforceGuestLimits({
   isAdmin?: boolean;
 }) {
   if (isAdmin) return;
-
-  const identifyByRaw = location.activeBookingIdentifyBy ?? "either";
-  const identifyBy = (identifyByRaw === "either" ? "EMAIL_OR_PHONE" : identifyByRaw.toUpperCase()) as IdentifyBy;
-  const who = identityWhere(identifyBy, guestEmail, guestPhone);
+  const who = personConditions({ memberId, email: guestEmail, phone: guestPhone }, identifyByFrom(location.activeBookingIdentifyBy));
   if (!who) return;
 
-  const prisma = getPrisma();
+  const now = new Date();
+  // Far enough back to see a back-to-back run that leads up to this one.
+  const since = new Date(Math.min(now.getTime(), startUTC.getTime()) - 24 * 3_600_000);
+  const held = await getPrisma().booking.findMany({
+    where: { canceledAt: null, end: { gt: since }, OR: who },
+    select: { start: true, end: true, locationId: true },
+    orderBy: { start: "asc" },
+    take: 200,
+  });
 
-  if (location.maxActiveBookingsPerGuest && location.maxActiveBookingsPerGuest > 0) {
-    const activeCount = await prisma.booking.count({
-      where: { locationId: location.id, canceledAt: null, end: { gt: new Date() }, ...who },
-    });
-    if (activeCount >= location.maxActiveBookingsPerGuest) {
-      throw new Error(activeBookingLimitMessage(activeCount, location.maxActiveBookingsPerGuest));
-    }
-  }
-
-  if (location.maxSimultaneousBookings && location.maxSimultaneousBookings > 0) {
-    const overlapping = await prisma.booking.count({
-      where: {
-        locationId: location.id,
-        canceledAt: null,
-        start: { lt: endUTC },
-        end: { gt: startUTC },
-        ...who,
-      },
-    });
-    if (overlapping >= location.maxSimultaneousBookings) {
-      throw new Error(simultaneousBookingMessage());
-    }
-  }
-
-  if (location.maxConsecutiveBookingsPerGuest && location.maxConsecutiveBookingsPerGuest > 0) {
-    const existing = await prisma.booking.findMany({
-      where: { locationId: location.id, canceledAt: null, ...who },
-      select: { start: true, end: true },
-      orderBy: { start: "asc" },
-    });
-
-    const all = [...existing, { start: startUTC, end: endUTC }].sort((a, b) => a.start.getTime() - b.start.getTime());
-    const pendingIndex = all.findIndex((s) => s.start.getTime() === startUTC.getTime());
-    let chain = 1;
-    const TOLERANCE = 5 * 60 * 1000;
-
-    for (let i = pendingIndex - 1; i >= 0; i--) {
-      if (Math.abs(all[i + 1].start.getTime() - all[i].end.getTime()) <= TOLERANCE) chain++;
-      else break;
-    }
-    for (let i = pendingIndex + 1; i < all.length; i++) {
-      if (Math.abs(all[i].start.getTime() - all[i - 1].end.getTime()) <= TOLERANCE) chain++;
-      else break;
-    }
-
-    if (chain > location.maxConsecutiveBookingsPerGuest) {
-      throw new Error(consecutiveBookingMessage(chain, location.maxConsecutiveBookingsPerGuest));
-    }
-  }
+  const breach = checkBookingLimits({
+    held,
+    start: startUTC,
+    end: endUTC,
+    locationId: location.id,
+    now,
+    maxActive: location.maxActiveBookingsPerGuest,
+    maxSimultaneous: location.maxSimultaneousBookings,
+    maxConsecutive: location.maxConsecutiveBookingsPerGuest,
+  });
+  if (!breach) return;
+  if (breach.rule === "ACTIVE") throw new Error(activeBookingLimitMessage(breach.count, breach.max));
+  if (breach.rule === "SIMULTANEOUS") throw new Error(simultaneousBookingMessage());
+  throw new Error(consecutiveBookingMessage(breach.chain, breach.max));
 }
 
 async function sendConfirmations({

@@ -29,8 +29,10 @@ function matches(row: Row, where: Row | undefined): boolean {
     } else if (cond instanceof Date) {
       if (!(v instanceof Date) || v.getTime() !== cond.getTime()) return false;
     } else if (typeof cond === "object") {
-      const c = cond as { in?: unknown[]; not?: unknown; lt?: Date; lte?: Date; gt?: Date; gte?: Date };
+      const c = cond as { in?: unknown[]; not?: unknown; lt?: Date; lte?: Date; gt?: Date; gte?: Date; endsWith?: string; equals?: string };
       if (c.in && !c.in.includes(v)) return false;
+      if (c.endsWith != null && !(typeof v === "string" && v.endsWith(c.endsWith))) return false;
+      if (c.equals != null && !(typeof v === "string" && v.toLowerCase() === c.equals.toLowerCase())) return false;
       if ("not" in c && v === c.not) return false;
       const t = v instanceof Date ? v.getTime() : null;
       if (c.lt && !(t != null && t < c.lt.getTime())) return false;
@@ -116,8 +118,14 @@ const db = {
       tables.bookingCompanion.push({ id: `c${++seq}`, createdAt: NOW, ...create });
     }),
   },
+  location: { findUnique: vi.fn(async ({ where }: { where: { id: string } }) => ({ name: where.id === "loc2" ? "Tee24 Clarksville" : "Tee24 Louisville", timezone: "America/Chicago" })) },
   visit: {
-    findFirst: vi.fn(async ({ where }: { where: Row }) => tables.visit.find((v) => matches(v, where)) ?? null),
+    findFirst: vi.fn(async ({ where }: { where: Row }) => [...tables.visit].filter((v) => matches(v, where)).sort(byStart({ enteredAt: "asc" }))[0] ?? null),
+    update: vi.fn(async ({ where, data }: { where: Row; data: Row }) => {
+      const row = tables.visit.find((v) => matches(v, where))!;
+      apply(row, data);
+      return row;
+    }),
     create: vi.fn(async ({ data }: { data: Row }) => {
       const row = { id: `v${++seq}`, ...data };
       tables.visit.push(row);
@@ -586,5 +594,153 @@ describe("addGuest", () => {
     await signIn({ deviceId: "dev12", phone: STAFF }, NOW);
     await expect(addGuest({ deviceId: "dev12" }, NOW)).rejects.toMatchObject({ code: "NO_RESERVATION" });
     expect(billing.createInvoice).not.toHaveBeenCalled();
+  });
+});
+
+describe("one kiosk at a time: everyone but staff", () => {
+  it("holds a reservation holder who is not a member to it, by the phone number on the reservation", async () => {
+    reservation({ id: "one", bayNumber: 11, firstName: "Chris", lastName: "Brown", phone: "(931) 555-0777", start: at(0), end: at(60) });
+    reservation({ id: "two", bayNumber: 12, firstName: "Chris", lastName: "Brown", phone: "+19315550777", start: at(0), end: at(60) });
+    await signIn({ deviceId: "dev11", phone: "9315550777" }, NOW);
+    await expect(signIn({ deviceId: "dev12", phone: "9315550777" }, NOW)).rejects.toMatchObject({ status: 409, code: "ALREADY_SIGNED_IN", data: { bayNumber: 11 } });
+    expect(booking("two").checkedInAt).toBeNull();
+    await signOut({ deviceId: "dev11", reason: "SIGN_OUT" }, later(5));
+    expect(await signIn({ deviceId: "dev12", phone: "9315550777" }, later(5))).toMatchObject({ step: "ready" });
+  });
+
+  it("holds the PGA membership to it as well", async () => {
+    await play(PGA, 60, "dev11");
+    await expect(signIn({ deviceId: "dev12", phone: PGA }, NOW)).rejects.toMatchObject({ code: "ALREADY_SIGNED_IN" });
+  });
+
+  it("undoes a sign-in when the same number got in on another kiosk in the same moment", async () => {
+    // The check before the sign-in sees nobody; the other kiosk's session lands while this one is being created.
+    db.baySession.create.mockImplementationOnce(async ({ data }: { data: Row }) => {
+      const row = { id: `s${++seq}`, endedAt: null, endReason: null, ...data };
+      tables.baySession.push(row);
+      tables.baySession.push({ id: "other", endedAt: null, endReason: null, locationId: "loc1", bayNumber: 12, deviceId: "dev12", bookingId: null, bookingRole: null, memberId: "m-anna", adminId: null, kind: "MEMBER", startedAt: NOW, lastActiveAt: NOW });
+      return row;
+    });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA, minutes: 60 }, NOW)).rejects.toMatchObject({ status: 409, code: "ALREADY_SIGNED_IN", data: { bayNumber: 12 } });
+    const mine = tables.baySession.find((s) => s.deviceId === "dev11")!;
+    expect(mine).toMatchObject({ endedAt: NOW, endReason: "CANCELLED" });
+    // The bay it reserved a moment earlier is free again.
+    expect(tables.booking).toHaveLength(1);
+    expect(tables.booking[0].canceledAt).toEqual(NOW);
+  });
+});
+
+describe("one reservation at a time", () => {
+  it("refuses Play on a free bay while their reservation is running on another bay", async () => {
+    reservation({ id: "mine", bayNumber: 12, memberId: "m-anna", firstName: "Anna", lastName: "Reyes", phone: "(931) 555-0101", start: at(-10), end: at(50) });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ status: 409, code: "OWN_RESERVATION", data: { bayNumber: 12, sameLocation: true } });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA, minutes: 60 }, NOW)).rejects.toMatchObject({ code: "OWN_RESERVATION", message: "You have Bay 12 reserved until 2:50 PM. You can only play one bay at a time." });
+    expect(tables.booking).toHaveLength(1);
+    expect(tables.baySession).toHaveLength(0);
+  });
+
+  it("finds that reservation by phone number when it is not linked to the member record", async () => {
+    reservation({ id: "old", bayNumber: 12, firstName: "Anna", lastName: "Reyes", phone: `+1${ANNA}`, start: at(-10), end: at(50) });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ code: "OWN_RESERVATION" });
+  });
+
+  it("counts a reservation at another club, and says where", async () => {
+    reservation({ id: "away", locationId: "loc2", bayNumber: 3, memberId: "m-anna", firstName: "Anna", lastName: "Reyes", phone: `+1${ANNA}`, start: at(-10), end: at(50) });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ code: "OWN_RESERVATION", message: "You have Bay 3 at Tee24 Clarksville reserved until 2:50 PM. You can only play one bay at a time.", data: { sameLocation: false } });
+  });
+
+  it("lets them play here only up to their next reservation on another bay", async () => {
+    reservation({ id: "mine", bayNumber: 12, memberId: "m-anna", firstName: "Anna", lastName: "Reyes", phone: `+1${ANNA}`, start: at(75), end: at(135) });
+    const plan = await signIn({ deviceId: "dev11", phone: ANNA }, NOW);
+    if (plan.step !== "duration") throw new Error("expected duration");
+    expect(plan.options.map((o) => o.minutes)).toEqual([30, 60, 75]);
+    await expect(signIn({ deviceId: "dev11", phone: ANNA, minutes: 120 }, NOW)).rejects.toMatchObject({ code: "INVALID_DURATION" });
+    const r = await play(ANNA, 75);
+    expect(booking(r.booking!.id).end).toEqual(at(75));
+  });
+
+  it("sends them to their own bay when that reservation is about to start", async () => {
+    reservation({ id: "mine", bayNumber: 12, memberId: "m-anna", firstName: "Anna", lastName: "Reyes", phone: `+1${ANNA}`, start: later(0.5), end: at(60) });
+    await expect(signIn({ deviceId: "dev11", phone: ANNA }, NOW)).rejects.toMatchObject({ code: "OWN_RESERVATION", message: "Your reservation on Bay 12 starts at 2:00 PM. You can only play one bay at a time." });
+  });
+
+  it("leaves other people's reservations out of it", async () => {
+    reservation({ id: "bens", bayNumber: 12, memberId: "m-ben", firstName: "Ben", lastName: "Ortiz", phone: `+1${BEN}`, start: at(-10), end: at(50) });
+    const plan = await signIn({ deviceId: "dev11", phone: ANNA }, NOW);
+    expect(plan).toMatchObject({ step: "duration" });
+    if (plan.step === "duration") expect(plan.options).toHaveLength(6);
+  });
+});
+
+describe("a bay sign-in is a check-in, one per calendar day", () => {
+  // NOW is 2:00 PM on Dec 11 at the club (America/Chicago).
+  const doorVisit = (memberId: string, enteredAt: Date, more: Row = {}) => {
+    const v = { id: `door-${tables.visit.length}`, memberId, locationId: "loc1", bayId: null, bookingId: null, type: "WALK_IN", source: "KISI", enteredAt, unlockCount: 1, ...more };
+    tables.visit.push(v);
+    return v;
+  };
+  const visitsOf = (memberId: string) => tables.visit.filter((v) => v.memberId === memberId);
+
+  it("adds the sign-in to the visit from opening the door that day", async () => {
+    const door = doorVisit("m-anna", later(-5));
+    const r = await play(ANNA, 60);
+    expect(visitsOf("m-anna")).toHaveLength(1);
+    // The door visit now shows which bay and reservation they went on to.
+    expect(door).toMatchObject({ source: "KISI", bayId: "bay-row", bookingId: r.booking!.id, enteredAt: later(-5), unlockCount: 1 });
+  });
+
+  it("counts a morning door open and an afternoon sign-in as one check-in", async () => {
+    doorVisit("m-anna", new Date("2026-12-11T06:30:00Z")); // 12:30 AM that day at the club
+    await play(ANNA, 60);
+    expect(visitsOf("m-anna")).toHaveLength(1);
+  });
+
+  it("starts a new check-in on a new calendar day", async () => {
+    doorVisit("m-anna", new Date("2026-12-11T05:30:00Z")); // 11:30 PM the night before at the club
+    await play(ANNA, 60);
+    expect(visitsOf("m-anna")).toHaveLength(2);
+    expect(visitsOf("m-anna")[1]).toMatchObject({ source: "BAY_APP", type: "WALK_IN", enteredAt: NOW });
+  });
+
+  it("is the check-in when they never opened the door, and stays one however many bays they use", async () => {
+    await play(ANNA, 30, "dev11");
+    await signOut({ deviceId: "dev11", reason: "SIGN_OUT" }, later(20));
+    await play(ANNA, 30, "dev12", later(25));
+    expect(visitsOf("m-anna")).toHaveLength(1);
+    expect(visitsOf("m-anna")[0]).toMatchObject({ source: "BAY_APP", enteredAt: NOW });
+    expect(tables.booking).toHaveLength(2);
+  });
+
+  it("does not count a visit to another club as this club's check-in", async () => {
+    doorVisit("m-anna", later(-90), { locationId: "loc2" });
+    await play(ANNA, 60);
+    expect(visitsOf("m-anna")).toHaveLength(2);
+  });
+
+  it("checks in a holder who signs in after the door already marked the reservation checked in", async () => {
+    reservation({ id: "cur", memberId: "m-ben", firstName: "Ben", lastName: "Ortiz", phone: `+1${BEN}`, start: at(0), end: at(60), checkedInAt: later(-3) });
+    await signIn({ deviceId: "dev11", phone: BEN }, NOW);
+    expect(visitsOf("m-ben")).toHaveLength(1);
+    expect(booking("cur").checkedInAt).toEqual(later(-3));
+  });
+
+  it("checks in each member on the bay: one who signs in after the holder, and one who is added", async () => {
+    reservation({ id: "cur", memberId: "m-ben", firstName: "Ben", lastName: "Ortiz", phone: `+1${BEN}`, start: at(0), end: at(60) });
+    await signIn({ deviceId: "dev11", phone: BEN }, NOW);
+    await addMember({ deviceId: "dev11", phone: ANNA }, later(1));
+    expect(visitsOf("m-anna")).toHaveLength(1);
+    expect(visitsOf("m-anna")[0]).toMatchObject({ source: "BAY_APP", bookingId: "cur", enteredAt: later(1) });
+    // Anna signs in on the same bay later: still her one check-in.
+    await signIn({ deviceId: "dev11", phone: ANNA }, later(10));
+    expect(visitsOf("m-anna")).toHaveLength(1);
+    expect(visitsOf("m-ben")).toHaveLength(1);
+  });
+
+  it("keeps one visit per reservation for a holder who is not a member", async () => {
+    reservation({ id: "cur", firstName: "Chris", lastName: "Brown", phone: "+19315550777", start: at(0), end: at(60) });
+    await signIn({ deviceId: "dev11", phone: "9315550777" }, NOW);
+    await signIn({ deviceId: "dev11", phone: "9315550777" }, later(10));
+    expect(tables.visit).toHaveLength(1);
+    expect(tables.visit[0]).toMatchObject({ memberId: null, bookingId: "cur", source: "BAY_APP" });
   });
 });

@@ -338,7 +338,7 @@ export function CheckInAnalyticsClient({ scope }: { scope: AnalyticsScope }) {
           {/* ── Top members ─────────────────────────────────────────────── */}
           <Card padded={false}>
             <div className="p-5 pb-3">
-              <CardHeader title={`Top members · last ${days} days`} subtitle="Most check-ins (repeat opens within the dedupe window count once)" />
+              <CardHeader title={`Top members · last ${days} days`} subtitle="Most check-ins (one per day: door opens and bay sign-ins together)" />
             </div>
             {current.topMembers.length === 0 ? (
               <div className="px-5 pb-5 text-apple-sm text-apple-text-tertiary">No matched check-ins in this period.</div>

@@ -5,16 +5,18 @@
  *   Kisi unlock event
  *     -> resolve memberId via kisiUserId mirror
  *     -> resolve locationId via door->location map (TODO: env-driven for v1)
- *     -> de-dupe within Location.attendanceDedupeHours window
+ *     -> one check-in per member, per club, per calendar day (lib/check-in-day):
+ *        later unlocks that day are added to the day's visit
  *     -> classify visit type (Reservation if booking exists within ±buffer min,
  *        else Walk-in / Day Pass / Class / Manual)
  *     -> create or update Visit row
  */
-import { addHours, addMinutes, subMinutes } from "date-fns";
+import { addMinutes, subMinutes } from "date-fns";
 import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
 import { emitMemberEvent } from "@/lib/events";
 import { kisiDeniedReason } from "@/lib/kisi-denied";
+import { findCheckInOnDay } from "@/services/check-in.service";
 
 export type IngestKisiUnlockInput = {
   kisiEventId: string;
@@ -163,23 +165,15 @@ export async function ingestKisiUnlock(input: IngestKisiUnlockInput, opts?: { si
 
   const location = await prisma.location.findUnique({
     where: { id: locationId },
-    select: { attendanceDedupeHours: true, reservationMatchBufferMin: true },
+    select: { timezone: true, reservationMatchBufferMin: true },
   });
   if (!location) return { visitId: null, deduped: false };
 
-  // De-dupe: same member, same location, within window from a previous visit
-  // Window is symmetric so out-of-order deliveries (webhook retry, backfill) still collapse.
-  const dedupeWindowStart = addHours(input.unlockedAt, -location.attendanceDedupeHours);
-  const dedupeWindowEnd = addHours(input.unlockedAt, location.attendanceDedupeHours);
+  // One check-in per member, per club, per calendar day: a door opened again later
+  // the same day, or after a bay kiosk sign-in, is added to that day's visit.
+  // Events that arrive out of order (webhook retry, backfill) land on the same day too.
   if (member) {
-    const recent = await prisma.visit.findFirst({
-      where: {
-        memberId: member.id,
-        locationId,
-        enteredAt: { gte: dedupeWindowStart, lte: dedupeWindowEnd },
-      },
-      orderBy: { enteredAt: "desc" },
-    });
+    const recent = await findCheckInOnDay(member.id, locationId, input.unlockedAt, location.timezone);
     if (recent) {
       // Log the unlock first: its unique Kisi id is what stops a second copy of
       // this event (a retry, an overlapping sync run) from being counted again.

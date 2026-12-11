@@ -6,10 +6,10 @@
  *      disabled by billing/documents (outside the GymDesk migration freeze).
  *   3. Visit allowance — rolling-period plan limits (e.g. Noonan 3/month).
  *   4. Kisi remote unlock of the chosen door.
- *   5. Visit bookkeeping — dedupes into the same-day visit, classifies as a
+ *   5. Visit bookkeeping — one check-in per calendar day (lib/check-in-day), classified as a
  *      Reservation when a booking overlaps, fires `visit.checked-in`.
  */
-import { addHours, addMinutes, subMinutes } from "date-fns";
+import { addMinutes, subMinutes } from "date-fns";
 import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
 import { emitMemberEvent } from "@/lib/events";
@@ -18,6 +18,7 @@ import { isMigrationFrozen } from "@/lib/migration-freeze";
 import { MobileError } from "@/services/mobile-auth.service";
 import { getVisitAllowance } from "@/services/visit-allowance.service";
 import { logDoorUnlock } from "@/services/attendance.service";
+import { findCheckInOnDay } from "@/services/check-in.service";
 
 export type GeoFix = { lat: number; lng: number; accuracy?: number | null };
 
@@ -230,13 +231,9 @@ export async function unlockDoorForMember(memberId: string, input: { locationId?
   const live = (await liveLock(door.kisiLockId)) ?? before;
   await prisma.door.update({ where: { id: door.id }, data: { lastUnlockAt: now, unlocked: live ? live.unlocked : true, lastStatusAt: now, online: live?.online ?? undefined } }).catch(() => {});
 
-  // ── Visit bookkeeping (same dedupe rules as Kisi ingestion) ──
-  const loc = await prisma.location.findUnique({ where: { id: status.location.id }, select: { attendanceDedupeHours: true, reservationMatchBufferMin: true } });
-  const dedupeHours = loc?.attendanceDedupeHours ?? 2;
-  const recent = await prisma.visit.findFirst({
-    where: { memberId, locationId: status.location.id, enteredAt: { gte: addHours(now, -dedupeHours), lte: addHours(now, dedupeHours) } },
-    orderBy: { enteredAt: "desc" },
-  });
+  // ── Visit bookkeeping (same rule as Kisi ingestion and the bay kiosk: one check-in per calendar day) ──
+  const loc = await prisma.location.findUnique({ where: { id: status.location.id }, select: { timezone: true, reservationMatchBufferMin: true } });
+  const recent = await findCheckInOnDay(memberId, status.location.id, now, loc?.timezone);
   let visitId: string;
   let newVisit = false;
   if (recent) {

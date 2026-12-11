@@ -4,8 +4,10 @@
  * Check Ins — shared between the org overview (/admin/check-ins) and a single
  * location (/admin/locations/[slug]/check-ins).
  *
- * Every successful Kisi door unlock becomes a check-in. Members are matched by
- * Kisi email ↔ Member.email (or the Kisi user id mirror when present).
+ * A check-in is a door opened (Kisi or the Tee24 app) or a bay kiosk sign-in.
+ * Each member has one per club per calendar day, however many of those happen.
+ * Kisi unlocks are matched by Kisi email ↔ Member.email (or the Kisi user id
+ * mirror when present).
  */
 import React from "react";
 import Link from "next/link";
@@ -32,6 +34,8 @@ type Row = {
   door: { id: string; name: string } | null;
   location: { id: string; name: string; slug: string; timezone: string };
   bookingId: string | null;
+  source?: string;
+  bayNumber?: number | null;
 };
 type Overview = {
   total: number;
@@ -202,13 +206,13 @@ export function CheckInsClient({
   const kpis =
     scope.kind === "org"
       ? [
-          { label: "Total check-ins", value: overview?.total ?? "—", hint: `${RANGE_LABEL[range]} · repeat opens within 2 hrs count once` },
+          { label: "Total check-ins", value: overview?.total ?? "—", hint: `${RANGE_LABEL[range]} · one per member per day (door opens and bay sign-ins)` },
           { label: "Usage", value: overview?.uniqueMembers ?? "—", hint: "Members who checked in (grouped by member)" },
           { label: "Matched to members", value: overview?.matched ?? "—", hint: "Kisi email ↔ member email" },
           { label: "Unmatched unlocks", value: overview?.unmatched ?? "—", hint: "Guests / no member with that email" },
         ]
       : [
-          { label: "Total check-ins", value: locStats?.total ?? "—", hint: `${RANGE_LABEL[range]} · repeat opens within 2 hrs count once` },
+          { label: "Total check-ins", value: locStats?.total ?? "—", hint: `${RANGE_LABEL[range]} · one per member per day (door opens and bay sign-ins)` },
           { label: "Usage", value: locStats?.uniqueMembers ?? "—", hint: "Members who checked in (grouped by member)" },
           { label: "Today", value: locStats?.today ?? "—", hint: "Since midnight" },
           { label: "Unmatched unlocks", value: locStats ? locStats.total - locStats.matched : "—", hint: "Guests / no member with that email" },
@@ -476,6 +480,13 @@ export function CheckInsClient({
   );
 }
 
+/** Where the day's check-in started: a door, or a bay kiosk for someone who was let in. */
+function checkInPlace(row: Row): string {
+  if (row.source === "BAY_APP") return row.bayNumber ? `Bay ${row.bayNumber} sign-in` : "Bay sign-in";
+  const door = row.door?.name ?? "Door";
+  return row.bayNumber ? `${door} · Bay ${row.bayNumber}` : door;
+}
+
 function CheckInRow({ row, showLocation }: { row: Row; showLocation: boolean }) {
   const tz = row.location.timezone;
   const name = row.member ? `${row.member.firstName} ${row.member.lastName}`.trim() : null;
@@ -512,7 +523,7 @@ function CheckInRow({ row, showLocation }: { row: Row; showLocation: boolean }) 
           )}
         </div>
         <div className="truncate text-apple-xs text-apple-text-tertiary">
-          {[showLocation ? row.location.name : null, row.door?.name ?? "Door", row.member?.email ?? (row.guestName ? row.actorEmail : null)]
+          {[showLocation ? row.location.name : null, checkInPlace(row), row.member?.email ?? (row.guestName ? row.actorEmail : null)]
             .filter(Boolean)
             .join(" · ")}
         </div>

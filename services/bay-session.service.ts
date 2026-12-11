@@ -16,8 +16,15 @@
 // active, or a bay that is reserved for someone else.
 //
 // Rules this file owns:
-//   - A member can be signed in on one kiosk at a time (as the player who signed
-//     in, or as a member added to another bay).
+//   - Nobody but staff can be in use on two kiosks at once: signed in there, a
+//     member added to the bay there, or (for a holder who is not a member) the
+//     phone number on the reservation being played there. Checked before the
+//     sign-in and again straight after it, so two kiosks cannot both win.
+//   - One reservation at a time. Play on a free bay reserves it from now, so it
+//     is refused while the member has a reservation running on another bay, and
+//     can only run up to their next reservation anywhere.
+//   - Every member sign-in is a check-in, the same as opening a door, and a
+//     member has one check-in per club per calendar day (lib/check-in-day).
 //   - Holders of a plan with `bayUnlimitedGuests` (the PGA membership) and
 //     admins have no guest limit.
 //   - When a session ends (Sign Out, the inactivity close, GSPro closing) the
@@ -33,9 +40,11 @@ import crypto from "crypto";
 import { getPrisma } from "@/lib/db";
 import { toE164 } from "@/lib/phone";
 import { emitMemberEvent } from "@/lib/events";
+import { personConditions } from "@/lib/booking-person";
 import { kioskSwitches } from "@/lib/kiosk-switches";
 import { findMemberByPhone } from "@/services/mobile-auth.service";
 import { getBookingAccess, GUEST_PLAY_FEE_CENTS, UNAUTHORIZED_GUEST_FEE_CENTS } from "@/services/mobile-booking-access.service";
+import { findCheckInOnDay } from "@/services/check-in.service";
 import { addCompanionByPhone, BayPlayersError, getPlayerAllowance } from "@/services/bay-players.service";
 import { WALK_IN_NOTICE_MINUTES, walkInDurations, walkInMaxMinutes } from "@/services/bay-walkin.service";
 
@@ -233,36 +242,59 @@ export async function sessionForStatus(deviceId: string, opts: { playing?: boole
 
 // ---------- One kiosk at a time ----------
 
+/** Who is signing in: their member record when they have one, and the phone number they typed. */
+type Person = { memberId: string | null; phone: string | null };
+
 /**
- * Refuse when this member is in use on another kiosk: signed in there, or
- * added as a member to the reservation being played there.
+ * The other kiosk this person is in use on, or null. They are in use where they
+ * are signed in, where the reservation being played is theirs (the phone number
+ * on it, for a holder who is not a member), and where they were added as a
+ * member to the reservation being played. All kiosks are checked, at every club.
  */
-async function assertNotElsewhere(memberId: string, deviceId: string, now: Date, who: "you" | "them") {
+async function findElsewhere(person: Person, deviceId: string, now: Date): Promise<{ bayNumber: number } | null> {
+  const digits = last10(person.phone);
+  if (!person.memberId && digits.length !== 10) return null;
   const prisma = getPrisma();
-  const dayAgo = new Date(now.getTime() - 24 * 3_600_000);
-  const added = await prisma.bookingCompanion.findMany({ where: { memberId, createdAt: { gt: dayAgo } }, select: { bookingId: true } });
-  const addedTo = added.map((c) => c.bookingId);
   const open = await prisma.baySession.findMany({
-    where: { endedAt: null, deviceId: { not: deviceId }, OR: [{ memberId }, ...(addedTo.length ? [{ bookingId: { in: addedTo } }] : [])] },
-    select: { id: true, bayNumber: true, bookingId: true, lastActiveAt: true, endedAt: true },
+    where: { endedAt: null, deviceId: { not: deviceId } },
+    select: { id: true, bayNumber: true, bookingId: true, bookingRole: true, memberId: true, lastActiveAt: true, endedAt: true },
     orderBy: { startedAt: "desc" },
-    take: 20,
+    take: 200,
   });
-  if (!open.length) return;
+  if (!open.length) return null;
   const ids = [...new Set(open.map((s) => s.bookingId).filter((x): x is string => !!x))];
-  const bookings = ids.length ? await prisma.booking.findMany({ where: { id: { in: ids } }, select: { id: true, end: true, canceledAt: true } }) : [];
+  const [bookings, added] = await Promise.all([
+    ids.length ? prisma.booking.findMany({ where: { id: { in: ids } }, select: { id: true, end: true, canceledAt: true, phone: true } }) : [],
+    ids.length && person.memberId ? prisma.bookingCompanion.findMany({ where: { memberId: person.memberId, bookingId: { in: ids } }, select: { bookingId: true } }) : [],
+  ]);
   const byId = new Map(bookings.map((b) => [b.id, b]));
+  const addedTo = new Set(added.map((c) => c.bookingId));
   for (const s of open) {
-    if (!sessionIsLive(s, s.bookingId ? byId.get(s.bookingId) : null, now)) continue;
-    throw new BaySessionError(
-      409,
-      "ALREADY_SIGNED_IN",
-      who === "you"
-        ? `You are already signed in on Bay ${s.bayNumber}. Press Sign Out there first.`
-        : `That member is already playing on Bay ${s.bayNumber}. A member can only be on one bay at a time.`,
-      { bayNumber: s.bayNumber },
-    );
+    const booking = s.bookingId ? byId.get(s.bookingId) : null;
+    if (!sessionIsLive(s, booking, now)) continue;
+    const signedIn = !!person.memberId && s.memberId === person.memberId;
+    const addedThere = !!s.bookingId && addedTo.has(s.bookingId);
+    const theirReservation = digits.length === 10 && !!booking && (s.bookingRole === "HOLDER" || s.bookingRole === "CREATED") && last10(booking.phone) === digits;
+    if (signedIn || addedThere || theirReservation) return { bayNumber: s.bayNumber };
   }
+  return null;
+}
+
+function elsewhereError(at: { bayNumber: number }, who: "you" | "them") {
+  return new BaySessionError(
+    409,
+    "ALREADY_SIGNED_IN",
+    who === "you"
+      ? `You are already signed in on Bay ${at.bayNumber}. Press Sign Out there first.`
+      : `That member is already playing on Bay ${at.bayNumber}. A member can only be on one bay at a time.`,
+    { bayNumber: at.bayNumber },
+  );
+}
+
+/** Refuse when this person is in use on another kiosk. */
+async function assertNotElsewhere(person: Person, deviceId: string, now: Date, who: "you" | "them") {
+  const at = await findElsewhere(person, deviceId, now);
+  if (at) throw elsewhereError(at, who);
 }
 
 // ---------- Sign in ----------
@@ -272,26 +304,46 @@ async function startSession(
   deviceId: string,
   now: Date,
   data: { kind: SessionKind; bookingId: string | null; bookingRole: BookingRole | null; memberId: string | null; adminId: string | null; firstName: string; lastInitial: string; unlimitedGuests: boolean },
+  /** Held to the one-kiosk rule (everyone but staff). `createdBookingId` is the reservation this sign-in made, if any. */
+  guard?: { person: Person; createdBookingId?: string | null },
 ): Promise<SessionRow> {
   const prisma = getPrisma();
   // One session per kiosk. Whoever was here before is replaced; their reservation is left alone.
   await prisma.baySession.updateMany({ where: { deviceId, endedAt: null }, data: { endedAt: now, endReason: "REPLACED" } });
-  return prisma.baySession.create({
+  const session = await prisma.baySession.create({
     data: { locationId: reg.locationId, bayNumber: reg.bayNumber, deviceId, startedAt: now, lastActiveAt: now, ...data },
   });
+  if (!guard) return session;
+
+  // The same number typed on two kiosks in the same second passes the check on both. Look again
+  // now that this session exists: whoever finds the other one backs out, so both can never stay.
+  const at = await findElsewhere(guard.person, deviceId, now);
+  if (!at) return session;
+  await prisma.baySession.updateMany({ where: { id: session.id, endedAt: null }, data: { endedAt: now, endReason: "CANCELLED" } });
+  if (guard.createdBookingId) await prisma.booking.updateMany({ where: { id: guard.createdBookingId, canceledAt: null }, data: { canceledAt: now } });
+  console.log(`[bay-session] device ${deviceId}: sign-in undone, already in use on bay ${at.bayNumber}`);
+  throw elsewhereError(at, "you");
 }
 
-/** Mark a reservation checked in (once) and record the visit. Returns the check-in time. */
+/**
+ * Mark a reservation checked in (once) and record the check-in. Returns the check-in time.
+ * A member signing in is always a check-in for that member, whoever unlocked the bay first:
+ * recordBayAppVisit keeps it to one a day.
+ */
 async function checkIn(booking: BookingRow, reg: Registration, now: Date, memberId: string | null, type: "RESERVATION" | "WALK_IN"): Promise<Date> {
-  if (booking.checkedInAt) return booking.checkedInAt;
-  await getPrisma().booking.updateMany({ where: { id: booking.id, checkedInAt: null }, data: { checkedInAt: now } });
-  try {
-    await recordBayAppVisit({ bookingId: booking.id, locationId: reg.locationId, bayNumber: reg.bayNumber, phone: booking.phone, enteredAt: now, memberId, type });
-  } catch (e) {
-    console.warn("[bay-session] visit record failed", e);
+  const first = !booking.checkedInAt;
+  if (first) await getPrisma().booking.updateMany({ where: { id: booking.id, checkedInAt: null }, data: { checkedInAt: now } });
+  if (first || memberId) {
+    try {
+      await recordBayAppVisit({ bookingId: booking.id, locationId: reg.locationId, bayNumber: reg.bayNumber, phone: booking.phone, enteredAt: now, memberId, type, timezone: reg.location.timezone });
+    } catch (e) {
+      console.warn("[bay-session] visit record failed", e);
+    }
   }
-  return now;
+  return booking.checkedInAt ?? now;
 }
+
+const clockLabel = (at: Date, timezone: string) => new Intl.DateTimeFormat("en-US", { timeZone: timezone, hour: "numeric", minute: "2-digit" }).format(at);
 
 export async function signIn(input: { deviceId: string; phone: string; minutes?: number | null }, now = new Date()): Promise<SignInResult> {
   const prisma = getPrisma();
@@ -361,20 +413,28 @@ export async function signIn(input: { deviceId: string; phone: string; minutes?:
     }
     // The member the reservation belongs to, when the phone on it is not theirs (booked for them by someone else).
     const memberId = isHolder ? (current.memberId ?? member?.id ?? null) : member!.id;
-    if (memberId) await assertNotElsewhere(memberId, input.deviceId, now, "you");
+    // A holder who is not a member is held to one kiosk too, by the phone number on their reservations.
+    const person: Person = { memberId, phone };
+    await assertNotElsewhere(person, input.deviceId, now, "you");
     const access = memberId ? await getBookingAccess(memberId) : null;
     const unlimited = access?.guests.unlimited === true;
+    const session = await startSession(
+      reg,
+      input.deviceId,
+      now,
+      {
+        kind: unlimited ? "PGA" : memberId ? "MEMBER" : "GUEST",
+        bookingId: current.id,
+        bookingRole: isHolder ? "HOLDER" : "COMPANION",
+        memberId,
+        adminId: null,
+        firstName: isHolder ? current.firstName : member!.firstName,
+        lastInitial: initial(isHolder ? current.lastName : member!.lastName),
+        unlimitedGuests: unlimited,
+      },
+      { person },
+    );
     const checkedInAt = await checkIn(current, reg, now, memberId, "RESERVATION");
-    const session = await startSession(reg, input.deviceId, now, {
-      kind: unlimited ? "PGA" : memberId ? "MEMBER" : "GUEST",
-      bookingId: current.id,
-      bookingRole: isHolder ? "HOLDER" : "COMPANION",
-      memberId,
-      adminId: null,
-      firstName: isHolder ? current.firstName : member!.firstName,
-      lastInitial: initial(isHolder ? current.lastName : member!.lastName),
-      unlimitedGuests: unlimited,
-    });
     return ready(session, current, checkedInAt, false);
   }
 
@@ -387,15 +447,23 @@ export async function signIn(input: { deviceId: string; phone: string; minutes?:
   if (!access.eligible) {
     throw new BaySessionError(403, "MEMBERSHIP_INACTIVE", access.title || "No active membership", { reason: access.reason, detail: access.message, firstName: member.firstName });
   }
-  await assertNotElsewhere(member.id, input.deviceId, now, "you");
+  const person: Person = { memberId: member.id, phone };
+  await assertNotElsewhere(person, input.deviceId, now, "you");
 
   const maxMinutes = walkInMaxMinutes(location.maxBookingMinutes);
   // Start on the minute, so the end times shown to the player are round.
   const start = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
   const horizon = new Date(start.getTime() + maxMinutes * 60_000);
-  const [bay, next] = await Promise.all([
+  const [bay, next, theirs] = await Promise.all([
     prisma.bay.findUnique({ where: { locationId_number: { locationId, number: bayNumber } }, select: { disabled: true } }),
     prisma.booking.findFirst({ where: { locationId, bayNumber, canceledAt: null, start: { gt: now, lt: horizon } }, select: BOOKING_SELECT, orderBy: { start: "asc" } }),
+    // Their own reservations, on any bay at any club, that playing here now could run into.
+    prisma.booking.findMany({
+      where: { canceledAt: null, start: { lt: horizon }, end: { gt: now }, OR: personConditions(person) ?? [{ memberId: member.id }] },
+      select: { id: true, locationId: true, bayNumber: true, start: true, end: true },
+      orderBy: { start: "asc" },
+      take: 20,
+    }),
   ]);
   if (bay?.disabled) throw new BaySessionError(409, "BAY_DISABLED", "This bay is closed right now. Please use another bay.");
 
@@ -405,14 +473,41 @@ export async function signIn(input: { deviceId: string; phone: string; minutes?:
 
   // Their own reservation starts within the half hour: let them in early on it.
   if (next && (next.memberId === member.id || last10(next.phone) === last10(phone)) && next.start.getTime() - now.getTime() <= WALK_IN_NOTICE_MINUTES * 60_000) {
+    const session = await startSession(reg, input.deviceId, now, { kind, bookingId: next.id, bookingRole: "HOLDER", ...who }, { person });
     const checkedInAt = await checkIn(next, reg, now, member.id, "RESERVATION");
-    const session = await startSession(reg, input.deviceId, now, { kind, bookingId: next.id, bookingRole: "HOLDER", ...who });
     return ready(session, next, checkedInAt, false);
   }
 
+  // One reservation at a time. Playing here reserves this bay from now, so it cannot overlap a
+  // reservation they hold on another bay: one that is running stops it, one that is coming up
+  // is as far as they can play here.
+  const elsewhere = [...theirs].sort((a, b) => a.start.getTime() - b.start.getTime()).filter((b) => !(b.locationId === locationId && b.bayNumber === bayNumber));
+  const whereIs = async (b: { locationId: string; bayNumber: number }) => {
+    if (b.locationId === locationId) return `Bay ${b.bayNumber}`;
+    const other = await prisma.location.findUnique({ where: { id: b.locationId }, select: { name: true } });
+    return `Bay ${b.bayNumber} at ${other?.name ?? "another club"}`;
+  };
+  const running = elsewhere.find((b) => b.start.getTime() <= now.getTime());
+  if (running) {
+    const place = await whereIs(running);
+    throw new BaySessionError(409, "OWN_RESERVATION", `You have ${place} reserved until ${clockLabel(running.end, timezone)}. You can only play one bay at a time.`, {
+      bayNumber: running.bayNumber,
+      sameLocation: running.locationId === locationId,
+    });
+  }
+  const ownNext = elsewhere[0] ?? null;
+
   const gapMinutes = next ? Math.floor((next.start.getTime() - start.getTime()) / 60_000) : maxMinutes;
-  const cap = Math.min(maxMinutes, gapMinutes);
+  const ownGapMinutes = ownNext ? Math.floor((ownNext.start.getTime() - start.getTime()) / 60_000) : maxMinutes;
+  const cap = Math.min(maxMinutes, gapMinutes, ownGapMinutes);
   const options = walkInDurations(cap).map((minutes) => ({ minutes, end: new Date(start.getTime() + minutes * 60_000).toISOString() }));
+  if (!options.length && ownNext && ownGapMinutes <= gapMinutes) {
+    const place = await whereIs(ownNext);
+    throw new BaySessionError(409, "OWN_RESERVATION", `Your reservation on ${place} starts at ${clockLabel(ownNext.start, timezone)}. You can only play one bay at a time.`, {
+      bayNumber: ownNext.bayNumber,
+      sameLocation: ownNext.locationId === locationId,
+    });
+  }
   if (!options.length) {
     throw new BaySessionError(409, "RESERVATION_SOON", `${next!.firstName} ${initial(next!.lastName)}. has this bay reserved and is about to start.`, { booking: publicBooking(next!) });
   }
@@ -449,11 +544,11 @@ export async function signIn(input: { deviceId: string; phone: string; minutes?:
     select: BOOKING_SELECT,
   });
   try {
-    await recordBayAppVisit({ bookingId: booking.id, locationId, bayNumber, phone, enteredAt: now, memberId: member.id, type: "WALK_IN" });
+    await recordBayAppVisit({ bookingId: booking.id, locationId, bayNumber, phone, enteredAt: now, memberId: member.id, type: "WALK_IN", timezone });
   } catch (e) {
     console.warn("[bay-session] visit record failed", e);
   }
-  const session = await startSession(reg, input.deviceId, now, { kind, bookingId: booking.id, bookingRole: "CREATED", ...who });
+  const session = await startSession(reg, input.deviceId, now, { kind, bookingId: booking.id, bookingRole: "CREATED", ...who }, { person, createdBookingId: booking.id });
   console.log(`[bay-session] booking ${booking.id}: bay ${bayNumber}, ${minutes} min, member ${member.id} (device ${input.deviceId})`);
   return ready(session, booking, now, true);
 }
@@ -499,9 +594,18 @@ export async function addMember(input: { deviceId: string; phone: string }, now 
   const digits = last10(input.phone);
   if (digits.length !== 10) throw new BaySessionError(400, "INVALID_PHONE", "Enter a 10-digit phone number.");
   const other = await findMemberByPhone(`+1${digits}`);
-  if (other) await assertNotElsewhere(other.id, input.deviceId, now, "them");
+  if (other) await assertNotElsewhere({ memberId: other.id, phone: digits }, input.deviceId, now, "them");
   try {
     const result = await addCompanionByPhone(booking.id, digits);
+    // Being added to a bay is that member's check-in for the day as well.
+    if (other) {
+      try {
+        const where = await getPrisma().location.findUnique({ where: { id: session.locationId }, select: { timezone: true } });
+        await recordBayAppVisit({ bookingId: booking.id, locationId: session.locationId, bayNumber: session.bayNumber, phone: digits, enteredAt: now, memberId: other.id, type: "RESERVATION", timezone: where?.timezone });
+      } catch (e) {
+        console.warn("[bay-session] visit record failed", e);
+      }
+    }
     return { added: result.added, players: await playersFor(session, booking.id) };
   } catch (e) {
     if (e instanceof BayPlayersError) throw new BaySessionError(e.status, e.code, e.message);
@@ -581,12 +685,25 @@ export async function addGuest(input: { deviceId: string; count?: number | null 
 
 // ---------- Attendance ----------
 
-/** Record an attendance Visit for a check-in at the bay (once per booking). */
-export async function recordBayAppVisit(opts: { bookingId: string; locationId: string; bayNumber: number; phone: string; enteredAt: Date; memberId?: string | null; type?: "RESERVATION" | "WALK_IN" }) {
+/**
+ * Record a check-in at the bay. A member has one check-in per club per calendar
+ * day (lib/check-in-day): when they already opened the door today, or signed in
+ * at a bay earlier, this sign-in is added to that visit instead of making a
+ * second one. A reservation holder who is not a member gets one visit per
+ * reservation.
+ */
+export async function recordBayAppVisit(opts: {
+  bookingId: string;
+  locationId: string;
+  bayNumber: number;
+  phone: string;
+  enteredAt: Date;
+  memberId?: string | null;
+  type?: "RESERVATION" | "WALK_IN";
+  /** The club's time zone, which decides where the calendar day starts and ends. */
+  timezone?: string | null;
+}) {
   const prisma = getPrisma();
-  const existing = await prisma.visit.findFirst({ where: { bookingId: opts.bookingId, source: "BAY_APP" }, select: { id: true } });
-  if (existing) return;
-
   let memberId = opts.memberId ?? null;
   if (!memberId) {
     const booking = await prisma.booking.findUnique({ where: { id: opts.bookingId }, select: { memberId: true, email: true } });
@@ -604,8 +721,22 @@ export async function recordBayAppVisit(opts: { bookingId: string; locationId: s
       memberId = member?.id ?? null;
     }
   }
-  const type = opts.type ?? "RESERVATION";
   const bay = await prisma.bay.findFirst({ where: { locationId: opts.locationId, number: opts.bayNumber }, select: { id: true } });
+
+  if (memberId) {
+    const today = await findCheckInOnDay(memberId, opts.locationId, opts.enteredAt, opts.timezone);
+    if (today) {
+      // Already checked in today (the door, or a bay earlier on). Note the bay and reservation on that visit.
+      const fill = { ...(today.bayId || !bay ? {} : { bayId: bay.id }), ...(today.bookingId ? {} : { bookingId: opts.bookingId }) };
+      if (Object.keys(fill).length) await prisma.visit.update({ where: { id: today.id }, data: fill });
+      return;
+    }
+  } else {
+    const existing = await prisma.visit.findFirst({ where: { bookingId: opts.bookingId, source: "BAY_APP", memberId: null }, select: { id: true } });
+    if (existing) return;
+  }
+
+  const type = opts.type ?? "RESERVATION";
   const visit = await prisma.visit.create({
     data: { memberId, locationId: opts.locationId, bayId: bay?.id ?? null, bookingId: opts.bookingId, type, source: "BAY_APP", enteredAt: opts.enteredAt, unlockCount: 1 },
   });

@@ -20,6 +20,7 @@
  */
 import { fromZonedTime, formatInTimeZone } from "date-fns-tz";
 import { getPrisma } from "@/lib/db";
+import { bookingDays, bookingWindowEndYmd, ymdInTz } from "@/lib/booking-time";
 import { isSquareConfigured } from "@/lib/square";
 import { dayPassGuestTiers, guestCentsFor, maxGuestsFor } from "@/lib/membership-pricing";
 import {
@@ -81,7 +82,10 @@ export type WebBookingIdentity = {
   rules: { bayCapacity: number; durations: number[]; bookingWindowDays: number };
 };
 
-export const BOOKING_WINDOW_DAYS = 14;
+/** Reservations open one calendar month ahead: today through the same date next month, at the club. */
+function bookingRules(tz: string, now = new Date()) {
+  return { bayCapacity: BAY_PARTY_LIMIT, durations: [...MEMBER_DURATIONS], bookingWindowDays: bookingDays(ymdInTz(now, tz)).length };
+}
 
 const LIVE = new Set(["ACTIVE", "COMP", "CANCEL_SCHEDULED"]);
 
@@ -216,7 +220,6 @@ async function paidPass(memberId: string, now = new Date()) {
   return sub?.paidThroughDate ? { validFrom: sub.startDate.toISOString(), validThrough: sub.paidThroughDate.toISOString(), guestsIncluded: Math.max(0, sub.guestCount ?? 0) } : null;
 }
 
-const RULES = { bayCapacity: BAY_PARTY_LIMIT, durations: [...MEMBER_DURATIONS], bookingWindowDays: BOOKING_WINDOW_DAYS };
 
 function guestNote(access: BookingAccess): string | null {
   if (access.reason === "FROZEN") return "Your membership is frozen, so this visit needs a day pass.";
@@ -231,10 +234,11 @@ export async function lookupBookingIdentity(phone: string, locationSlug: string,
     loadDayPass(location),
     bookingSignupForm(location, opts),
   ]);
+  const rules = bookingRules(location.timezone);
   const noGuests = { included: 0, extraFeeCents: GUEST_PLAY_FEE_CENTS, unauthorizedFeeCents: UNAUTHORIZED_GUEST_FEE_CENTS, maxExtra: MAX_EXTRA_GUESTS };
 
   if (!member) {
-    return { kind: "NEW", dayPassHolder: false, member: null, planName: null, note: null, guests: noGuests, pass: null, dayPass: dayPass?.offer ?? null, card: null, signupFormSlug: form?.slug ?? null, rules: RULES };
+    return { kind: "NEW", dayPassHolder: false, member: null, planName: null, note: null, guests: noGuests, pass: null, dayPass: dayPass?.offer ?? null, card: null, signupFormSlug: form?.slug ?? null, rules };
   }
 
   const [access, handedness, card, pass] = await Promise.all([getBookingAccess(member.id), getMemberHandedness(member.id), usableCard(member.id), paidPass(member.id)]);
@@ -248,7 +252,7 @@ export async function lookupBookingIdentity(phone: string, locationSlug: string,
   );
 
   if (access.eligible && onMembership) {
-    return { kind: "MEMBER", dayPassHolder: false, member: who, planName: access.planName, note: null, guests: access.guests, pass: null, dayPass: dayPass?.offer ?? null, card: cardView, signupFormSlug: null, rules: RULES };
+    return { kind: "MEMBER", dayPassHolder: false, member: who, planName: access.planName, note: null, guests: access.guests, pass: null, dayPass: dayPass?.offer ?? null, card: cardView, signupFormSlug: null, rules };
   }
   return {
     kind: "GUEST",
@@ -261,7 +265,7 @@ export async function lookupBookingIdentity(phone: string, locationSlug: string,
     dayPass: dayPass?.offer ?? null,
     card: cardView,
     signupFormSlug: null,
-    rules: RULES,
+    rules,
   };
 }
 
@@ -336,7 +340,7 @@ async function planWebBooking(input: WebBookingInput) {
   const endUTC = fromZonedTime(cleanLocal(input.endLocal), location.timezone);
   if (Number.isNaN(startUTC.getTime()) || Number.isNaN(endUTC.getTime())) throw new WebBookingError("Pick a start time.", 400, "BAD_REQUEST");
   if (startUTC.getTime() < Date.now() - 5 * 60_000) throw new WebBookingError("That start time has passed. Pick a later one.", 400, "IN_THE_PAST");
-  if (startUTC.getTime() > Date.now() + (BOOKING_WINDOW_DAYS + 1) * 86_400_000) throw new WebBookingError(`Reservations open ${BOOKING_WINDOW_DAYS} days ahead.`, 400, "TOO_FAR_AHEAD");
+  if (ymdInTz(startUTC, location.timezone) > bookingWindowEndYmd(ymdInTz(new Date(), location.timezone))) throw new WebBookingError("Reservations open one month ahead. Pick an earlier day.", 400, "TOO_FAR_AHEAD");
 
   const guests = count(input.guests);
   const additionalMembers = count(input.additionalMembers);

@@ -172,7 +172,7 @@ export default async function AttendancePage({
       </div>}
 
       <Card>
-        <CardHeader title="Recent visits" subtitle="From Kisi door unlocks, Front Desk and Bay App check-ins (deduped per location window)" />
+        <CardHeader title="Recent visits" subtitle="From door opens, the front desk and bay sign-ins (one check-in per member per day)" />
         {last10.length === 0 ? (
           <EmptyState
             icon={<Activity className="h-6 w-6" />}

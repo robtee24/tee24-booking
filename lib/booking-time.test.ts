@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addDaysYmd, addMinutes, bookingWindow, hhmmInTz, hhmmLabel, minutesLabel, money, ymdInTz, ymdLabel } from "./booking-time";
+import { addDaysYmd, addMinutes, bookingDays, bookingWindow, bookingWindowEndYmd, hhmmInTz, hhmmLabel, minutesLabel, money, ymdInTz, ymdLabel } from "./booking-time";
 
 describe("club calendar", () => {
   it("reads the day and time at the club, not where the visitor is", () => {
@@ -42,5 +42,25 @@ describe("labels", () => {
     expect(money(5000)).toBe("$50");
     expect(money(5150)).toBe("$51.50");
     expect(money(0)).toBe("$0");
+  });
+});
+
+describe("days open for reservations", () => {
+  it("runs one calendar month ahead, to the same date next month", () => {
+    expect(bookingWindowEndYmd("2026-12-11")).toBe("2027-01-11");
+    expect(bookingWindowEndYmd("2026-06-01")).toBe("2026-07-01");
+    const days = bookingDays("2026-12-11");
+    expect(days[0]).toBe("2026-12-11");
+    expect(days[days.length - 1]).toBe("2027-01-11");
+    expect(days).toHaveLength(32);
+    expect(new Set(days).size).toBe(days.length);
+  });
+
+  it("stops at the end of a shorter month", () => {
+    expect(bookingWindowEndYmd("2027-01-31")).toBe("2027-02-28");
+    expect(bookingWindowEndYmd("2028-01-30")).toBe("2028-02-29");
+    expect(bookingWindowEndYmd("2026-08-31")).toBe("2026-09-30");
+    expect(bookingDays("2027-01-31")).toHaveLength(29);
+    expect(bookingDays("2027-02-01")).toHaveLength(29);
   });
 });

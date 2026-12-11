@@ -170,7 +170,7 @@ export async function createMemberBooking(memberId: string, input: CreateMemberB
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Couldn't create the reservation";
-    const code = /Pick another bay/i.test(msg) ? "BAY_TAKEN" : /No bay available|not available/i.test(msg) ? "NO_BAY_AVAILABLE" : /limit|maximum|consecutive|active booking/i.test(msg) ? "BOOKING_LIMIT" : "BOOKING_FAILED";
+    const code = /Pick another bay/i.test(msg) ? "BAY_TAKEN" : /No bay available|not available/i.test(msg) ? "NO_BAY_AVAILABLE" : /already have|in a row|back-to-back|at a time/i.test(msg) ? "BOOKING_LIMIT" : "BOOKING_FAILED";
     throw new MobileError(msg, 400, code);
   }
 

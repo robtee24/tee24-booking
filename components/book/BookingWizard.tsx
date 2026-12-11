@@ -14,7 +14,7 @@ import type { SquarePublicConfig } from "@/lib/square";
 import type { AvailabilityResult, GroupFullTime } from "@/types/availability";
 import type { WebBookingIdentity, WebBookingQuote, WebBookingResult } from "@/services/web-booking.service";
 import { SINGLE_BAY_NOTE, bayKindLabel, groupBaysFullMessage } from "@/lib/bay-rules";
-import { addDaysYmd, addMinutes, bookingWindow, hhmmInTz, hhmmLabel, minutesLabel, money, ymdInTz, ymdLabel } from "@/lib/booking-time";
+import { addMinutes, bookingDays, bookingWindow, hhmmInTz, hhmmLabel, minutesLabel, money, ymdInTz, ymdLabel } from "@/lib/booking-time";
 import { Counter, Notice, Section, Segmented, StepDots, cx } from "./parts";
 
 type Hand = "RH" | "LH";
@@ -417,7 +417,8 @@ export function BookingWizard({ location, signup, square, staging = false }: Boo
 
   const steps = identity?.kind === "NEW" ? ["Your number", "Time & bay", "Your info", "Checkout"] : ["Your number", "Time & bay", quote?.mode === "DAY_PASS" || identity?.kind === "GUEST" ? "Checkout" : "Confirm"];
   const stepIndex = stage === "phone" ? 0 : stage === "plan" ? 1 : stage === "signup" ? 2 : stage === "review" ? 2 : steps.length;
-  const days = Array.from({ length: identity?.rules.bookingWindowDays ?? 14 }, (_, i) => addDaysYmd(today, i));
+  // Today through the same date next month: one calendar month to scroll through.
+  const days = bookingDays(today);
   const durations = identity?.rules.durations ?? [30, 60, 90, 120, 150, 180];
   const needsAck = !!quote && (quote.dueNowCents > 0 || quote.dueAtStartCents > 0);
   const canContinue = !!time && !!bay && !!hand && !working;

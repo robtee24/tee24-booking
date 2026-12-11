@@ -29,7 +29,7 @@ export default async function LocationCheckInsPage({ params }: { params: Promise
     <div className="space-y-6">
       <PageHeader
         title="Check Ins"
-        description={`Door unlocks at ${location.name}, matched to members by Kisi email. ${
+        description={`Door opens and bay sign-ins at ${location.name}, one check-in per member per day. ${
           doors ? `${doors} door${doors === 1 ? "" : "s"} assigned.` : "No doors assigned to this location yet — assign them under Door Access."
         }`}
         actions={

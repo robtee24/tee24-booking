@@ -9,6 +9,7 @@
  */
 import type { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
+import { CHECK_IN_SOURCES } from "@/lib/check-in-day";
 import {
   kisiConfigured,
   kisiListLocks,
@@ -331,7 +332,7 @@ export function rangeStart(range: CheckInRange, timeZone = DEFAULT_TZ, now = new
 function visitWhere(range: CheckInRange, locationId?: string, timeZone = DEFAULT_TZ) {
   const start = rangeStart(range, timeZone);
   return {
-    source: "KISI",
+    source: { in: CHECK_IN_SOURCES },
     ...(start ? { enteredAt: { gte: start } } : {}),
     ...(locationId ? { locationId } : {}),
   };
@@ -352,6 +353,10 @@ export type CheckInRow = {
   door: { id: string; name: string } | null;
   location: { id: string; name: string; slug: string; timezone: string };
   bookingId: string | null;
+  /** How the day's check-in started: KISI or MOBILE_APP (a door), BAY_APP (a bay kiosk sign-in). */
+  source: string;
+  /** The bay they signed in on, or the bay of the reservation they came for. */
+  bayNumber: number | null;
 };
 
 export async function listCheckIns(opts: {
@@ -375,7 +380,7 @@ export async function listCheckIns(opts: {
   const tz = locations[0]?.timezone ?? DEFAULT_TZ;
   const scopeFilter: Prisma.VisitWhereInput = opts.day
     ? {
-        source: "KISI",
+        source: { in: CHECK_IN_SOURCES },
         OR: locations
           .map((l) => ({ l, b: dayBoundsInTz(opts.day!, l.timezone) }))
           .filter((x) => x.b)
@@ -406,6 +411,7 @@ export async function listCheckIns(opts: {
       include: {
         member: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } },
         door: { select: { id: true, name: true } },
+        bay: { select: { number: true } },
         location: { select: { id: true, name: true, slug: true, timezone: true } },
       },
       orderBy: { enteredAt: "desc" },
@@ -444,6 +450,8 @@ export async function listCheckIns(opts: {
       door: v.door,
       location: v.location,
       bookingId: v.bookingId,
+      source: v.source,
+      bayNumber: v.bay?.number ?? null,
     })),
   };
 }
@@ -475,9 +483,9 @@ export async function getCheckInOverview(range: CheckInRange, locationIds?: stri
     range === "today"
       ? { OR: locations.map((l) => ({ locationId: l.id, enteredAt: { gte: startOfDayInTz(l.timezone) } })) }
       : { ...visitWhere(range), locationId: { in: locIds } };
-  const base: Prisma.VisitWhereInput = { source: "KISI", ...rangeFilter };
+  const base: Prisma.VisitWhereInput = { source: { in: CHECK_IN_SOURCES }, ...rangeFilter };
   const todayFilter: Prisma.VisitWhereInput = {
-    source: "KISI",
+    source: { in: CHECK_IN_SOURCES },
     OR: locations.map((l) => ({ locationId: l.id, enteredAt: { gte: startOfDayInTz(l.timezone) } })),
   };
 
@@ -563,7 +571,7 @@ export async function getDailyCheckIns(opts: { days?: number; locationIds?: stri
     Math.min(...locations.map((l) => startOfDayInTz(l.timezone, now).getTime()), now.getTime()) - (days - 1) * 86400000
   );
   const visits = await prisma.visit.findMany({
-    where: { source: "KISI", locationId: { in: locations.map((l) => l.id) }, enteredAt: { gte: since } },
+    where: { source: { in: CHECK_IN_SOURCES }, locationId: { in: locations.map((l) => l.id) }, enteredAt: { gte: since } },
     select: { locationId: true, enteredAt: true },
   });
   const tzById = new Map(locations.map((l) => [l.id, l.timezone]));
