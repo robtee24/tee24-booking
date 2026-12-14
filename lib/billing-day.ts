@@ -67,7 +67,7 @@ export const DAY_CATEGORIES = [
   "Renewals",
   "Upgrades and add-ons",
   "Day passes",
-  "Guest fees",
+  "Additional guests",
   "Extra visits",
   "Lessons",
   "League",
@@ -100,12 +100,79 @@ export function categorizePayment(p: {
   if (/^(early cancellation|cancellation fee) — /i.test(t)) return "Cancellation fees";
   if (/^extra visit/i.test(t)) return "Extra visits";
   if (p.productType === "DAY_PASS" || /(day pass|range pass|gilmore|first time visit)/i.test(t)) return "Day passes";
-  if (p.isGuestBooking || (/guest/i.test(t) && !MEMBERSHIP_WORDS.test(t))) return "Guest fees";
+  // Moving to a membership with a guest ("Upgrade to + Guest") is an upgrade, not a guest's fee for a visit.
+  if (/^upgrade to |rest of current period/i.test(t)) return "Upgrades and add-ons";
+  if (p.isGuestBooking || (/guest/i.test(t) && !MEMBERSHIP_WORDS.test(t) && !/party/i.test(t))) return "Additional guests";
   if (/lesson/i.test(t)) return "Lessons";
   if (/league/i.test(t)) return "League";
-  if (/^upgrade to |rest of current period/i.test(t)) return "Upgrades and add-ons";
   if (p.productType === "RECURRING" || MEMBERSHIP_WORDS.test(t)) return p.startedThatDay || /— signup$/i.test(t) ? "New memberships" : "Renewals";
   return "Other";
+}
+
+/* ── Additional guests: where the guest was added ───────────────────────── */
+
+/**
+ * Money paid for guests who came along for one visit, by where the guest was added.
+ * A guest who is part of a monthly membership ("Tin Cup + Guest") is membership dues, not this.
+ */
+export const GUEST_SOURCES = ["Added to a member's reservation", "Day pass guests", "Added at the kiosk", "Unauthorized guest charges", "Other guest fees"] as const;
+export type GuestSource = (typeof GUEST_SOURCES)[number];
+
+export const GUEST_SOURCE_HINTS: Record<GuestSource, string> = {
+  "Added to a member's reservation": "A member brought more guests than their plan includes, booked in the app or on the website",
+  "Day pass guests": "Guests added to a day pass when it was bought",
+  "Added at the kiosk": "Guests added on the bay kiosk during a visit",
+  "Unauthorized guest charges": "Charged for players who were not covered",
+  "Other guest fees": "Guest passes and guest fees invoiced by hand",
+};
+
+/** The guest add-on line on a day pass invoice ("Guest add-on — 2 guests (today)"). */
+const GUEST_LINE = /^guest add-on/i;
+
+/** Where an "Additional guests" payment came from. */
+export function guestSource(p: {
+  description: string | null | undefined;
+  /** The note the system leaves on a guest fee invoice, which says where it was raised. */
+  adminNotes?: string | null;
+  isGuestBooking?: boolean;
+}): GuestSource {
+  const t = p.description ?? "";
+  if (/^added at the bay kiosk/i.test(p.adminNotes ?? "")) return "Added at the kiosk";
+  if (/unauthori[sz]ed/i.test(t)) return "Unauthorized guest charges";
+  if (p.isGuestBooking || /^member app reservation/i.test(p.adminNotes ?? "") || /^playing guest fee/i.test(t)) return "Added to a member's reservation";
+  return "Other guest fees";
+}
+
+/** One slice of a payment: most payments are a single slice, a day pass bought with guests is two. */
+export type PaymentPart = { category: DayCategory; guestSource: GuestSource | null; cents: number };
+
+/**
+ * Splits a payment by what it paid for. Only a day pass bought with guests is split: the guests' share
+ * of the invoice lines is taken out of "Day passes" and shown under "Additional guests". Tax, card fees
+ * and discounts follow the lines in proportion, so the parts always add up to the payment.
+ */
+export function paymentParts(p: {
+  amountCents: number;
+  category: DayCategory;
+  productType: string | null | undefined;
+  description: string | null | undefined;
+  adminNotes?: string | null;
+  isGuestBooking?: boolean;
+  lines?: Array<{ description: string; totalCents: number }>;
+}): PaymentPart[] {
+  if (p.category === "Additional guests") return [{ category: p.category, guestSource: guestSource(p), cents: p.amountCents }];
+  if (p.category === "Day passes" && p.productType === "DAY_PASS" && p.lines?.length) {
+    const all = p.lines.reduce((s, l) => s + Math.max(0, l.totalCents), 0);
+    const guests = p.lines.reduce((s, l) => s + (GUEST_LINE.test(l.description) ? Math.max(0, l.totalCents) : 0), 0);
+    const share = all > 0 ? Math.min(p.amountCents, Math.round((p.amountCents * guests) / all)) : 0;
+    if (share > 0) {
+      return [
+        ...(p.amountCents - share > 0 ? [{ category: p.category, guestSource: null, cents: p.amountCents - share }] : []),
+        { category: "Additional guests" as const, guestSource: "Day pass guests" as const, cents: share },
+      ];
+    }
+  }
+  return [{ category: p.category, guestSource: null, cents: p.amountCents }];
 }
 
 /* ── What happened to a membership that day ─────────────────────────────── */
@@ -171,7 +238,8 @@ export const NO_DAY_TOTALS: DayTotals = {
 };
 
 export type DayRows = {
-  payments: Array<{ locationId: string; amountCents: number; taxCents: number; surchargeCents: number; category: DayCategory }>;
+  /** `parts` splits a payment that paid for more than one thing; without it the whole payment is its `category`. */
+  payments: Array<{ locationId: string; amountCents: number; taxCents: number; surchargeCents: number; category: DayCategory; parts?: PaymentPart[] }>;
   refunds: Array<{ locationId: string; amountCents: number; settled: boolean }>;
   failures: Array<{ locationId: string; amountCents: number; recovered: boolean }>;
   writeOffs: Array<{ locationId: string; amountCents: number }>;
@@ -182,8 +250,20 @@ export type DayRows = {
 export type DaySummary = {
   total: DayTotals;
   byLocation: Map<string, DayTotals>;
-  /** Payments by what they were for, in the fixed category order, empty categories left out. */
-  categories: Array<{ category: DayCategory; payments: number; cents: number }>;
+  /**
+   * Payments by what they were for, in the fixed category order, empty categories left out.
+   * A payment split across two categories is counted under each, so the counts can add up to
+   * more than `total.payments`; the amounts always add up to `total.grossCents`.
+   */
+  categories: DayCategoryLine[];
+};
+
+export type DayCategoryLine = {
+  category: DayCategory;
+  payments: number;
+  cents: number;
+  /** "Additional guests" only: the same money by where the guest was added. */
+  guestSources?: Array<{ source: GuestSource; payments: number; cents: number }>;
 };
 
 /** Adds the day's rows up, overall and per location. */
@@ -196,6 +276,7 @@ export function summarizeDay(rows: DayRows): DaySummary {
     return [total, t];
   };
   const byCategory = new Map<DayCategory, { payments: number; cents: number }>();
+  const bySource = new Map<GuestSource, { payments: number; cents: number }>();
 
   for (const p of rows.payments) {
     for (const t of both(p.locationId)) {
@@ -205,10 +286,18 @@ export function summarizeDay(rows: DayRows): DaySummary {
       t.taxCents += p.taxCents;
       t.surchargeCents += p.surchargeCents;
     }
-    const c = byCategory.get(p.category) ?? { payments: 0, cents: 0 };
-    c.payments += 1;
-    c.cents += p.amountCents;
-    byCategory.set(p.category, c);
+    for (const part of p.parts?.length ? p.parts : [{ category: p.category, guestSource: null, cents: p.amountCents }]) {
+      const c = byCategory.get(part.category) ?? { payments: 0, cents: 0 };
+      c.payments += 1;
+      c.cents += part.cents;
+      byCategory.set(part.category, c);
+      if (part.category !== "Additional guests") continue;
+      const source = part.guestSource ?? "Other guest fees";
+      const g = bySource.get(source) ?? { payments: 0, cents: 0 };
+      g.payments += 1;
+      g.cents += part.cents;
+      bySource.set(source, g);
+    }
   }
   for (const r of rows.refunds) {
     if (!r.settled) continue;
@@ -247,6 +336,11 @@ export function summarizeDay(rows: DayRows): DaySummary {
     }
   }
 
-  const categories = DAY_CATEGORIES.filter((c) => byCategory.has(c)).map((category) => ({ category, ...byCategory.get(category)! }));
+  const guestSources = GUEST_SOURCES.filter((g) => bySource.has(g)).map((source) => ({ source, ...bySource.get(source)! }));
+  const categories: DayCategoryLine[] = DAY_CATEGORIES.filter((c) => byCategory.has(c)).map((category) => ({
+    category,
+    ...byCategory.get(category)!,
+    ...(category === "Additional guests" ? { guestSources } : {}),
+  }));
   return { total, byLocation, categories };
 }

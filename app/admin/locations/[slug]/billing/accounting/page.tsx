@@ -8,6 +8,8 @@ import { billingRevenueByMonth, lastNMonths, revenueByPlan } from "@/lib/chart-d
 import { adminRoutes } from "@/lib/admin/routes";
 import { buildLedger, memberBalances } from "@/services/billing.service";
 import { getRevenue } from "@/services/revenue.service";
+import { duesByYear, getRevenueByCategory } from "@/services/org-analytics.service";
+import { FigureTable, Note, usd } from "@/components/admin/overview/parts";
 import { BalancesTable, LedgerTable, PlanRevenueTable } from "@/components/admin/billing/AccountingTables";
 import { QueryTabs } from "@/components/admin/billing/QueryTabs";
 import { LedgerFilters } from "@/components/admin/billing/LedgerFilters";
@@ -73,13 +75,18 @@ async function Overview({ locationId, slug }: { locationId: string; currency: st
   const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 6, 1);
 
   const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-  const [mtd, chargebacks, revenue12mo, chargesAll, pastDueInvoices, byPlan] = await Promise.all([
+  const [mtd, chargebacks, revenue12mo, chargesAll, pastDueInvoices, byPlan, dues] = await Promise.all([
     getRevenue({ locationIds: [locationId], start: monthStart, end: monthEnd }).then((r) => r.total),
     prisma.charge.aggregate({ _sum: { amountCents: true }, where: { locationId, status: "DISPUTED", updatedAt: { gte: monthStart } } }),
     billingRevenueByMonth({ locationId, months: 12 }),
     prisma.charge.findMany({ where: { locationId, createdAt: { gte: sixMonthsAgo } }, select: { status: true, createdAt: true } }),
     prisma.invoice.findMany({ where: { locationId, status: { in: ["PAST_DUE", "FAILED"] } }, select: { totalCents: true, refundedCents: true, dueDate: true } }),
     revenueByPlan({ locationId, start: monthStart, end: monthEnd }),
+    // Membership dues by year. A failed read leaves the card out rather than taking the page down.
+    getRevenueByCategory([locationId]).then((rows) => duesByYear(rows, locationId, now)).catch((err) => {
+      console.error("[accounting] dues by year failed:", err instanceof Error ? err.message : err);
+      return [];
+    }),
   ]);
 
   const months = lastNMonths(6);
@@ -123,6 +130,27 @@ async function Overview({ locationId, slug }: { locationId: string; currency: st
           <BarChart data={revenue12mo} xKey="month" series={[{ key: "revenue", label: "Revenue" }]} yFormat="currency" height={240} colorByCell />
         </div>
       </Card>
+
+      {dues.length > 0 && (
+        <Card>
+          <CardHeader title="Membership dues by year" subtitle="Dues collected, less refunds, and the average month" />
+          <div className="mt-3">
+            <FigureTable
+              head={["Year", "Dues collected", "Full months", "Average a month"]}
+              rows={dues.map((y) => [
+                y.toDate ? `${y.year} to date` : y.year,
+                usd(y.cents),
+                y.months,
+                <span key="a" className="font-medium text-apple-text">{y.averageCents != null ? usd(y.averageCents) : "—"}</span>,
+              ])}
+            />
+          </div>
+          <Note>
+            Dues are membership payments: first payments, renewals, upgrades and membership fees. Day passes, guest fees, lessons and shop sales are left out.
+            The average is over full months only, so the current month is in the year&apos;s total but not in its average.
+          </Note>
+        </Card>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>

@@ -12,6 +12,7 @@
 import { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
 import { ACTIVE_MEMBER_WHERE } from "@/lib/comp-members";
+import type { GuestSource } from "@/lib/billing-day";
 import { monthIndex, ymFromIndex, ymOf, type MonthValue } from "@/lib/forecast";
 import { COLLECTED_CHARGE_STATUSES, SETTLED_REFUND_STATUSES, sandboxLocationIds } from "@/services/revenue.service";
 
@@ -73,42 +74,145 @@ export async function getRevenueByMonth(locationIds: string[]): Promise<RevenueM
   return [...rows.values()].sort((a, b) => a.ym.localeCompare(b.ym));
 }
 
-export const REVENUE_CATEGORIES = ["Membership dues", "Day passes", "Guest fees", "Lessons", "League", "Shop", "Other"] as const;
+export const REVENUE_CATEGORIES = ["Membership dues", "Day passes", "Additional guests", "Lessons", "League", "Shop", "Other"] as const;
 export type RevenueCategory = (typeof REVENUE_CATEGORIES)[number];
 
+export type RevenueCategoryRow = {
+  ym: string;
+  locationId: string;
+  category: RevenueCategory;
+  /** "Additional guests" only: where the guest was added. */
+  guestSource: GuestSource | null;
+  /** Payments taken that month. */
+  cents: number;
+  /** Refunds sent back that month on payments of this kind. */
+  refundedCents: number;
+};
+
 /**
- * Payments taken per month, by what they were for. Before refunds: a refund is not tied to a category.
+ * Payments taken per month, location and what they were for, with the refunds sent back on them.
  * Membership payments made in the admin are recognised by their plan; payments brought over from GymDesk
  * only carry the name of what was sold, so those are sorted by that name.
+ *
+ * "Additional guests" is money paid for guests on one visit, split by where the guest was added (the
+ * same rules as `guestSource` and `paymentParts` in lib/billing-day). A day pass bought with guests is
+ * split in two: the guests' share of the invoice lines goes to "Additional guests", the rest stays in
+ * "Day passes". A guest who is part of a monthly membership ("Tin Cup + Guest") stays in "Membership dues".
  */
-export async function getRevenueByCategory(locationIds: string[]): Promise<Array<{ ym: string; category: RevenueCategory; cents: number }>> {
+export async function getRevenueByCategory(locationIds: string[]): Promise<RevenueCategoryRow[]> {
   if (locationIds.length === 0) return [];
   const sandbox = await sandboxLocationIds();
   const notSandbox = sandbox.length ? Prisma.sql`and not (c."locationId" in (${inList(sandbox)}) and c."squarePaymentId" is not null)` : Prisma.empty;
-  const rows = await getPrisma().$queryRaw<Array<{ ym: string; category: RevenueCategory; cents: number }>>`
-    select ym, category, sum(cents)::float8 as cents from (
-      select to_char(date_trunc('month', c."createdAt"), 'YYYY-MM') as ym, c."amountCents" as cents,
+  const rows = await getPrisma().$queryRaw<Array<{ ym: string; loc: string; category: RevenueCategory; source: GuestSource | null; cents: number; refunded: number }>>`
+    with paid as (
+      select c.id, c."locationId" as loc, c."createdAt" as at, c."amountCents" as cents,
         case
           when p."productType" = 'DAY_PASS' or d.t ~* '(day pass|range pass|gilmore|first time visit)' then 'Day passes'
-          when d.t ~* 'guest' and d.t !~* '(membership|tin cup|mcavoy|noonan)' then 'Guest fees'
-          when exists (select 1 from "Booking" b where b."guestInvoiceId" = i.id) then 'Guest fees'
+          when (d.t ~* 'guest' and d.t !~* '(membership|tin cup|mcavoy|noonan|party)' and coalesce(i.description, '') !~* '(^upgrade to |rest of current period)') or g.booked then 'Additional guests'
           when d.t ~* 'lesson' then 'Lessons'
           when d.t ~* 'league' then 'League'
           when exists (select 1 from "Sale" sl where sl."chargeId" = c.id) then 'Shop'
           when p."productType" = 'RECURRING' or d.t ~* '(membership|tin cup|mcavoy|noonan|dues|waiting list|deposit|cancellation)' then 'Membership dues'
           else 'Other'
-        end as category
+        end as category,
+        case
+          when i."adminNotes" ~* '^added at the bay kiosk' then 'Added at the kiosk'
+          when coalesce(i.description, '') ~* 'unauthori[sz]ed' then 'Unauthorized guest charges'
+          when g.booked or i."adminNotes" ~* '^member app reservation' or coalesce(i.description, '') ~* '^playing guest fee' then 'Added to a member''s reservation'
+          else 'Other guest fees'
+        end as source,
+        -- pass_guests: on a day pass bought with guests, the share of the payment that paid for the guests
+        case when p."productType" = 'DAY_PASS' and ln.total > 0 then least(c."amountCents", round(c."amountCents"::numeric * ln.guests / ln.total)::int) else 0 end as pass_guests
       from "Charge" c
       left join "Invoice" i on i.id = c."invoiceId"
       left join "MembershipSubscription" s on s.id = i."subscriptionId"
       left join "MembershipPlan" p on p.id = s."planId"
       left join lateral (
-        select coalesce(i.description, '') || ' ' || coalesce((select string_agg(li.description, ' ') from "InvoiceLineItem" li where li."invoiceId" = i.id), '') as t
-      ) d on true
+        select coalesce(i.description, '') || ' ' || coalesce(string_agg(li.description, ' '), '') as t,
+               coalesce(sum(greatest(li."totalCents", 0)), 0) as total,
+               coalesce(sum(greatest(li."totalCents", 0)) filter (where li.description ~* '^guest add-on'), 0) as guests
+        from "InvoiceLineItem" li where li."invoiceId" = i.id
+      ) ln on true
+      left join lateral (select ln.t as t) d on true -- d.t: the invoice description and its lines, as one text
+      left join lateral (select exists (select 1 from "Booking" b where b."guestInvoiceId" = i.id) as booked) g on true
       where c."locationId" in (${inList(locationIds)}) and c.status::text in (${inList([...COLLECTED_CHARGE_STATUSES])}) and c."amountCents" > 0 ${notSandbox}
-    ) x
-    group by 1, 2`;
-  return rows.map((r) => ({ ...r, cents: Number(r.cents) }));
+    ),
+    parts as (
+      select id, loc, at, cents as whole, category,
+             case when category = 'Additional guests' then source end as source,
+             case when category = 'Day passes' then cents - pass_guests else cents end as part
+      from paid
+      union all
+      select id, loc, at, cents, 'Additional guests', 'Day pass guests', pass_guests
+      from paid where category = 'Day passes' and pass_guests > 0
+    ),
+    taken as (
+      select to_char(date_trunc('month', at), 'YYYY-MM') as ym, loc, category, source, sum(part)::float8 as cents, 0::float8 as refunded
+      from parts where part > 0 group by 1, 2, 3, 4
+    ),
+    back as (
+      select to_char(date_trunc('month', r."createdAt"), 'YYYY-MM') as ym, x.loc, x.category, x.source, 0::float8 as cents,
+             sum(r."amountCents"::numeric * x.part / x.whole)::float8 as refunded
+      from "Refund" r join parts x on x.id = r."chargeId"
+      where r.status::text in (${inList([...SETTLED_REFUND_STATUSES])}) and x.part > 0
+      group by 1, 2, 3, 4
+    )
+    select ym, loc, category, source, sum(cents)::float8 as cents, sum(refunded)::float8 as refunded
+    from (select * from taken union all select * from back) u
+    group by 1, 2, 3, 4`;
+  return rows.map((r) => ({ ym: r.ym, locationId: r.loc, category: r.category, guestSource: r.source, cents: Number(r.cents), refundedCents: Math.round(Number(r.refunded)) }));
+}
+
+export type DuesYear = {
+  year: string;
+  /** Membership dues taken in the year, less refunds on them. */
+  cents: number;
+  /** Finished months in the year since the location's first dues payment. The current month is not counted. */
+  months: number;
+  /** The dues for those finished months. The same as `cents` for a year that is over. */
+  finishedCents: number;
+  /** `finishedCents` divided by `months`. Null when no month has finished yet. */
+  averageCents: number | null;
+  /** The year is still running. */
+  toDate: boolean;
+};
+
+/**
+ * Membership dues collected per year for one location (or all of them when `locationId` is null),
+ * with the average month. Only finished months count toward the average, so a year in progress is
+ * not pulled down by the days still to come. Pure.
+ */
+export function duesByYear(rows: RevenueCategoryRow[], locationId: string | null, now = new Date()): DuesYear[] {
+  const currentYm = ymOf(now);
+  const byMonth = new Map<string, number>();
+  for (const r of rows) {
+    if (r.category !== "Membership dues" || (locationId && r.locationId !== locationId)) continue;
+    byMonth.set(r.ym, (byMonth.get(r.ym) ?? 0) + r.cents - r.refundedCents);
+  }
+  const months = [...byMonth.keys()].sort();
+  if (months.length === 0) return [];
+  const first = monthIndex(months[0]);
+  const last = monthIndex(currentYm);
+  const years = new Map<string, { cents: number; finishedCents: number; months: number }>();
+  for (let i = first; i <= last; i++) {
+    const ym = ymFromIndex(i);
+    const y = years.get(ym.slice(0, 4)) ?? { cents: 0, finishedCents: 0, months: 0 };
+    const cents = byMonth.get(ym) ?? 0;
+    y.cents += cents;
+    if (ym < currentYm) {
+      y.finishedCents += cents;
+      y.months += 1;
+    }
+    years.set(ym.slice(0, 4), y);
+  }
+  return [...years.entries()].map(([year, y]) => ({
+    year,
+    cents: y.cents,
+    months: y.months,
+    finishedCents: y.finishedCents,
+    averageCents: y.months > 0 ? Math.round(y.finishedCents / y.months) : null,
+    toDate: year === currentYm.slice(0, 4),
+  }));
 }
 
 /** Money still owed on past-due invoices, per location. */

@@ -6,22 +6,39 @@ import { BarList, FigureTable, Kpi, LOCATION_COLORS, Note, Stat, SubHead, change
 import { adminRoutes } from "@/lib/admin/routes";
 import { addMonths, monthLabel, seasonalFactors, ymOf, type MonthValue } from "@/lib/forecast";
 import {
-  REVENUE_CATEGORIES, buildMembershipHistory, getMemberships, getOutstanding, getRevenueByCategory, getRevenueByMonth, getScheduledRenewals, sumByMonth,
-  type MembershipRow, type RevenueCategory, type RevenueMonthRow, type ScheduledDay,
+  REVENUE_CATEGORIES, buildMembershipHistory, duesByYear, getMemberships, getOutstanding, getRevenueByCategory, getRevenueByMonth, getScheduledRenewals, sumByMonth,
+  type DuesYear, type MembershipRow, type RevenueCategory, type RevenueCategoryRow, type RevenueMonthRow, type ScheduledDay,
 } from "@/services/org-analytics.service";
 import { getRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.service";
+import { getBillingMonth, type BillingMonth } from "@/services/billing-month.service";
+import { GUEST_SOURCES, GUEST_SOURCE_HINTS } from "@/lib/billing-day";
+import { collectionRate, dayShortLabel, monthLongLabel } from "@/lib/billing-month";
+import { ExpandableFigureTable, type FigureRow } from "@/components/admin/billing/ExpandableFigureTable";
 import { at, lastMonths, locationSeries, monthsBetween, safe, stackByLocation, sumOver, yearOverYear, type ViewProps } from "./shared";
 
 const CATEGORY_COLORS: Record<RevenueCategory, string> = {
   "Membership dues": CHART_COLORS.blue,
   "Day passes": CHART_COLORS.green,
-  "Guest fees": CHART_COLORS.orange,
+  "Additional guests": CHART_COLORS.orange,
   Lessons: CHART_COLORS.purple,
   League: CHART_COLORS.teal,
   Shop: CHART_COLORS.pink,
   Other: CHART_COLORS.gray,
 };
 const YEAR_COLORS = [CHART_COLORS.gray, CHART_COLORS.teal, CHART_COLORS.orange, CHART_COLORS.blue];
+
+/** One location's dues for a year: the average month, with what it is an average of underneath. */
+function DuesCell({ year }: { year: DuesYear | undefined }) {
+  if (!year || (year.cents === 0 && year.months === 0)) return <>—</>;
+  return (
+    <div>
+      <div className="font-medium text-apple-text">{year.averageCents != null ? `${usd(year.averageCents)} a month` : "—"}</div>
+      <div className="text-apple-xs font-normal text-apple-text-tertiary">
+        {year.months > 0 ? `${usd(year.finishedCents)} over ${year.months} full month${year.months === 1 ? "" : "s"}` : `${usd(year.cents)} so far`}
+      </div>
+    </div>
+  );
+}
 
 export async function FinancialView({ locations, now }: ViewProps) {
   const ids = locations.map((l) => l.id);
@@ -30,14 +47,16 @@ export async function FinancialView({ locations, now }: ViewProps) {
   const sameDayLastYear = new Date(now.getFullYear() - 1, now.getMonth(), now.getDate(), now.getHours(), now.getMinutes());
   const noRevenue = { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() };
 
-  const [revRows, categories, memberships, outstanding, scheduled, ytd, lastYtd] = await Promise.all([
+  const [revRows, categories, memberships, outstanding, scheduled, ytd, lastYtd, thisMonth] = await Promise.all([
     safe("revenue by month", () => getRevenueByMonth(ids), [] as RevenueMonthRow[]),
-    safe("revenue by category", () => getRevenueByCategory(ids), [] as Array<{ ym: string; category: RevenueCategory; cents: number }>),
+    safe("revenue by category", () => getRevenueByCategory(ids), [] as RevenueCategoryRow[]),
     safe("memberships", () => getMemberships(ids), [] as MembershipRow[]),
     safe("outstanding", () => getOutstanding(ids), new Map<string, { cents: number; invoices: number; members: number }>()),
     safe("scheduled", () => getScheduledRenewals(ids, 30, now), [] as ScheduledDay[]),
     safe("ytd", () => getRevenue({ locationIds: ids, start: yearStart, end: new Date(now.getTime() + 1) }), noRevenue),
     safe("last ytd", () => getRevenue({ locationIds: ids, start: lastYearStart, end: sameDayLastYear }), noRevenue),
+    // Expected against collected, this month, one location at a time (each on its own clock).
+    Promise.all(locations.map((l) => safe(`month ${l.slug}`, () => getBillingMonth({ locationId: l.id, now }), null as BillingMonth | null))),
   ]);
 
   const history = buildMembershipHistory(memberships, now);
@@ -85,14 +104,44 @@ export async function FinancialView({ locations, now }: ViewProps) {
     ? `Busiest months: ${ranked.slice(0, 3).map((r, i) => `${r.name} (${Math.round(r.f * 100)}%${i === 0 ? " of an average month" : ""})`).join(", ")}. Quietest: ${ranked.slice(-3).reverse().map((r) => `${r.name} (${Math.round(r.f * 100)}%)`).join(", ")}.`
     : null;
   const months24 = lastMonths(24, now);
+  /** Payments taken for one kind of thing in the given months, in cents. */
+  const categoryCents = (yms: Set<string>, category: RevenueCategory, source?: string) =>
+    categories.reduce((s, x) => (x.category === category && yms.has(x.ym) && (source == null || x.guestSource === source) ? s + x.cents : s), 0);
   const categoryChart = months24.map((ym) => {
     const row: Record<string, string | number> = { label: monthLabel(ym) };
-    for (const c of REVENUE_CATEGORIES) row[c] = 0;
-    for (const c of categories) if (c.ym === ym) row[c.category] = Math.round(((row[c.category] as number) * 100 + c.cents) / 100);
+    const only = new Set([ym]);
+    for (const c of REVENUE_CATEGORIES) row[c] = Math.round(categoryCents(only, c) / 100);
     return row;
   });
   const ttmSet = new Set(ttmMonths);
-  const categoryTotals = REVENUE_CATEGORIES.map((c) => ({ name: c, value: Math.round(categories.filter((x) => x.category === c && ttmSet.has(x.ym)).reduce((s, x) => s + x.cents, 0) / 100), color: CATEGORY_COLORS[c] })).filter((c) => c.value > 0);
+  const categoryTotals = REVENUE_CATEGORIES.map((c) => ({ name: c, value: Math.round(categoryCents(ttmSet, c) / 100), color: CATEGORY_COLORS[c] })).filter((c) => c.value > 0);
+
+  // The same payments as a table: this month, last month, the year so far and the last 12 full months.
+  const year = String(now.getFullYear());
+  const periods = [
+    { label: "This month", yms: new Set([currentYm]) },
+    { label: monthLabel(lastYm), yms: new Set([lastYm]) },
+    { label: `${year} to date`, yms: new Set(allMonths.filter((ym) => ym.startsWith(year))) },
+    { label: "Last 12 full months", yms: ttmSet },
+  ];
+  const categoryRows: FigureRow[] = REVENUE_CATEGORIES.map((c) => ({
+    key: c,
+    label: c,
+    cells: periods.map((p) => usd(categoryCents(p.yms, c))),
+    children:
+      c === "Additional guests"
+        ? GUEST_SOURCES.filter((g) => categories.some((x) => x.guestSource === g && x.cents > 0)).map((g) => ({ key: g, label: g, hint: GUEST_SOURCE_HINTS[g], cells: periods.map((p) => usd(categoryCents(p.yms, c, g))) }))
+        : undefined,
+  })).filter((r) => categories.some((x) => x.category === r.key && x.cents > 0));
+  const categoryFoot = ["Payments taken", ...periods.map((p) => usd(REVENUE_CATEGORIES.reduce((s, c) => s + categoryCents(p.yms, c), 0)))];
+
+  // Membership dues by year, with the average month, for each location.
+  const duesAll = duesByYear(categories, null, now);
+  const duesYears = duesAll.map((y) => y.year);
+  const duesRows = locations.map((l) => ({ l, years: new Map(duesByYear(categories, l.id, now).map((y) => [y.year, y])) }));
+
+  // Expected against collected, this month.
+  const months = thisMonth.filter((m): m is BillingMonth => m != null);
   const usedCategories = REVENUE_CATEGORIES.filter((c) => categoryChart.some((r) => (r[c] as number) > 0));
   const refundChart = months24.map((ym) => ({ label: monthLabel(ym), refunds: Math.round(at(refunds, ym) / 100) }));
   const perMemberChart = months24
@@ -145,6 +194,59 @@ export async function FinancialView({ locations, now }: ViewProps) {
         <Note>The current month is to date. Revenue is counted the same way as on each location's Billing pages.</Note>
       </Card>
 
+      {months.length > 0 && (
+        <Card>
+          <CardHeader
+            title="Expected and collected this month"
+            subtitle={`${monthLongLabel(months[0].when.month)} · membership renewals due through ${dayShortLabel(months[0].when.today)}, against what has been collected on them`}
+          />
+          <div className="mt-3">
+            <FigureTable
+              head={["Location", "Expected to date", "Collected", "Rate", "Not collected", "Expected for the month", "Still to come", "All payments this month"]}
+              rows={months.map((m) => {
+                const t = m.summary.toDate;
+                const missed = t.owedCents + t.writtenOffCents + t.refundedCents;
+                const r = collectionRate(t);
+                return [
+                  <Link key="l" href={adminRoutes.loc.billing.month(m.location.slug)} className="hover:text-apple-blue">{m.location.name}</Link>,
+                  usd(t.expectedCents),
+                  usd(t.collectedCents),
+                  r == null ? "—" : pct(r, 1),
+                  <span key="m" className={missed > 0 ? "font-medium text-apple-red" : ""}>{usd(missed)}</span>,
+                  usd(m.summary.month.expectedCents),
+                  usd(m.summary.month.toBillCents),
+                  usd(m.money.netCents),
+                ];
+              })}
+              foot={
+                months.length > 1
+                  ? (() => {
+                      const sum = (pick: (m: BillingMonth) => number) => months.reduce((s, m) => s + pick(m), 0);
+                      const expected = sum((m) => m.summary.toDate.expectedCents);
+                      const collected = sum((m) => m.summary.toDate.collectedCents);
+                      const r = collectionRate({ expectedCents: expected, collectedCents: collected });
+                      return [
+                        "All locations",
+                        usd(expected),
+                        usd(collected),
+                        r == null ? "—" : pct(r, 1),
+                        usd(sum((m) => m.summary.toDate.owedCents + m.summary.toDate.writtenOffCents + m.summary.toDate.refundedCents)),
+                        usd(sum((m) => m.summary.month.expectedCents)),
+                        usd(sum((m) => m.summary.month.toBillCents)),
+                        usd(sum((m) => m.money.netCents)),
+                      ];
+                    })()
+                  : undefined
+              }
+            />
+          </div>
+          <Note>
+            Expected is renewals on the day they were due; a member&apos;s first payment, day passes and guest fees are not expected. Not collected is still owed, written off or refunded.
+            All payments this month is everything taken, less refunds. Open a location for the day by day breakdown.
+          </Note>
+        </Card>
+      )}
+
       <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
         <Card>
           <CardHeader title="Year against year" subtitle="The same months, one line per year" />
@@ -178,6 +280,26 @@ export async function FinancialView({ locations, now }: ViewProps) {
         </Card>
       </div>
 
+      {duesYears.length > 0 && (
+        <Card>
+          <CardHeader title="Membership dues by year" subtitle="The average month of dues collected at each location, less refunds" />
+          <div className="mt-3">
+            <FigureTable
+              head={["Location", ...duesAll.map((y) => (y.toDate ? `${y.year} to date` : y.year))]}
+              rows={duesRows.map((r) => [
+                <Link key="l" href={adminRoutes.loc.billing.accounting(r.l.slug)} className="hover:text-apple-blue">{r.l.name}</Link>,
+                ...duesYears.map((y) => <DuesCell key={y} year={r.years.get(y)} />),
+              ])}
+              foot={locations.length > 1 ? ["All locations", ...duesAll.map((y) => <DuesCell key={y.year} year={y} />)] : undefined}
+            />
+          </div>
+          <Note>
+            Dues are membership payments: first payments, renewals, upgrades and membership fees. Day passes, guest fees, lessons and shop sales are left out.
+            The average is over full months only, so the current month does not pull this year down, and a location&apos;s first year starts with its first dues payment.
+          </Note>
+        </Card>
+      )}
+
       <div className="grid gap-4 lg:grid-cols-3 [&>*]:min-w-0">
         <Card className="lg:col-span-2">
           <CardHeader title="What the money was for" subtitle="Payments taken, last 24 months, before refunds" />
@@ -193,6 +315,19 @@ export async function FinancialView({ locations, now }: ViewProps) {
           </div>
         </Card>
       </div>
+
+      {categoryRows.length > 0 && (
+        <Card>
+          <CardHeader title="Payments by what they were for" subtitle="Payments taken, before refunds. Open Additional guests to see where the guests were added." />
+          <div className="mt-3">
+            <ExpandableFigureTable head={["What it was for", ...periods.map((p) => p.label)]} rows={categoryRows} foot={categoryFoot} />
+          </div>
+          <Note>
+            Additional guests is money paid for guests on one visit: added to a member&apos;s reservation, bought with a day pass, or added at the bay kiosk.
+            A guest who is part of a monthly membership (Tin Cup + Guest) is membership dues. A day pass bought with guests is split between Day passes and Additional guests.
+          </Note>
+        </Card>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
         <Card>

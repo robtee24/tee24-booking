@@ -5,6 +5,7 @@
 import { getPrisma } from "@/lib/db";
 import { COMP_ONLY_WHERE } from "@/lib/comp-members";
 import { getRevenueByMonth } from "@/services/revenue.service";
+import { categorizePayment, paymentParts } from "@/lib/billing-day";
 
 /** Last N days as ISO strings (YYYY-MM-DD), oldest first. */
 export function lastNDays(n: number, end: Date = new Date()): string[] {
@@ -256,23 +257,47 @@ export async function billingRevenueByMonth(opts: { locationId: string; months: 
 
 /**
  * Paid revenue grouped by membership plan for a date range (net of refunds).
- * Invoices without a subscription are grouped under their description.
+ * Invoices without a subscription are grouped under their description, except
+ * fees for guests on one visit: those are one "Additional guests" line (each has
+ * its own description, naming the bay and the time), and the guests' share of a
+ * day pass bought with guests is moved to that line too.
  */
 export async function revenueByPlan(opts: { locationId: string; start: Date; end: Date }) {
   const invoices = await getPrisma().invoice.findMany({
     where: { locationId: opts.locationId, status: { in: ["PAID", "PARTIALLY_REFUNDED", "REFUNDED"] }, paidAt: { gte: opts.start, lt: opts.end } },
-    select: { totalCents: true, refundedCents: true, taxCents: true, surchargeCents: true, description: true, subscription: { select: { plan: { select: { id: true, name: true, glCode: true, incomeCategory: true } } } } },
+    select: {
+      totalCents: true, refundedCents: true, taxCents: true, surchargeCents: true, description: true, adminNotes: true,
+      lineItems: { select: { description: true, totalCents: true } },
+      subscription: { select: { plan: { select: { id: true, name: true, glCode: true, incomeCategory: true, productType: true } } } },
+    },
   });
-  const byKey = new Map<string, { name: string; glCode: string | null; incomeCategory: string | null; count: number; grossCents: number; netCents: number; taxCents: number }>();
+  type Row = { name: string; glCode: string | null; incomeCategory: string | null; count: number; grossCents: number; netCents: number; taxCents: number };
+  const byKey = new Map<string, Row>();
+  const add = (k: string, seed: Pick<Row, "name" | "glCode" | "incomeCategory">, grossCents: number, refundedCents: number, taxCents: number) => {
+    const row = byKey.get(k) ?? { ...seed, count: 0, grossCents: 0, netCents: 0, taxCents: 0 };
+    row.count += 1;
+    row.grossCents += grossCents;
+    row.netCents += grossCents - refundedCents;
+    row.taxCents += taxCents;
+    byKey.set(k, row);
+  };
+  const guests = { name: "Additional guests", glCode: null, incomeCategory: null };
   for (const inv of invoices) {
     const plan = inv.subscription?.plan;
-    const k = plan ? `plan:${plan.id}` : `desc:${inv.description ?? "Other"}`;
-    const row = byKey.get(k) ?? { name: plan?.name ?? inv.description ?? "Other", glCode: plan?.glCode ?? null, incomeCategory: plan?.incomeCategory ?? null, count: 0, grossCents: 0, netCents: 0, taxCents: 0 };
-    row.count += 1;
-    row.grossCents += inv.totalCents;
-    row.netCents += inv.totalCents - inv.refundedCents;
-    row.taxCents += inv.taxCents;
-    byKey.set(k, row);
+    const productType = plan?.productType ?? null;
+    const category = categorizePayment({ description: inv.description ?? plan?.name, productType });
+    // The guests' share of the invoice; refunds and tax follow it in proportion.
+    const guestCents = paymentParts({ amountCents: inv.totalCents, category, productType, description: inv.description, adminNotes: inv.adminNotes, lines: inv.lineItems })
+      .reduce((s, p) => (p.category === "Additional guests" ? s + p.cents : s), 0);
+    const share = (cents: number) => (inv.totalCents > 0 ? Math.round((cents * guestCents) / inv.totalCents) : 0);
+    if (guestCents > 0) add("guests", guests, guestCents, share(inv.refundedCents), share(inv.taxCents));
+    if (guestCents < inv.totalCents || inv.totalCents === 0) {
+      add(
+        plan ? `plan:${plan.id}` : `desc:${inv.description ?? "Other"}`,
+        { name: plan?.name ?? inv.description ?? "Other", glCode: plan?.glCode ?? null, incomeCategory: plan?.incomeCategory ?? null },
+        inv.totalCents - guestCents, inv.refundedCents - share(inv.refundedCents), inv.taxCents - share(inv.taxCents),
+      );
+    }
   }
   return Array.from(byKey.values()).sort((a, b) => b.netCents - a.netCents);
 }

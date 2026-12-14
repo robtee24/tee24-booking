@@ -104,6 +104,7 @@ export const adminRoutes = {
     billing: {
       root: (slug: string) => `/admin/locations/${enc(slug)}/billing`,
       today: (slug: string) => `/admin/locations/${enc(slug)}/billing/today`,
+      month: (slug: string) => `/admin/locations/${enc(slug)}/billing/month`,
       payments: (slug: string) => `/admin/locations/${enc(slug)}/billing/payments`,
       recurring: (slug: string) => `/admin/locations/${enc(slug)}/billing/recurring`,
       discounts: (slug: string) => `/admin/locations/${enc(slug)}/billing/discounts`,
@@ -240,6 +241,7 @@ export const LOCATION_NAV: NavSection[] = [
     items: [
       { label: "Overview", href: adminRoutes.loc.billing.root, exact: true },
       { label: "Today", href: adminRoutes.loc.billing.today },
+      { label: "This month", href: adminRoutes.loc.billing.month },
       { label: "Payments", href: adminRoutes.loc.billing.payments },
       { label: "Recurring", href: adminRoutes.loc.billing.recurring },
       { label: "Discounts", href: adminRoutes.loc.billing.discounts },

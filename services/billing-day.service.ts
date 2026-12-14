@@ -9,9 +9,10 @@
  */
 import { getPrisma } from "@/lib/db";
 import {
-  categorizePayment, classifyCancellation, dayWindow, perMonthCents, summarizeDay,
-  type CancellationKind, type DayCategory, type DaySummary,
+  categorizePayment, classifyCancellation, dayWindow, paymentParts, perMonthCents, summarizeDay,
+  type CancellationKind, type DayCategory, type DaySummary, type PaymentPart,
 } from "@/lib/billing-day";
+import { ymdInTz } from "@/lib/booking-time";
 import { membershipDisplayName } from "@/lib/membership-pricing";
 import { SETTLED_REFUND_STATUSES, collectedChargeWhere, sandboxLocationIds } from "@/services/revenue.service";
 import { PAID_STATUSES } from "@/services/billing.service";
@@ -22,6 +23,8 @@ export type DayLocation = { id: string; slug: string; name: string; shortName: s
 export type DayPayment = {
   id: string; locationId: string; at: Date; memberId: string | null; memberName: string; description: string; method: string;
   amountCents: number; taxCents: number; surchargeCents: number; category: DayCategory; invoiceId: string | null; invoiceNumber: number | null;
+  /** What the payment paid for. One part, except a day pass bought with guests (day pass + additional guests). */
+  parts: PaymentPart[];
 };
 export type DayRefund = {
   id: string; locationId: string; at: Date; memberId: string | null; memberName: string; description: string;
@@ -91,7 +94,7 @@ export async function getBillingDay(input: { locationIds: string[]; day: string;
   for (const l of locations) byZone.set(l.timezone, [...(byZone.get(l.timezone) ?? []), l.id]);
   const sandbox = locations.length ? await sandboxLocationIds() : [];
   const [parts, renewalLists] = await Promise.all([
-    Promise.all([...byZone.entries()].map(([tz, ids]) => loadZone(ids, dayWindow(input.day, tz), sandbox))),
+    Promise.all([...byZone.entries()].map(([tz, ids]) => loadZone(ids, dayWindow(input.day, tz), sandbox, tz))),
     input.isToday ? Promise.all(found.map((l) => listUpcomingRenewals({ locationId: l.id, timeZone: l.timezone, taxRateBps: l.taxRateBps, now }))) : Promise.resolve(null),
   ]);
 
@@ -122,84 +125,48 @@ export async function getBillingDay(input: { locationIds: string[]; day: string;
   };
 }
 
-async function loadZone(locationIds: string[], window: { start: Date; end: Date }, sandbox: string[]) {
+const invoiceSel = {
+  select: {
+    id: true, number: true, description: true, adminNotes: true, status: true, totalCents: true, refundedCents: true, taxCents: true, surchargeCents: true, nextRetryAt: true,
+    subscription: { select: { id: true, startDate: true, guestCount: true, plan: { select: { name: true, productType: true } } } },
+    lineItems: { select: { description: true, totalCents: true } },
+  },
+} as const;
+const chargeInclude = { member: memberSel, paymentMethod: { select: { brand: true, last4: true } }, invoice: invoiceSel } as const;
+
+/**
+ * Payments taken and refunds sent back between two instants, for locations that share a clock.
+ * Each payment is sorted by what it was for; a membership payment made the day the membership
+ * started is a new membership, any other is a renewal. Used for one day and for a whole month.
+ */
+export async function loadMoney(locationIds: string[], window: { start: Date; end: Date }, sandbox: string[], timeZone: string) {
   const prisma = getPrisma();
   const between = { gte: window.start, lt: window.end };
   const inLocations = { in: locationIds };
-  const invoiceSel = {
-    select: {
-      id: true, number: true, description: true, status: true, totalCents: true, refundedCents: true, taxCents: true, surchargeCents: true, nextRetryAt: true,
-      subscription: { select: { id: true, startDate: true, guestCount: true, plan: { select: { name: true, productType: true } } } },
-    },
-  } as const;
-  const chargeInclude = { member: memberSel, paymentMethod: { select: { brand: true, last4: true } }, invoice: invoiceSel } as const;
-  const subInclude = { member: memberSel, plan: { select: { name: true, productType: true } } } as const;
-
-  const [charges, refundRows, failedCharges, unbilled, writeOffLog, started, cancelLog] = await Promise.all([
+  const [charges, refundRows] = await Promise.all([
     prisma.charge.findMany({ where: { locationId: inLocations, createdAt: between, ...collectedChargeWhere(sandbox) }, include: chargeInclude }),
     prisma.refund.findMany({
       where: { createdAt: between, charge: { locationId: inLocations } },
       include: { charge: { select: { locationId: true, squarePaymentId: true, member: memberSel } }, invoice: { select: { id: true, number: true, description: true } } },
     }),
-    prisma.charge.findMany({ where: { locationId: inLocations, createdAt: between, status: "FAILED", amountCents: { gt: 0 } }, include: chargeInclude }),
-    // Renewals raised that day that could not even be tried: there is no card on file to charge.
-    // Unpaid invoices carried over from GymDesk were already overdue there, so they are not that day's news.
-    prisma.invoice.findMany({
-      where: {
-        locationId: inLocations, createdAt: between, dueDate: { lt: window.end }, totalCents: { gt: 0 }, status: { in: UNPAID },
-        charges: { none: {} }, subscription: { status: { not: "PENDING" } }, NOT: { id: { startsWith: IMPORTED_INVOICE_PREFIX } },
-      },
-      include: { member: memberSel },
-    }),
-    prisma.auditLog.findMany({ where: { action: "billing.write-off", entityType: "Invoice", createdAt: between }, select: { entityId: true } }),
-    prisma.membershipSubscription.findMany({
-      where: { locationId: inLocations, startDate: between, status: { not: "PENDING" }, plan: { productType: "RECURRING" } },
-      include: subInclude,
-    }),
-    prisma.auditLog.findMany({
-      where: { action: "membership.cancel-schedule", entityType: "MembershipSubscription", createdAt: between },
-      select: { entityId: true, metadata: true, createdAt: true },
-    }),
   ]);
 
-  // ── Follow-up reads, all at once ──
   const invoiceIds = [...new Set(charges.map((c) => c.invoiceId).filter((x): x is string => Boolean(x)))];
-  const writeOffIds = [...new Set(writeOffLog.map((w) => w.entityId))];
-  const startedMemberIds = [...new Set(started.map((s) => s.memberId))];
-  // A member asking from the clubhouse is logged under the same action as a team member
-  // scheduling the end; only the second sets an end date.
-  const scheduledIds = new Set(cancelLog.filter((a) => !(a.metadata as { request?: unknown } | null)?.request).map((a) => a.entityId));
-  const [guestBookings, sales, writtenOff, earlier, cancelSubs] = await Promise.all([
+  const [guestBookings, sales] = await Promise.all([
     invoiceIds.length ? prisma.booking.findMany({ where: { guestInvoiceId: { in: invoiceIds } }, select: { guestInvoiceId: true } }) : Promise.resolve([]),
     charges.length ? prisma.sale.findMany({ where: { chargeId: { in: charges.map((c) => c.id) } }, select: { chargeId: true } }) : Promise.resolve([]),
-    writeOffIds.length
-      ? prisma.invoice.findMany({ where: { id: { in: writeOffIds }, locationId: inLocations }, select: { locationId: true, totalCents: true, refundedCents: true } })
-      : Promise.resolve([]),
-    startedMemberIds.length
-      ? prisma.membershipSubscription.findMany({
-          where: { memberId: { in: startedMemberIds }, startDate: { lt: window.start }, status: { not: "PENDING" }, plan: { productType: "RECURRING" } },
-          select: { memberId: true },
-        })
-      : Promise.resolve([]),
-    prisma.membershipSubscription.findMany({
-      where: {
-        locationId: inLocations,
-        plan: { productType: "RECURRING" },
-        OR: [{ cancelledAt: between }, { cancelRequestedAt: between }, ...(scheduledIds.size ? [{ id: { in: [...scheduledIds] } }] : [])],
-      },
-      include: subInclude,
-    }),
   ]);
-
-  // ── Payments ──
   const guestInvoices = new Set(guestBookings.map((b) => b.guestInvoiceId));
   const saleCharges = new Set(sales.map((s) => s.chargeId));
-  const inWindow = (d: Date | null | undefined) => d != null && d >= window.start && d < window.end;
+  const sameDay = (a: Date | null | undefined, b: Date) => a != null && ymdInTz(a, timeZone) === ymdInTz(b, timeZone);
 
   const payments: DayPayment[] = charges.map((c) => {
     const inv = c.invoice;
     const full = inv ? c.amountCents >= inv.totalCents : false;
     const description = inv?.description ?? inv?.subscription?.plan.name ?? "Payment";
+    const productType = inv?.subscription?.plan.productType;
+    const isGuestBooking = inv ? guestInvoices.has(inv.id) : false;
+    const category = categorizePayment({ description, productType, isGuestBooking, isSale: saleCharges.has(c.id), startedThatDay: sameDay(inv?.subscription?.startDate, c.createdAt) });
     return {
       id: c.id,
       locationId: c.locationId as string,
@@ -211,13 +178,8 @@ async function loadZone(locationIds: string[], window: { start: Date; end: Date 
       amountCents: c.amountCents,
       taxCents: inv && full ? inv.taxCents : 0,
       surchargeCents: inv && full ? inv.surchargeCents : 0,
-      category: categorizePayment({
-        description,
-        productType: inv?.subscription?.plan.productType,
-        isGuestBooking: inv ? guestInvoices.has(inv.id) : false,
-        isSale: saleCharges.has(c.id),
-        startedThatDay: inWindow(inv?.subscription?.startDate),
-      }),
+      category,
+      parts: paymentParts({ amountCents: c.amountCents, category, productType, description, adminNotes: inv?.adminNotes, isGuestBooking, lines: inv?.lineItems }),
       invoiceId: inv?.id ?? null,
       invoiceNumber: inv?.number ?? null,
     };
@@ -240,6 +202,72 @@ async function loadZone(locationIds: string[], window: { start: Date; end: Date 
       invoiceNumber: r.invoice?.number ?? null,
     };
   });
+
+  /** Paid in the window on invoices for each membership. */
+  const paidBySubscription = new Map<string, number>();
+  for (const c of charges) {
+    const subId = c.invoice?.subscription?.id;
+    if (subId) paidBySubscription.set(subId, (paidBySubscription.get(subId) ?? 0) + c.amountCents);
+  }
+
+  return { payments, refunds, paidBySubscription };
+}
+
+async function loadZone(locationIds: string[], window: { start: Date; end: Date }, sandbox: string[], timeZone: string) {
+  const prisma = getPrisma();
+  const between = { gte: window.start, lt: window.end };
+  const inLocations = { in: locationIds };
+  const subInclude = { member: memberSel, plan: { select: { name: true, productType: true } } } as const;
+
+  const [money, failedCharges, unbilled, writeOffLog, started, cancelLog] = await Promise.all([
+    loadMoney(locationIds, window, sandbox, timeZone),
+    prisma.charge.findMany({ where: { locationId: inLocations, createdAt: between, status: "FAILED", amountCents: { gt: 0 } }, include: chargeInclude }),
+    // Renewals raised that day that could not even be tried: there is no card on file to charge.
+    // Unpaid invoices carried over from GymDesk were already overdue there, so they are not that day's news.
+    prisma.invoice.findMany({
+      where: {
+        locationId: inLocations, createdAt: between, dueDate: { lt: window.end }, totalCents: { gt: 0 }, status: { in: UNPAID },
+        charges: { none: {} }, subscription: { status: { not: "PENDING" } }, NOT: { id: { startsWith: IMPORTED_INVOICE_PREFIX } },
+      },
+      include: { member: memberSel },
+    }),
+    prisma.auditLog.findMany({ where: { action: "billing.write-off", entityType: "Invoice", createdAt: between }, select: { entityId: true } }),
+    prisma.membershipSubscription.findMany({
+      where: { locationId: inLocations, startDate: between, status: { not: "PENDING" }, plan: { productType: "RECURRING" } },
+      include: subInclude,
+    }),
+    prisma.auditLog.findMany({
+      where: { action: "membership.cancel-schedule", entityType: "MembershipSubscription", createdAt: between },
+      select: { entityId: true, metadata: true, createdAt: true },
+    }),
+  ]);
+
+  // ── Follow-up reads, all at once ──
+  const { payments, refunds, paidBySubscription } = money;
+  const writeOffIds = [...new Set(writeOffLog.map((w) => w.entityId))];
+  const startedMemberIds = [...new Set(started.map((s) => s.memberId))];
+  // A member asking from the clubhouse is logged under the same action as a team member
+  // scheduling the end; only the second sets an end date.
+  const scheduledIds = new Set(cancelLog.filter((a) => !(a.metadata as { request?: unknown } | null)?.request).map((a) => a.entityId));
+  const [writtenOff, earlier, cancelSubs] = await Promise.all([
+    writeOffIds.length
+      ? prisma.invoice.findMany({ where: { id: { in: writeOffIds }, locationId: inLocations }, select: { locationId: true, totalCents: true, refundedCents: true } })
+      : Promise.resolve([]),
+    startedMemberIds.length
+      ? prisma.membershipSubscription.findMany({
+          where: { memberId: { in: startedMemberIds }, startDate: { lt: window.start }, status: { not: "PENDING" }, plan: { productType: "RECURRING" } },
+          select: { memberId: true },
+        })
+      : Promise.resolve([]),
+    prisma.membershipSubscription.findMany({
+      where: {
+        locationId: inLocations,
+        plan: { productType: "RECURRING" },
+        OR: [{ cancelledAt: between }, { cancelRequestedAt: between }, ...(scheduledIds.size ? [{ id: { in: [...scheduledIds] } }] : [])],
+      },
+      include: subInclude,
+    }),
+  ]);
 
   // ── Payments that did not go through ──
   const outcomeOf = (status: string | undefined): DayFailure["outcome"] =>
@@ -288,11 +316,6 @@ async function loadZone(locationIds: string[], window: { start: Date; end: Date 
 
   // ── New memberships ──
   const hadMembershipBefore = new Set(earlier.map((e) => e.memberId));
-  const paidBySubscription = new Map<string, number>();
-  for (const c of charges) {
-    const subId = c.invoice?.subscription?.id;
-    if (subId) paidBySubscription.set(subId, (paidBySubscription.get(subId) ?? 0) + c.amountCents);
-  }
   const newMemberships: DayNewMembership[] = started.map((s) => ({
     id: s.id,
     locationId: s.locationId,

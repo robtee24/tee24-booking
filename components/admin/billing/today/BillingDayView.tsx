@@ -7,8 +7,19 @@ import Link from "next/link";
 import { Badge, Card, CardHeader, formatMoney } from "@/components/ui";
 import { Kpi, Stat } from "@/components/admin/overview/parts";
 import { adminRoutes } from "@/lib/admin/routes";
-import { calendarDayLabel, clockLabel, type DayTotals } from "@/lib/billing-day";
+import { GUEST_SOURCE_HINTS, calendarDayLabel, clockLabel, type DayCategoryLine, type DayTotals } from "@/lib/billing-day";
 import type { BillingDay, DayLocation } from "@/services/billing-day.service";
+import { ExpandableFigureTable, type FigureRow } from "@/components/admin/billing/ExpandableFigureTable";
+
+/** Payments by what they were for, as table rows. "Additional guests" opens to show where each guest was added. */
+export function categoryRows(categories: DayCategoryLine[], money: (cents: number) => string): FigureRow[] {
+  return categories.map((c) => ({
+    key: c.category,
+    label: c.category,
+    cells: [String(c.payments), money(c.cents)],
+    children: c.guestSources?.map((g) => ({ key: g.source, label: g.source, hint: GUEST_SOURCE_HINTS[g.source], cells: [String(g.payments), money(g.cents)] })),
+  }));
+}
 
 type Col = { label: string; align?: "right"; className?: string };
 
@@ -79,6 +90,7 @@ export function BillingDayView({ data, isToday }: { data: BillingDay; isToday: b
     ...data.refunds.map((r) => ({ key: r.id, at: r.at, locationId: r.locationId, memberId: r.memberId, memberName: r.memberName, text: `Refund · ${r.description}`, invoiceId: r.invoiceId, invoiceNumber: r.invoiceNumber, method: r.settled ? "Refund" : "Refund pending", cents: -r.amountCents, note: r.settled ? null : "not counted yet" })),
   ].sort((a, b) => b.at.getTime() - a.at.getTime());
   const pendingRefunds = data.refunds.filter((r) => !r.settled);
+  const splitPayments = data.payments.filter((p) => p.parts.length > 1).length;
 
   const cancelHint = [
     t.ended ? `−${money(t.endedMonthlyCents)} a month` : null,
@@ -113,14 +125,18 @@ export function BillingDayView({ data, isToday }: { data: BillingDay; isToday: b
             {t.payments === 0 && t.refunds === 0 ? (
               <Empty>{isToday ? "No payments yet today." : "No payments were taken that day."}</Empty>
             ) : (
-              <Table
-                cols={[{ label: "What it was for" }, { label: "Payments", align: "right" }, { label: "Amount", align: "right" }]}
-                rows={[
-                  ...summary.categories.map((c) => [<span key="c" className="text-apple-text">{c.category}</span>, c.payments, money(c.cents)]),
-                  ...(t.refunds ? [[<span key="r" className="text-apple-text">Refunds</span>, t.refunds, out(t.refundedCents)]] : []),
-                ]}
-                foot={["Collected", t.payments, money(t.netCents)]}
-              />
+              <>
+                <ExpandableFigureTable
+                  head={["What it was for", "Payments", "Amount"]}
+                  rows={[...categoryRows(summary.categories, money), ...(t.refunds ? [{ key: "refunds", label: "Refunds", cells: [String(t.refunds), out(t.refundedCents)] }] : [])]}
+                  foot={["Collected", String(t.payments), money(t.netCents)]}
+                />
+                {splitPayments > 0 && (
+                  <p className="mt-3 text-apple-xs text-apple-text-secondary">
+                    A day pass bought with a guest is one payment. It is counted under Day passes and again under Additional guests, with the amount split between them.
+                  </p>
+                )}
+              </>
             )}
           </div>
           <dl className="grid grid-cols-2 content-start gap-3">
