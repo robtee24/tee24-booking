@@ -47,7 +47,7 @@ API base: `https://reservations.tee24.golf`.
 
 ## Published build
 
-Windows installer only (NSIS, x64, **per-user** since 1.2.0, unsigned). GitHub Actions workflow: `.github/workflows/kiosk-release.yml`. Tags look like `kiosk-v1.2.3`. **Since 1.5.2 the workflow publishes a pre-release; a build reaches the bays only when it is promoted to the latest release, after it has been tried on the test PC.** The steps are under "Kiosk 1.5.2 is the latest release" below. **Latest release: 1.5.2. 1.5.4 and 1.5.5 are waiting as pre-releases (Windows refuses their installers on the test PC so far); 1.5.3 must never be promoted. 1.5.6 (player count, 14 Dec) is in the code but has no tag or build yet.**
+Windows installer only (NSIS, x64, **per-user** since 1.2.0, unsigned). GitHub Actions workflow: `.github/workflows/kiosk-release.yml`. Tags look like `kiosk-v1.2.3`. **Since 1.5.2 the workflow publishes a pre-release; a build reaches the bays only when it is promoted to the latest release, after it has been tried on the test PC.** The steps are under "Kiosk 1.5.2 is the latest release" below. **Latest release: 1.5.2. 1.5.4 and 1.5.5 are waiting as pre-releases (Windows refuses their installers on the test PC so far); 1.5.3 must never be promoted. 1.5.6 (player count, 14 Dec) was built as a pre-release on 14 Dec and has not been tried on the test PC.**
 
 ### Auto-update (changed 27 Oct 2026)
 
@@ -419,7 +419,7 @@ Asked for by the owner alongside the same rules on the website and in the member
 
 Tested with 17 new cases in `bay-session.service.test.ts` (60 in the file) and read-only against production data; **not run on a kiosk**. At the time, 20 of 24 bays were still on 1.5.0 or older, so sign-in was not in use on them and `BaySession` was empty.
 
-### Player count, screenshot with every alert, new wording (kiosk 1.5.6, 14 Dec 2026 — code on `main`, **not run on Windows, not on any bay**)
+### Player count, screenshot with every alert, new wording (kiosk 1.5.6, 14 Dec 2026 — built as a pre-release, **not run on Windows, not on any bay**)
 
 Asked for by the owner: the too-many-players modal was coming up more and more when it should not.
 
@@ -437,6 +437,8 @@ Asked for by the owner: the too-many-players modal was coming up more and more w
 - **Wording**: the button reads "This is a mistake, all players are authorized"; the line under it "Mistakes happen. If you received this message by mistake, please request a manual review and continue playing."
 
 **Server (live from this deploy, works with every kiosk version):** `GuestViolation.evidence` (what the kiosk read) and `GuestViolationImage` (the picture, in the database; migration `20261214170000_guest_violation_screenshot`), checked by `lib/guest-violation-evidence.ts` (JPEG or PNG by its first bytes, 1.5 MB at most). Admin: **Organization → Unauthorized Players** (`/admin/unauthorized-players`) lists every location's alerts, the notification links there, and the location's Troubleshoot → Bay Alerts shows the same list for one location. An opened alert shows the screenshot with the counted rows outlined; alerts from kiosks before 1.5.6 say "No screenshot". The picture is served by `GET /api/admin/bay-alerts/[id]/image` to admins of that location only.
+
+The owner chose to leave the check on at every bay in the meantime, so the false modals continue until 1.5.6 is promoted. First step: `scripts\kiosk-try-installer.ps1 -Version 1.5.6 -Install` on the test PC.
 
 **Not tested, and what to check on the test PC before promoting 1.5.6** (in addition to the installer check under "Kiosk 1.5.2 is the latest release"; 1.5.6 also carries the 1.5.3–1.5.5 updater changes, which no bay has):
 
