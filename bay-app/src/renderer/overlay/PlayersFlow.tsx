@@ -6,17 +6,17 @@ import { CheckIcon } from '../shared/Icons';
 import { addMemberError } from './SignInFlow';
 
 /**
- * Too-many-players modal. Shown by main when GSPro has more players than the
- * signed-in member's reservation covers, on the Round Settings screen (SETUP)
- * or during a round (ROUND). The ways to settle it:
+ * Too-many-players modal. Shown by main when the round on GSPro's screen has
+ * more players (the list in its top-left corner) than the signed-in member's
+ * reservation covers. The ways to settle it:
  *
  *   - the extra player is a member: their phone number adds them, and their
  *     own guest allowance, to the bay;
  *   - "Add an additional guest": every player not covered becomes a paid guest,
  *     billed to the signed-in member at the guest fee each (2 extra = 2 fees);
- *   - "Additional players are authorized": play goes on and the admin console
- *     is alerted, so staff review it. Guests who turn out not to be authorized
- *     are charged the unauthorized-guest fee.
+ *   - "This is a mistake, all players are authorized": play goes on and the
+ *     admin console is alerted, with the screenshot the players were counted
+ *     in, so staff review it.
  *
  * The modal closes by itself once everyone in GSPro is covered.
  */
@@ -27,13 +27,13 @@ export function PlayersFlow({ alert, done, allowance, booking, session }: { aler
   const [note, setNote] = useState<string | null>(null);
   const [confirmGuest, setConfirmGuest] = useState(false);
 
-  // Reset if the situation changes (another reservation, or setup → round).
+  // Reset if the situation changes (another reservation, or another round).
   useEffect(() => {
     setPhone('');
     setErr(null);
     setNote(null);
     setConfirmGuest(false);
-  }, [alert.bookingId, alert.screen]);
+  }, [alert.bookingId, alert.roundId]);
 
   const perGuest = Math.round(alert.feeCents / Math.max(1, alert.extraGuests));
   const fee = dollars(perGuest);
@@ -104,7 +104,7 @@ export function PlayersFlow({ alert, done, allowance, booking, session }: { aler
   return (
     <div className="modal modal-wide">
       <div className="modal-head" style={{ textAlign: 'center' }}>
-        <div className="eyebrow">{alert.screen === 'SETUP' ? 'Round settings' : 'Players on this bay'}</div>
+        <div className="eyebrow">Players on this bay</div>
         <h1>There are more players than this bay is signed in for</h1>
         <p>
           GSPro has <b>{alert.playerCount}</b> players. {who}’s sign-in covers <b>{alert.allowedPlayers}</b>
@@ -128,11 +128,6 @@ export function PlayersFlow({ alert, done, allowance, booking, session }: { aler
               <div className="players-stat-label">not covered</div>
             </div>
           </div>
-          {alert.screen === 'SETUP' && (
-            <button className="btn btn-ghost btn-block" style={{ marginTop: 10 }} disabled={!!busy} onClick={() => kiosk.playersSnooze()}>
-              Go back and remove a player
-            </button>
-          )}
         </div>
         <div style={{ textAlign: 'center' }}>
           <div className="players-ask">{extra === 1 ? 'Is the additional player a member?' : 'Are any of the additional players members?'}</div>
@@ -164,12 +159,12 @@ export function PlayersFlow({ alert, done, allowance, booking, session }: { aler
             ))}
           {!confirmGuest && (
             <button className="btn btn-lg" disabled={!!busy} onClick={authorize}>
-              {busy === 'authorize' ? <span className="spinner" /> : null} Additional players are authorized
+              {busy === 'authorize' ? <span className="spinner" /> : null} This is a mistake, all players are authorized
             </button>
           )}
         </div>
         <div className="fine-print">
-          “Additional players are authorized” flags this bay for a manual review. Unauthorized guests are charged <b>{fee} each</b> to {who}’s account.
+          Mistakes happen. If you received this message by mistake, please request a manual review and continue playing.
         </div>
       </div>
     </div>

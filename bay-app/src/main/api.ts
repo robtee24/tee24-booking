@@ -276,7 +276,9 @@ export function addCompanionMember(bookingId: string, phone: string) {
 
 /**
  * Too-many-players event → admin alert. `action` is what the player chose:
- * AUTHORIZED ("Additional players are authorized": flagged for manual review).
+ * AUTHORIZED ("This is a mistake, all players are authorized": flagged for
+ * manual review). `evidence` is the screenshot the players were counted in and
+ * the rows of the player list that were counted (kiosk 1.5.6+).
  */
 export function createGuestViolation(body: {
   bookingId: string | null;
@@ -284,9 +286,19 @@ export function createGuestViolation(body: {
   action: 'AUTHORIZED';
   playerCount: number;
   allowedPlayers: number;
+  evidence?: {
+    at: string;
+    w: number;
+    h: number;
+    playerCount: number | null;
+    rows: { text: string; x: number; y: number; w: number; h: number }[];
+    image: { mime: 'image/jpeg' | 'image/png'; base64: string } | null;
+    error?: string;
+  };
 }) {
   const s = getSettings();
-  return request<{ id: string; extraGuests: number; feeCents: number; acknowledgedAt: string }>('POST', '/api/bay-app/guest-violation', { deviceId: s.deviceId, ...body });
+  // The screenshot makes this a few hundred KB; give a slow bay connection time to send it.
+  return request<{ id: string; extraGuests: number; feeCents: number; acknowledgedAt: string }>('POST', '/api/bay-app/guest-violation', { deviceId: s.deviceId, ...body }, null, body.evidence?.image ? 45000 : 15000);
 }
 
 // ---------- League ----------

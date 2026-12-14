@@ -1851,9 +1851,9 @@ model BookingCompanion {
   @@index([memberId])
 }
 
-/// The kiosk saw more players in GSPro than the booking allows and the player
-/// acknowledged the unauthorized-guest charge and continued. The kiosk records
-/// the next two minutes of the bay screen as evidence (chunks below).
+/// The kiosk saw more players in GSPro than the booking allows, and the player
+/// answered its modal (see `action`). From kiosk 1.5.6 the alert carries what the
+/// kiosk read (`evidence`) and the screenshot it read it from (`image`).
 model GuestViolation {
   id             String    @id @default(cuid())
   locationId     String
@@ -1863,7 +1863,8 @@ model GuestViolation {
   deviceId       String
   /// SETUP (GSPro round-settings screen) | ROUND (in play)
   screen         String
-  /// PROCEEDED (accepted the per-guest charge) | EXITED (left the game instead; no charge)
+  /// PROCEEDED (accepted the per-guest charge; kiosks up to 1.4.x) | EXITED (left the game instead; no charge)
+  /// | AUTHORIZED (said the players are authorized and asked for a manual review; kiosk 1.5+)
   action         String    @default("PROCEEDED")
   playerCount    Int
   allowedPlayers Int
@@ -1875,13 +1876,32 @@ model GuestViolation {
   reviewedById   String?
   reviewedAt     DateTime?
   reviewNotes    String?
+  /// What the kiosk read when it raised the alert (kiosk 1.5.6+):
+  /// { at, w, h, playerCount, rows: [{ text, x, y, w, h }], error? }. `rows` are the
+  /// rows of GSPro's player list that were counted, in pixels of a w x h screen.
+  evidence       Json?
   createdAt      DateTime  @default(now())
 
-  location Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  location Location             @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  image    GuestViolationImage?
 
   @@index([locationId, createdAt])
   @@index([bookingId])
   @@index([memberId])
+}
+
+/// The screenshot of GSPro the kiosk counted the players in, taken just before
+/// the too-many-players modal came up (kiosk 1.5.6+). Kept apart from the alert
+/// so lists never load the picture.
+model GuestViolationImage {
+  id          String   @id @default(cuid())
+  violationId String   @unique
+  mimeType    String
+  sizeBytes   Int
+  data        Bytes
+  createdAt   DateTime @default(now())
+
+  violation GuestViolation @relation(fields: [violationId], references: [id], onDelete: Cascade)
 }
 
 /// Who is signed in at a bay kiosk. One row per sign-in (Play, or unlocking a

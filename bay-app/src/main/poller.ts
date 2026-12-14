@@ -971,7 +971,7 @@ let evaluatedOnce = false;
 
 // ---------- Too-many-players actions ----------
 
-/** "Additional players are authorized": play goes on and the admin console gets an alert to review. */
+/** "This is a mistake, all players are authorized": play goes on and the admin console gets an alert, with its screenshot, to review. */
 export async function playersAuthorize() {
   const alert = state.players.alert;
   if (!alert) throw new Error('Nothing to authorize');

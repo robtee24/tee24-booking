@@ -6,12 +6,18 @@ export const dynamic = 'force-dynamic';
 
 /**
  * POST /api/bay-app/guest-violation
- *   { deviceId, bookingId?, screen: 'SETUP'|'ROUND', action: 'PROCEEDED'|'EXITED'|'AUTHORIZED', playerCount, allowedPlayers }
+ *   { deviceId, bookingId?, screen: 'SETUP'|'ROUND', action: 'PROCEEDED'|'EXITED'|'AUTHORIZED', playerCount, allowedPlayers,
+ *     evidence?: { at, w, h, playerCount, rows: [{ text, x, y, w, h }], image: { mime, base64 } | null, error? } }
  *
  * The kiosk's too-many-players modal was answered: the player pressed
- * "Additional players are authorized" (kiosk 1.5+, flagged for manual review),
- * ticked "I understand" and proceeded (kiosks up to 1.4.x), or chose to exit
- * the game (no charge). Either way the admin inbox gets a timestamped alert.
+ * "This is a mistake, all players are authorized" (kiosk 1.5+, flagged for
+ * manual review; "Additional players are authorized" before 1.5.6), ticked
+ * "I understand" and proceeded (kiosks up to 1.4.x), or chose to exit the game
+ * (no charge). Either way the admin inbox gets a timestamped alert.
+ *
+ * `evidence` (kiosk 1.5.6+) is the screenshot of GSPro the kiosk counted the
+ * players in, and the rows of the player list it counted. It is kept with the
+ * alert and shown under Admin -> Unauthorized Players.
  */
 export async function POST(req: Request) {
   try {
@@ -33,6 +39,7 @@ export async function POST(req: Request) {
       action,
       playerCount,
       allowedPlayers,
+      evidence: body.evidence,
     });
     return NextResponse.json(result);
   } catch (e) {

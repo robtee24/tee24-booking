@@ -45,6 +45,7 @@ export const adminRoutes = {
   bayApp: () => "/admin/bay-app",
   checkIns: () => "/admin/check-ins",
   checkInAnalytics: () => "/admin/check-ins/analytics",
+  unauthorizedPlayers: () => "/admin/unauthorized-players",
   doorAccess: () => "/admin/door-access",
   inbox: () => "/admin/inbox",
   messaging: () => "/admin/messaging",
@@ -162,7 +163,7 @@ export const adminRoutes = {
 export type NavIcon =
   | "dashboard" | "calendar" | "users" | "card" | "megaphone" | "settings"
   | "building" | "map-pin" | "shield" | "app-window" | "bell" | "check-square" | "wrench"
-  | "door-open" | "log-in" | "inbox" | "smartphone" | "trophy" | "user-x";
+  | "door-open" | "log-in" | "inbox" | "smartphone" | "trophy" | "user-x" | "alert";
 
 export type NavLeaf = {
   label: string;
@@ -317,6 +318,7 @@ export const ORG_NAV: OrgNavItem[] = [
   { label: "Messaging", href: adminRoutes.messaging(), icon: "megaphone" },
   { label: "Locations", href: adminRoutes.locations(), icon: "map-pin", exact: true },
   { label: "Check Ins", href: adminRoutes.checkIns(), icon: "log-in" },
+  { label: "Unauthorized Players", href: adminRoutes.unauthorizedPlayers(), icon: "alert" },
   { label: "Door Access", href: adminRoutes.doorAccess(), icon: "door-open" },
   { label: "Inbox", href: adminRoutes.inbox(), icon: "inbox" },
   { label: "Mobile App", href: adminRoutes.mobileApp(), icon: "smartphone" },
@@ -401,6 +403,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   migration: "Migration",
   "churn-model": "Churn Model",
   "check-ins": "Check Ins",
+  "unauthorized-players": "Unauthorized Players",
   cancellations: "Cancellation Requests",
   analytics: "Analytics",
   "door-access": "Door Access",

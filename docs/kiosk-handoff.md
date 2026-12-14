@@ -47,7 +47,7 @@ API base: `https://reservations.tee24.golf`.
 
 ## Published build
 
-Windows installer only (NSIS, x64, **per-user** since 1.2.0, unsigned). GitHub Actions workflow: `.github/workflows/kiosk-release.yml`. Tags look like `kiosk-v1.2.3`. **Since 1.5.2 the workflow publishes a pre-release; a build reaches the bays only when it is promoted to the latest release, after it has been tried on the test PC.** The steps are under "Kiosk 1.5.2 is the latest release" below. **Latest release: 1.5.2. 1.5.4 and 1.5.5 are waiting as pre-releases (Windows refuses their installers on the test PC so far); 1.5.3 must never be promoted.**
+Windows installer only (NSIS, x64, **per-user** since 1.2.0, unsigned). GitHub Actions workflow: `.github/workflows/kiosk-release.yml`. Tags look like `kiosk-v1.2.3`. **Since 1.5.2 the workflow publishes a pre-release; a build reaches the bays only when it is promoted to the latest release, after it has been tried on the test PC.** The steps are under "Kiosk 1.5.2 is the latest release" below. **Latest release: 1.5.2. 1.5.4 and 1.5.5 are waiting as pre-releases (Windows refuses their installers on the test PC so far); 1.5.3 must never be promoted. 1.5.6 (player count, 14 Dec) is in the code but has no tag or build yet.**
 
 ### Auto-update (changed 27 Oct 2026)
 
@@ -143,6 +143,8 @@ GSPro has no API for "which screen am I on" or "how many players", so the kiosk 
 | `round` | top-right hole card `PAR 3..6`, or ≥2 `n yds` rows top-left | number of `… yds` rows in the top-left scoreboard |
 | `range` | `DRIVING RANGE` / `SIDE SPIN` / `BACK SPIN`, without a hole card | — |
 | `menu` | `WELCOME`, `SELECT COURSE` | — |
+
+**From kiosk 1.5.6 the player count is read differently, and only a round is checked for too many players; see "Player count, screenshot with every alert, new wording (kiosk 1.5.6)" below.** The table and the next paragraph describe 1.5.2, which is what the bays run.
 
 A kind has to be seen twice in a row before it counts. Verified against GSPro 3.1.6.20 at 1920×1200; a GSPro redesign that renames those labels will silently turn detection off (screen becomes `unknown`), it will not raise false alarms. **Settings → Test screen reader** on the kiosk runs one scan and shows what it saw. Scans run every 2.5 s on the menu / round settings / range / unknown screens, and back off to every 30 s once a round is under way and the player count is within the allowance (or not enforced); the first scan that shows another screen speeds it up again. Windows PowerShell's `ConvertTo-Json` leaves raw control characters (OCR sometimes emits BEL) that `JSON.parse` rejects — the script strips them and `screen.ts` retries once after stripping, otherwise every scan "times out".
 
@@ -416,6 +418,33 @@ Asked for by the owner alongside the same rules on the website and in the member
 - **A sign-in is a check-in.** `recordBayAppVisit` used to write one `BAY_APP` visit per reservation, in addition to the visit from the door. A member now has one visit per club per calendar day (`lib/check-in-day.ts`, `services/check-in.service.ts`; the door code in `attendance.service.ts` and `mobile-door.service.ts` uses the same lookup): a sign-in after opening the door is added to the door's visit (it gains the bay and the reservation), and a sign-in with no door open that day is the visit. Every member sign-in counts, including a member who signs in after the holder and a member added with "Add another member". A holder who is not a member still gets one visit per reservation. The admin check-in pages now count `KISI`, `MOBILE_APP` and `BAY_APP` visits (they counted `KISI` only).
 
 Tested with 17 new cases in `bay-session.service.test.ts` (60 in the file) and read-only against production data; **not run on a kiosk**. At the time, 20 of 24 bays were still on 1.5.0 or older, so sign-in was not in use on them and `BaySession` was empty.
+
+### Player count, screenshot with every alert, new wording (kiosk 1.5.6, 14 Dec 2026 — code on `main`, **not run on Windows, not on any bay**)
+
+Asked for by the owner: the too-many-players modal was coming up more and more when it should not.
+
+**What production showed (read-only, 11–14 Dec, every kiosk on 1.5.2):** 38 alerts, all mid-round, all answered "Additional players are authorized", none reviewed. **25 of the 38 came from two bays, Louisville 9 (15 alerts, on 11 of about 20 member sessions) and Louisville 10 (10 alerts, on 8 of 11)**; every other bay had 0 to 3. Several reservations were asked twice within minutes with a growing count (3 then 4, 4 then 6, 5 then 6), which GSPro cannot do mid-round. Two or three alerts came 2 to 9 minutes after a sign-in that replaced the previous session, with the previous group's round still on the screen. So most of these are the kiosk misreading the screen, not members bringing people. **What those two bays show that the others do not is not known**: there is no screenshot or OCR dump from them (that is what the screenshot below is for).
+
+**What 1.5.2 does that allows it** (`screen.ts` up to 1.5.5): every line of text that reads `<number> yds` anywhere in the left 45% and top 55% of the screen is a player; two such lines make the screen a round even without the hole card; two scans in a row that agree are believed; the Round Settings screen is checked too; and a member who signs in while the last group's round is still up is held to that round.
+
+**1.5.6** (`bay-app/src/main/player-count.ts`, pure, tested in `lib/kiosk-player-count.test.ts`; `screen.ts`; `players.ts`):
+
+- **Only the player list in the top-left corner counts.** A player is a `<number> yds` line in that corner whose left edge is within 15% of the screen width of the leftmost one (one column), one per screen line. Text further right (the shot's distance, a distance in the middle of the screen) is not a player.
+- **Only a round, and only with the hole card.** The count is taken only when `PAR 3..6` is readable top-right. Two `yds` lines without it still make the screen a `round` (Export and the scan pace depend on that) but give no count. **The Round Settings screen is no longer checked**: the modal's "Go back and remove a player" button is gone with it.
+- **The count has to settle.** A round's count is decided once, after at least 8 readings over at least 45 seconds, as the lowest count left after setting aside the lowest fifth of the readings (a reading that misses a row is common; one that invents a row is what caused this). Afterwards it can only go down. Scans stay at 2.5 s until it settles (at most 3 minutes), then relax to 30 s as before. So the modal comes up about a minute into a round at the earliest, not at the first tee shot.
+- **A round belongs to the reservation it began under** (`RoundOwner`). A round already on the screen when a member signs in is never held against them; the next round they start is.
+- **The screenshot.** Before the modal goes up (it would cover GSPro), the kiosk takes the screen once more with `screen-ocr.ps1 capture`, up to three times until the picture shows at least the count, shrinks it to a 1280 px JPEG (about 200 KB) and keeps it with the rows it counted. Pressing the button sends it with the alert (`evidence` on `POST /api/bay-app/guest-violation`; sent again without the picture if the upload fails). If no picture could be taken the alert still goes, saying why.
+- **Wording**: the button reads "This is a mistake, all players are authorized"; the line under it "Mistakes happen. If you received this message by mistake, please request a manual review and continue playing."
+
+**Server (live from this deploy, works with every kiosk version):** `GuestViolation.evidence` (what the kiosk read) and `GuestViolationImage` (the picture, in the database; migration `20261214170000_guest_violation_screenshot`), checked by `lib/guest-violation-evidence.ts` (JPEG or PNG by its first bytes, 1.5 MB at most). Admin: **Organization → Unauthorized Players** (`/admin/unauthorized-players`) lists every location's alerts, the notification links there, and the location's Troubleshoot → Bay Alerts shows the same list for one location. An opened alert shows the screenshot with the counted rows outlined; alerts from kiosks before 1.5.6 say "No screenshot". The picture is served by `GET /api/admin/bay-alerts/[id]/image` to admins of that location only.
+
+**Not tested, and what to check on the test PC before promoting 1.5.6** (in addition to the installer check under "Kiosk 1.5.2 is the latest release"; 1.5.6 also carries the 1.5.3–1.5.5 updater changes, which no bay has):
+
+1. **The rules were written without a real in-round screenshot** (none was available from this Mac). Start a round with 2, 3 and 4 players and watch `[screen]` / `[players]` in the kiosk log: the count must settle on the real number within about a minute. If GSPro's player list is not a column of `yds` lines in the top-left corner on a bay, the count stays empty and the modal never comes up; that is the safe direction, but it would mean the check is off there.
+2. With an allowance of 1 (a plan with no guests), a 2-player round must raise the modal once, about a minute in; pressing the button must put an alert with a screenshot under Unauthorized Players, with each player's row outlined.
+3. Sign in on a bay where a 4-player round is already up: no modal. Start a new round with too many players: modal.
+4. The picture: `nativeImage` resizing was only checked on a Mac with the same Electron version; on Windows check the alert has a readable picture and that taking it does not flash or stall GSPro.
+5. Louisville bays 9 and 10 are where it went wrong; their first alerts after the update are the ones to look at.
 
 ### Remote-support server (deployed 27 Oct 2026)
 

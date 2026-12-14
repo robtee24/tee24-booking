@@ -1,7 +1,10 @@
-// /api/admin/bay-alerts?locationSlug=   → { items }   (guest-violation alerts from the bay kiosks)
+// /api/admin/bay-alerts?locationSlug=   → { items }   (too-many-players alerts from one location's bay kiosks)
+// /api/admin/bay-alerts                 → { items }   (the same, for every location the admin can manage)
 // POST { id, action: 'review', notes? }
+// The screenshot of an alert: /api/admin/bay-alerts/[id]/image
 import { NextResponse, type NextRequest } from "next/server";
 import { getPrisma } from "@/lib/db";
+import { getAccessibleLocationIds } from "@/lib/access";
 import { requireAdminApi, requireLocationAdminApi } from "@/lib/api-auth";
 import { listGuestViolations, reviewGuestViolation } from "@/services/bay-players.service";
 
@@ -10,7 +13,12 @@ export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   const slug = (req.nextUrl.searchParams.get("locationSlug") ?? "").trim();
-  if (!slug) return NextResponse.json({ error: "Missing locationSlug" }, { status: 400 });
+  if (!slug) {
+    const guard = await requireAdminApi();
+    if (!guard.ok) return guard.response;
+    const items = await listGuestViolations(await getAccessibleLocationIds(), 200);
+    return NextResponse.json({ ok: true, items });
+  }
   const guard = await requireLocationAdminApi({ locationSlug: slug });
   if (!guard.ok) return guard.response;
   if (!guard.location) return NextResponse.json({ error: "Location not found" }, { status: 404 });

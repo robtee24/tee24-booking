@@ -13,8 +13,11 @@
  * where the booker or an added member holds a plan with no guest limit at the
  * bay (`MembershipPlan.bayUnlimitedGuests`, the PGA membership).
  */
+import type { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
 import { adminNotify } from "@/lib/admin-notify";
+import { adminRoutes } from "@/lib/admin/routes";
+import { parseViolationEvidence, storedViolationEvidence } from "@/lib/guest-violation-evidence";
 import { kioskSwitches } from "@/lib/kiosk-switches";
 import { findMemberByPhone } from "@/services/mobile-auth.service";
 import { getBookingAccess, UNAUTHORIZED_GUEST_FEE_CENTS } from "@/services/mobile-booking-access.service";
@@ -123,8 +126,10 @@ export type ViolationScreen = "SETUP" | "ROUND";
 /**
  * PROCEEDED: accepted the per-guest charge (kiosks up to 1.4.x).
  * EXITED: left the game instead (no charge, still reported).
- * AUTHORIZED: pressed "Additional players are authorized" (kiosk 1.5+). Goes to
- * manual review; `feeCents` is what applies if the review finds they were not.
+ * AUTHORIZED: said the players are authorized and asked for a manual review
+ * (kiosk 1.5+; the button reads "This is a mistake, all players are authorized"
+ * from 1.5.6, "Additional players are authorized" before). `feeCents` is what
+ * applies if the review finds they were not.
  */
 export type ViolationAction = "PROCEEDED" | "EXITED" | "AUTHORIZED";
 
@@ -136,6 +141,8 @@ export async function recordGuestViolation(input: {
   playerCount: number;
   allowedPlayers: number;
   acknowledgedAt?: Date;
+  /** The screenshot the players were counted in and the rows counted, as the kiosk sent them (1.5.6+). Checked here. */
+  evidence?: unknown;
 }) {
   const prisma = getPrisma();
   const reg = await prisma.bayAppRegistration.findUnique({
@@ -160,9 +167,12 @@ export async function recordGuestViolation(input: {
   const exited = input.action === "EXITED";
   const feeCents = exited ? 0 : extraGuests * UNAUTHORIZED_GUEST_FEE_CENTS;
   const acknowledgedAt = input.acknowledgedAt ?? new Date();
+  const proof = parseViolationEvidence(input.evidence);
 
   const v = await prisma.guestViolation.create({
     data: {
+      evidence: proof ? (proof.evidence as unknown as Prisma.InputJsonValue) : undefined,
+      image: proof?.image ? { create: { mimeType: proof.image.mimeType, sizeBytes: proof.image.data.length, data: new Uint8Array(proof.image.data) } } : undefined,
       locationId: reg.locationId,
       bayNumber: reg.bayNumber,
       bookingId: booking?.id ?? null,
@@ -190,10 +200,10 @@ export async function recordGuestViolation(input: {
     body: exited
       ? `${who} was warned ${where} at ${when} and chose to exit the game (${extraGuests} extra ${extraGuests === 1 ? "player" : "players"}). No charge; the bay relaunched.`
       : input.action === "AUTHORIZED"
-      ? `${who} said the ${extraGuests} extra ${extraGuests === 1 ? "player is" : "players are"} authorized at ${when} and continued ${where}. Review needed: $${(feeCents / 100).toFixed(0)} applies if they are not.`
+      ? `${who} said all players are authorized at ${when} and continued ${where} (${extraGuests} more than allowed). Review needed: $${(feeCents / 100).toFixed(0)} applies if they are not. ${proof?.image ? "The screenshot the players were counted in is attached." : "No screenshot came with this alert."}`
       : `${who} acknowledged the $${(feeCents / 100).toFixed(0)} unauthorized-guest charge (${extraGuests} extra) at ${when} and continued ${where}.`,
-    link: `/admin/locations/${reg.location.slug}/bay-alerts?focus=${v.id}`,
-    data: { violationId: v.id, bookingId: booking?.id ?? null, memberId: booking?.memberId ?? null, bayNumber: reg.bayNumber, playerCount, allowedPlayers, extraGuests, feeCents, screen: input.screen, action: input.action },
+    link: `${adminRoutes.unauthorizedPlayers()}?focus=${v.id}`,
+    data: { violationId: v.id, bookingId: booking?.id ?? null, memberId: booking?.memberId ?? null, bayNumber: reg.bayNumber, playerCount, allowedPlayers, extraGuests, feeCents, screen: input.screen, action: input.action, hasScreenshot: !!proof?.image },
   });
 
   return { id: v.id, extraGuests, feeCents, acknowledgedAt: acknowledgedAt.toISOString() };
@@ -201,12 +211,14 @@ export async function recordGuestViolation(input: {
 
 // ---------- Admin ----------
 
-export async function listGuestViolations(locationId: string, take = 100) {
+/** Alerts at one location, or at several (the organization's list), newest first. The pictures are not loaded. */
+export async function listGuestViolations(locationId: string | string[], take = 100) {
   const prisma = getPrisma();
   const rows = await prisma.guestViolation.findMany({
-    where: { locationId },
+    where: { locationId: Array.isArray(locationId) ? { in: locationId } : locationId },
     orderBy: { createdAt: "desc" },
     take,
+    include: { location: { select: { slug: true, name: true, timezone: true } }, image: { select: { id: true, sizeBytes: true } } },
   });
   const bookingIds = [...new Set(rows.map((r) => r.bookingId).filter((x): x is string => !!x))];
   const memberIds = [...new Set(rows.map((r) => r.memberId).filter((x): x is string => !!x))];
@@ -218,6 +230,11 @@ export async function listGuestViolations(locationId: string, take = 100) {
   const mMap = new Map(members.map((m) => [m.id, m]));
   return rows.map((r) => ({
     id: r.id,
+    location: { slug: r.location.slug, name: r.location.name, timezone: r.location.timezone },
+    /** The kiosk sent the screenshot it counted the players in (kiosk 1.5.6+) */
+    hasImage: !!r.image,
+    /** What the kiosk read in that screenshot; null for alerts from older kiosks */
+    evidence: storedViolationEvidence(r.evidence),
     bayNumber: r.bayNumber,
     screen: r.screen,
     action: r.action,
@@ -235,6 +252,13 @@ export async function listGuestViolations(locationId: string, take = 100) {
     })() : null,
     member: r.memberId && mMap.get(r.memberId) ? { id: r.memberId, name: `${mMap.get(r.memberId)!.firstName} ${mMap.get(r.memberId)!.lastName}`.trim() } : null,
   }));
+}
+
+/** The screenshot of one alert, with the location it belongs to (for the access check). */
+export async function getGuestViolationImage(id: string) {
+  const v = await getPrisma().guestViolation.findUnique({ where: { id }, select: { locationId: true, image: { select: { mimeType: true, data: true } } } });
+  if (!v) return null;
+  return { locationId: v.locationId, image: v.image ? { mimeType: v.image.mimeType, data: Buffer.from(v.image.data) } : null };
 }
 
 export async function reviewGuestViolation(id: string, adminId: string, notes: string | null) {

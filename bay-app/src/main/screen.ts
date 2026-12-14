@@ -1,9 +1,13 @@
-import { app } from 'electron';
+import { app, nativeImage } from 'electron';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import readline from 'readline';
 import log from 'electron-log';
+import { classify, RoundTracker, type OcrLine, type ScreenKind } from './player-count';
+
+export { classify };
+export type { OcrLine, ScreenKind };
 
 /**
  * Reads GSPro's screen.
@@ -15,31 +19,52 @@ import log from 'electron-log';
  *
  *   setup  "ROUND SETTINGS" header; each occupied player slot has a
  *          "Change/Select Team / Color" row, an unfilled one reads "Empty Slot".
- *   round  hole card top-right ("PAR 3"), scoreboard top-left with one
+ *   round  hole card top-right ("PAR 3"), player list top-left with one
  *          "<n> yds" row per player (current player large, the rest compact).
  *   range  "DRIVING RANGE DISTANCE" + the data tiles ("SIDE SPIN", "BACK SPIN").
+ *
+ * What is on screen, and how many players a round has, is worked out in
+ * player-count.ts (no Electron in it, so it is unit-tested). This file runs the
+ * OCR worker, paces the scans, and keeps the screenshot an alert is sent with.
  *
  * A scan takes ~200-400 ms on a laptop. Scans are skipped while the kiosk's own
  * overlay is up (it would read our modal, not GSPro).
  */
 
-export type ScreenKind = 'unknown' | 'menu' | 'setup' | 'round' | 'range';
-
 export interface GsproScreen {
   kind: ScreenKind;
-  /** Players seen on setup / round screens; null when not applicable or unreadable. */
+  /**
+   * Round: the players in the top-left list, null until the round's count has
+   * settled (see player-count.ts). Setup: filled player slots, for the Settings
+   * test only. Null everywhere else.
+   */
   playerCount: number | null;
+  /** A number for the round being played (0 for none); every new round gets a new one. It is kept while the HUD is briefly off screen. */
+  roundId: number;
   at: string | null;
   /** The OCR worker could not be started (missing OCR language pack, policy, …). */
   unavailable: boolean;
 }
 
-export interface OcrLine {
-  text: string;
-  x: number;
-  y: number;
+/**
+ * The picture the player count of an alert was read from: taken the moment the
+ * kiosk decides a round has too many players, before the modal covers GSPro,
+ * and sent to the admin console with the alert.
+ */
+export interface ScreenEvidence {
+  roundId: number;
+  /** When the picture was taken (ISO) */
+  at: string;
+  /** Screen size in pixels; `rows` are in these units */
   w: number;
   h: number;
+  /** Players read in this very picture (null: the list was not readable in it) */
+  playerCount: number | null;
+  /** The rows of the player list that were counted */
+  rows: OcrLine[];
+  image: { mime: 'image/jpeg' | 'image/png'; base64: string } | null;
+  /** Why there is no picture, when there is none */
+  error?: string;
 }
 interface ScanResult {
   ok: boolean;
@@ -65,7 +90,19 @@ const CAPTURE_TIMEOUT_MS = 20_000;
 /** A reading must repeat this many times before it is published (dropdowns, transitions). */
 const STABLE_SCANS = 2;
 
-let current: GsproScreen = { kind: 'unknown', playerCount: null, at: null, unavailable: false };
+/** Tries at a picture that shows the count the alert is about. */
+const EVIDENCE_TRIES = 3;
+const EVIDENCE_RETRY_MS = 1200;
+/** The picture is shrunk to this width and sent as a JPEG (a full-size PNG of a 3D scene is several MB). */
+const EVIDENCE_WIDTH = 1280;
+const EVIDENCE_JPEG_QUALITY = 72;
+/** A PNG is sent as it is only when the JPEG could not be made and it is no bigger than this (base64 chars). */
+const EVIDENCE_PNG_MAX = 1_200_000;
+
+let current: GsproScreen = { kind: 'unknown', playerCount: null, roundId: 0, at: null, unavailable: false };
+const round = new RoundTracker();
+let evidence: ScreenEvidence | null = null;
+let evidenceInFlight = false;
 const listeners = new Set<(s: GsproScreen) => void>();
 
 let worker: ChildProcessWithoutNullStreams | null = null;
@@ -238,37 +275,6 @@ function command(cmd: 'scan' | 'capture' | 'look', timeoutMs: number): Promise<S
   });
 }
 
-// ---------- Classification ----------
-
-const RE_SETUP = /ROUND\s*SETTINGS/i;
-const RE_SLOT = /Team\s*\/\s*Color/i;
-const RE_EMPTY_SLOT = /Empty\s*Slot/i;
-const RE_PAR = /\bPAR\s*[3-6]\b/i;
-const RE_YDS = /\b\d+(?:\.\d+)?\s*yds\b/i;
-const RE_RANGE = /DRIVING\s*RANGE|SIDE\s*SPIN|BACK\s*SPIN|PRACTICE\s*RANGE/i;
-const RE_MENU = /^WELCOME$|quest for the perfect swing|^SELECT\s*COURSE$/i;
-
-export function classify(lines: OcrLine[], w: number, h: number): { kind: ScreenKind; playerCount: number | null } {
-  const texts = lines.map((l) => l.text);
-  if (texts.some((t) => RE_SETUP.test(t))) {
-    const slots = texts.filter((t) => RE_SLOT.test(t)).length;
-    const empty = texts.filter((t) => RE_EMPTY_SLOT.test(t)).length;
-    // An open dropdown lists "Empty Slot" twice; never go below the slots we saw.
-    return { kind: 'setup', playerCount: Math.max(0, slots - Math.min(empty, slots)) };
-  }
-  // Round: hole card (top-right) + scoreboard rows (top-left). Transparent-HUD
-  // layouts can hide the scoreboard, so a hole card alone is still "round".
-  const topRight = lines.filter((l) => l.x > w * 0.6 && l.y < h * 0.15);
-  const topLeft = lines.filter((l) => l.x < w * 0.45 && l.y < h * 0.55);
-  const hasPar = topRight.some((l) => RE_PAR.test(l.text));
-  const ydsRows = topLeft.filter((l) => RE_YDS.test(l.text)).length;
-  const rangeHit = topLeft.filter((l) => RE_RANGE.test(l.text)).length;
-  if (rangeHit >= 1 && !hasPar) return { kind: 'range', playerCount: null };
-  if (hasPar || ydsRows >= 2) return { kind: 'round', playerCount: ydsRows > 0 ? ydsRows : null };
-  if (texts.some((t) => RE_MENU.test(t.trim()))) return { kind: 'menu', playerCount: null };
-  return { kind: 'unknown', playerCount: null };
-}
-
 // ---------- Play detection ----------
 //
 // The inactivity close used to look at mouse/keyboard input only. A group can
@@ -403,14 +409,23 @@ function lookForNewNumbers(kind: ScreenKind, lines: OcrLine[], w: number, now: n
 
 let lastOcrAt = 0;
 
-/** Round under way and nothing for the host to enforce: OCR backs off, glances continue. */
+/**
+ * Round under way and nothing for the host to enforce: OCR backs off, glances
+ * continue. Not while the round's player count is still settling, and not once
+ * a scan has shown another screen (the next one, 2.5 s later, confirms it: at
+ * the relaxed pace a whole Round Settings screen could pass between two scans).
+ */
 function relaxedNow(): boolean {
-  return current.kind === 'round' && isRelaxed();
+  if (current.kind !== 'round' || !isRelaxed()) return false;
+  if (round.settling(Date.now())) return false;
+  return !candidate || candidate.kind === 'round';
 }
 
 async function tick() {
   if (!active) return;
   try {
+    // The alert's screenshot is being taken; it uses the same worker.
+    if (evidenceInFlight) return;
     if (shouldSkip()) {
       // One of our own modals covers GSPro; whatever is captured next must not
       // be compared with the picture from before it.
@@ -443,12 +458,25 @@ async function tick() {
       lastOcrAt = now;
       const c = classify(r.lines, r.w, r.h);
       if (c.kind === 'round' || c.kind === 'range') playContextAt = now;
-      if (candidate && candidate.kind === c.kind && candidate.playerCount === c.playerCount) candidate.seen++;
-      else candidate = { ...c, seen: 1 };
-      if (candidate.seen >= STABLE_SCANS && (current.kind !== c.kind || current.playerCount !== c.playerCount)) {
-        current = { kind: c.kind, playerCount: c.playerCount, at: new Date().toISOString(), unavailable: false };
-        log.info(`[screen] ${c.kind}${c.playerCount != null ? ` players=${c.playerCount}` : ''} (${r.ms} ms)`);
-        emit();
+      // The round's own bookkeeping. One look at the menu or the Round Settings
+      // screen ends a round (their headings are not read by mistake); a reading
+      // of the player list goes to the round on screen, starting one if need be.
+      if (c.kind === 'setup' || c.kind === 'menu') round.end();
+      else if (c.kind === 'round') round.note(c.playerCount, now);
+      // A round's readings differ from scan to scan while it settles; only the kind has to repeat.
+      const same = !!candidate && candidate.kind === c.kind && (c.kind === 'round' || candidate.playerCount === c.playerCount);
+      if (same && candidate) candidate.seen++;
+      else candidate = { kind: c.kind, playerCount: c.playerCount, seen: 1 };
+      if (candidate.seen >= STABLE_SCANS) {
+        if (c.kind === 'range') round.end();
+        const playerCount = c.kind === 'round' ? round.count : c.playerCount;
+        // The round stays the same round while the HUD is off screen (a ball in flight reads as 'unknown').
+        const roundId = round.roundId;
+        if (current.kind !== c.kind || current.playerCount !== playerCount || current.roundId !== roundId) {
+          current = { kind: c.kind, playerCount, roundId, at: new Date().toISOString(), unavailable: false };
+          log.info(`[screen] ${c.kind}${playerCount != null ? ` players=${playerCount}` : c.kind === 'round' ? ' (player count settling)' : ''} (${r.ms} ms)`);
+          emit();
+        }
       }
       lookForNewNumbers(c.kind, r.lines, r.w, now);
     }
@@ -507,11 +535,80 @@ export function stopWatching() {
   timer = null;
   stopWorker();
   candidate = null;
+  round.end();
+  evidence = null;
   resetPlaySession();
-  if (current.kind !== 'unknown' || current.playerCount !== null) {
-    current = { kind: 'unknown', playerCount: null, at: null, unavailable: current.unavailable };
+  if (current.kind !== 'unknown' || current.playerCount !== null || current.roundId !== 0) {
+    current = { kind: 'unknown', playerCount: null, roundId: 0, at: null, unavailable: current.unavailable };
     emit();
   }
+}
+
+// ---------- The screenshot an alert is sent with ----------
+
+/** The picture taken for this round's alert, if one has been taken (or tried). */
+export function getEvidence(roundId: number): ScreenEvidence | null {
+  return evidence && evidence.roundId === roundId && roundId !== 0 ? evidence : null;
+}
+
+/** PNG (base64) to a smaller JPEG. Null when Electron cannot read the PNG. */
+function shrinkToJpeg(pngBase64: string): string | null {
+  try {
+    let img = nativeImage.createFromBuffer(Buffer.from(pngBase64, 'base64'));
+    if (img.isEmpty()) return null;
+    if (img.getSize().width > EVIDENCE_WIDTH) img = img.resize({ width: EVIDENCE_WIDTH, quality: 'good' });
+    const jpeg = img.toJPEG(EVIDENCE_JPEG_QUALITY);
+    return jpeg.length > 0 ? jpeg.toString('base64') : null;
+  } catch (e) {
+    log.warn('[screen] could not shrink the alert screenshot', (e as Error).message);
+    return null;
+  }
+}
+
+/**
+ * Take the picture for an alert on the round on screen. The host calls this
+ * when the round's count is over the limit and holds its modal back until the
+ * answer is in (getEvidence), so the picture shows GSPro and not the modal.
+ * Listeners are told when it is done, with or without a picture: an alert is
+ * never lost because the screenshot failed.
+ */
+export function requestEvidence() {
+  const roundId = current.roundId;
+  if (evidenceInFlight || roundId === 0 || getEvidence(roundId)) return;
+  const expected = current.playerCount;
+  evidenceInFlight = true;
+  void (async () => {
+    let best: ScreenEvidence = { roundId, at: new Date().toISOString(), w: 0, h: 0, playerCount: null, rows: [], image: null, error: 'no screenshot taken' };
+    try {
+      for (let attempt = 0; attempt < EVIDENCE_TRIES && active; attempt++) {
+        if (attempt > 0) await new Promise((r) => setTimeout(r, EVIDENCE_RETRY_MS));
+        if (shouldSkip()) {
+          best = { ...best, error: 'a kiosk window was covering GSPro' };
+          break;
+        }
+        // A background scan may be in flight; the worker takes one command at a time.
+        for (let i = 0; i < 40 && pending; i++) await new Promise((r) => setTimeout(r, 100));
+        const r = await command('capture', CAPTURE_TIMEOUT_MS);
+        if (!r.ok || !r.lines || !r.w || !r.h || !r.png) {
+          best = { ...best, error: r.error ?? 'capture failed' };
+          continue;
+        }
+        const c = classify(r.lines, r.w, r.h);
+        const jpeg = shrinkToJpeg(r.png);
+        const image: ScreenEvidence['image'] = jpeg ? { mime: 'image/jpeg', base64: jpeg } : r.png.length <= EVIDENCE_PNG_MAX ? { mime: 'image/png', base64: r.png } : null;
+        best = { roundId, at: new Date().toISOString(), w: r.w, h: r.h, playerCount: c.kind === 'round' ? c.playerCount : null, rows: c.rows, image, ...(image ? {} : { error: 'the screenshot was too large to send' }) };
+        // Good enough once the picture shows the count the alert is about.
+        if (expected == null || (best.playerCount ?? 0) >= expected) break;
+      }
+    } catch (e) {
+      best = { ...best, error: (e as Error).message };
+    } finally {
+      evidence = best;
+      evidenceInFlight = false;
+      log.info(`[screen] alert screenshot for round ${roundId}: ${best.image ? `${Math.round(best.image.base64.length / 1024)} KB ${best.image.mime}` : `none (${best.error ?? 'unknown'})`}, ${best.playerCount ?? '?'} players read in it (${expected ?? '?'} expected)`);
+      emit();
+    }
+  })();
 }
 
 /** One-off scan for diagnostics (Settings → Test). */
@@ -521,7 +618,7 @@ export async function scanOnce(): Promise<{ ok: boolean; kind: ScreenKind; playe
   const r = await scan();
   if (!r.ok || !r.lines || !r.w || !r.h) return { ok: false, kind: 'unknown', playerCount: null, ms: r.ms ?? 0, sample: [], error: r.error };
   const c = classify(r.lines, r.w, r.h);
-  const out = { ok: true, ...c, ms: r.ms ?? 0, sample: r.lines.slice(0, 40).map((l) => l.text) };
+  const out = { ok: true, kind: c.kind, playerCount: c.playerCount, ms: r.ms ?? 0, sample: r.lines.slice(0, 40).map((l) => l.text) };
   if (!active) stopWorker();
   return out;
 }
