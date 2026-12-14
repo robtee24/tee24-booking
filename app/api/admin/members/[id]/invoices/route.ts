@@ -3,13 +3,16 @@ import type { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
 import { assertCan } from "@/lib/permissions";
 import { emitMemberEvent } from "@/lib/events";
-import { createInvoice, runCharge, listPaymentMethods, getCreditBalanceCents } from "@/services/billing.service";
+import { createInvoice, runCharge, listPaymentMethods, getCreditBalanceCents, retryCardForMember } from "@/services/billing.service";
 import { withCardAccounts } from "@/services/card-accounts.service";
 import { apiError, readJson, requireMemberApi, toCents } from "../../_shared";
 
 export const dynamic = "force-dynamic";
 
-/** GET /api/admin/members/[id]/invoices?status= — invoices (with lines + charges), credit balance, payment methods (each with the Square account that holds it) */
+/**
+ * GET /api/admin/members/[id]/invoices?status= — invoices (with lines + charges), credit balance, payment methods
+ * (each with the Square account that holds it), and `retryCard`: the card a retry of an overdue invoice would charge.
+ */
 export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
   const g = await requireMemberApi(id);
@@ -23,7 +26,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       else where.status = status;
     }
     const prisma = getPrisma();
-    const [invoices, creditBalanceCents, credits, paymentMethods, summary] = await Promise.all([
+    const [invoices, creditBalanceCents, credits, paymentMethods, summary, retryCard] = await Promise.all([
       prisma.invoice.findMany({
         where,
         orderBy: [{ dueDate: "desc" }, { createdAt: "desc" }],
@@ -38,6 +41,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       prisma.memberCredit.findMany({ where: { memberId: id }, orderBy: { createdAt: "desc" }, take: 50 }),
       listPaymentMethods(id).then((cards) => withCardAccounts(cards, g.member.locationId)),
       prisma.invoice.groupBy({ by: ["status"], where: { memberId: id }, _sum: { totalCents: true, refundedCents: true }, _count: { _all: true } }),
+      retryCardForMember(id),
     ]);
     const outstanding = summary
       .filter((s) => ["SCHEDULED", "PAST_DUE", "FAILED"].includes(s.status))
@@ -50,6 +54,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       creditBalanceCents,
       credits,
       paymentMethods,
+      retryCard,
       summary: { outstandingCents: outstanding, overdueCents: overdue, counts: Object.fromEntries(summary.map((s) => [s.status, s._count._all])) },
       taxRateBps: g.location.taxRateBps,
     });

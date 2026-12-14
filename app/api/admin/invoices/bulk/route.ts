@@ -25,8 +25,11 @@ export async function POST(req: NextRequest) {
   const results: Array<{ id: string; number: number; ok: boolean; error?: string }> = [];
   for (const inv of invoices) {
     try {
-      if (action === "retry") await chargeInvoiceWithDefaultCard(inv.id, g.actorId);
-      else if (action === "mark-paid") {
+      if (action === "retry") {
+        // Square can answer without an error and still not have taken the money; that is not a payment.
+        const charge = await chargeInvoiceWithDefaultCard(inv.id, g.actorId);
+        if (charge.status !== "SUCCEEDED") throw new Error(charge.failureReason ?? "The card was not approved");
+      } else if (action === "mark-paid") {
         const method = String(body.method ?? "CASH").toUpperCase() as ManualPaymentMethod;
         await markInvoicePaidManually({ invoiceId: inv.id, method: ["CASH", "CHECK", "OTHER"].includes(method) ? method : "CASH", note: body.note ? String(body.note) : undefined, actorId: g.actorId });
       } else if (action === "write-off") await writeOffInvoice(inv.id, { reason: body.reason ? String(body.reason) : undefined, actorId: g.actorId });

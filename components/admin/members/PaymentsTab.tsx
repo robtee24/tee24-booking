@@ -3,16 +3,17 @@
 import React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ChevronDown, ChevronUp, CreditCard, Plus, Receipt, Trash2, Undo2, Wallet } from "lucide-react";
+import { ChevronDown, ChevronUp, CreditCard, Plus, Receipt, RefreshCw, Trash2, Undo2, Wallet } from "lucide-react";
 import { CardForm } from "@/components/payments/CardForm";
 import type { SquarePublicConfig } from "@/lib/square";
 import type { CardAccountInfo } from "@/lib/card-account";
 import { adminRoutes } from "@/lib/admin/routes";
-import { Badge, Button, Card, CardHeader, EmptyState, Input, Modal, Money, Select, StatusBadge, Textarea, useToast } from "@/components/ui";
+import { Badge, Button, Card, CardHeader, EmptyState, Input, Modal, Money, Select, StatusBadge, Textarea, formatMoney, useToast } from "@/components/ui";
+import { RETRY_STATUSES } from "@/components/admin/billing/invoice-row";
 import { Checkbox, ErrorBanner, LoadingRows, api, errMsg, fmtDate, fmtDateTime, todayInput } from "./shared";
 
 type Refund = { id: string; amountCents: number; status: string; reason: string | null; createdAt: string };
-type Charge = { id: string; status: string; amountCents: number; squarePaymentId: string | null; idempotencyKey?: string | null; failureReason: string | null; createdAt: string; refunds: Refund[] };
+type Charge = { id: string; status: string; amountCents: number; squarePaymentId: string | null; paymentMethodId?: string | null; idempotencyKey?: string | null; failureReason: string | null; createdAt: string; refunds: Refund[] };
 type Line = { id: string; description: string; quantity: number; unitCents: number; totalCents: number };
 type Invoice = {
   id: string; number: number; status: string; dueDate: string; paidAt: string | null; description: string | null;
@@ -21,7 +22,9 @@ type Invoice = {
 };
 type PM = { id: string; brand: string | null; last4: string | null; expMonth: number | null; expYear: number | null; isDefault: boolean; status: string; source: string; squareCardId?: string | null; account?: CardAccountInfo };
 type Credit = { id: string; type: string; amountCents: number; reason: string | null; createdAt: string };
-type Data = { invoices: Invoice[]; creditBalanceCents: number; credits: Credit[]; paymentMethods: PM[]; summary: { outstandingCents: number; overdueCents: number; counts: Record<string, number> }; taxRateBps: number };
+/** The card a retry charges: the one the member is billed on. Null when they have no card that can be charged. */
+type RetryCard = { id: string; brand: string | null; last4: string | null };
+type Data = { invoices: Invoice[]; creditBalanceCents: number; credits: Credit[]; paymentMethods: PM[]; retryCard?: RetryCard | null; summary: { outstandingCents: number; overdueCents: number; counts: Record<string, number> }; taxRateBps: number };
 
 const FILTERS = [
   { value: "ALL", label: "All" },
@@ -33,7 +36,11 @@ const FILTERS = [
   { value: "CANCELLED", label: "Cancelled" },
 ];
 
-type ModalKind = null | { kind: "charge" } | { kind: "credit" } | { kind: "addCard" } | { kind: "removeCard"; pm: PM } | { kind: "markPaid"; inv: Invoice } | { kind: "cancel"; inv: Invoice } | { kind: "refund"; charge: Charge; inv: Invoice };
+type ModalKind = null | { kind: "charge" } | { kind: "credit" } | { kind: "addCard" } | { kind: "removeCard"; pm: PM } | { kind: "markPaid"; inv: Invoice } | { kind: "cancel"; inv: Invoice } | { kind: "refund"; charge: Charge; inv: Invoice } | { kind: "retry"; inv: Invoice };
+
+const cardLabel = (c: { brand: string | null; last4: string | null }) => `${c.brand ?? "Card"} •••• ${c.last4 ?? ""}`;
+/** What is still owed on an invoice. */
+const owed = (inv: Invoice) => inv.totalCents - inv.refundedCents;
 
 export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string }) {
   const { toast } = useToast();
@@ -67,6 +74,24 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
     }
   }
 
+  /** Charge an overdue invoice again on the member's card, and say plainly whether the money came in. */
+  async function retry(inv: Invoice) {
+    setBusy(true);
+    try {
+      const r = await api<{ paid: boolean; card: RetryCard | null; error: string | null }>(`/api/admin/members/${memberId}/invoices/${inv.id}/retry`, { method: "POST" });
+      const card = r.card ? cardLabel(r.card) : "the card on file";
+      if (r.paid) toast({ tone: "success", title: "Payment received", description: `${formatMoney(owed(inv))} on ${card} · invoice #${inv.number}` });
+      else toast({ tone: "error", title: "Payment declined", description: `${card}: ${r.error ?? "the card was not approved"}` });
+      setModal(null);
+      load();
+      router.refresh();
+    } catch (e) {
+      toast({ tone: "error", title: "Retry failed", description: errMsg(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function setDefaultPm(paymentMethodId: string) {
     await run(() => api(`/api/admin/members/${memberId}/payment-methods`, { method: "POST", json: { paymentMethodId } }), "Default card updated");
   }
@@ -74,6 +99,7 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
   if (error) return <ErrorBanner message={error} onRetry={load} />;
   if (!data) return <LoadingRows n={3} />;
 
+  const retryCard = data.retryCard ?? null;
   const toggle = (id: string) => setExpanded((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
 
   return (
@@ -154,9 +180,11 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
               const open = expanded.has(inv.id);
               const canMarkPaid = ["SCHEDULED", "PAST_DUE", "FAILED"].includes(inv.status);
               const refundable = inv.charges.filter((c) => c.status === "SUCCEEDED" || c.status === "PARTIALLY_REFUNDED");
+              const canRetry = RETRY_STATUSES.includes(inv.status);
               return (
                 <li key={inv.id}>
-                  <button type="button" onClick={() => toggle(inv.id)} className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-apple-fill-secondary/50">
+                  <div className="flex items-center hover:bg-apple-fill-secondary/50">
+                  <button type="button" onClick={() => toggle(inv.id)} aria-expanded={open} className="flex min-w-0 flex-1 items-center justify-between gap-3 px-4 py-3 text-left">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2 text-apple-sm">
                         <span className="font-medium text-apple-text">#{inv.number}</span>
@@ -172,6 +200,23 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
                       {open ? <ChevronUp className="h-4 w-4 text-apple-text-tertiary" /> : <ChevronDown className="h-4 w-4 text-apple-text-tertiary" />}
                     </div>
                   </button>
+                  {canRetry && (
+                    // Beside the row, not inside it: the row itself opens the invoice.
+                    <div className="shrink-0 pr-4">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        iconLeft={<RefreshCw className="h-3.5 w-3.5" />}
+                        disabled={!retryCard || busy}
+                        title={retryCard ? `Charge ${cardLabel(retryCard)} now` : "No card on file that can be charged. Add a card first, or mark the invoice paid."}
+                        aria-label={`Retry payment for invoice ${inv.number}`}
+                        onClick={() => setModal({ kind: "retry", inv })}
+                      >
+                        Retry
+                      </Button>
+                    </div>
+                  )}
+                  </div>
                   {open && (
                     <div className="space-y-3 bg-apple-fill-secondary/40 px-4 py-3 text-apple-sm">
                       <table className="w-full text-apple-sm">
@@ -273,6 +318,7 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
       )}
       {modal?.kind === "markPaid" && <MarkPaidModal inv={modal.inv} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/invoices/${modal.inv.id}`, { method: "POST", json: { action: "mark-paid", ...b } }), "Invoice marked paid")} />}
       {modal?.kind === "cancel" && <CancelInvoiceModal inv={modal.inv} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/invoices/${modal.inv.id}`, { method: "POST", json: { action: "cancel", ...b } }), "Invoice cancelled")} />}
+      {modal?.kind === "retry" && <RetryModal slug={slug} inv={modal.inv} card={retryCard} busy={busy} onClose={() => setModal(null)} onSubmit={() => void retry(modal.inv)} />}
       {modal?.kind === "refund" && <RefundModal charge={modal.charge} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/refunds`, { method: "POST", json: { chargeId: modal.charge.id, ...b } }), "Refund issued")} />}
     </div>
   );
@@ -442,6 +488,38 @@ function CreditModal({ busy, onClose, onSubmit }: { busy: boolean; onClose: () =
           <option value="REFERRAL">Referral</option>
         </Select>
         <Input label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} />
+      </div>
+    </Modal>
+  );
+}
+
+/** Confirm charging an overdue invoice again: which card, how much, and what happens either way. */
+function RetryModal({ slug, inv, card, busy, onClose, onSubmit }: { slug: string; inv: Invoice; card: RetryCard | null; busy: boolean; onClose: () => void; onSubmit: () => void }) {
+  const label = card ? cardLabel(card) : "the card on file";
+  const last = inv.charges[0];
+  // The newest attempt on this invoice failed on the very card a retry would charge.
+  const declinedOnIt = Boolean(card && last && last.status === "FAILED" && last.paymentMethodId === card.id);
+  const what = inv.description ?? inv.subscription?.plan.name;
+  return (
+    <Modal
+      open
+      onClose={busy ? () => undefined : onClose}
+      title={`Retry ${formatMoney(owed(inv))} payment`}
+      description={`Charges ${label} now for invoice #${inv.number}${what ? ` (${what})` : ""}.`}
+      footer={<Footer onClose={onClose} busy={busy} label={`Charge ${label}`} disabled={!card} onSubmit={onSubmit} />}
+    >
+      <div className="space-y-2 text-apple-sm text-apple-text-secondary">
+        {declinedOnIt && (
+          <p className="rounded-apple-sm bg-apple-red/5 px-3 py-2 text-apple-red">
+            This is the card that was declined last time{last?.failureReason ?? inv.lastFailureReason ? `: ${last?.failureReason ?? inv.lastFailureReason}` : ""}.
+          </p>
+        )}
+        <p>If it goes through, the invoice is marked paid and door access comes back on, as long as nothing else is owed.</p>
+        <p>If it is declined, the member gets the failed-payment text and email again, and it counts as one of the automatic retries.</p>
+        <p>
+          To charge a different card, make it the default under Cards on file first, or{" "}
+          <Link href={adminRoutes.loc.billing.invoiceDetail(slug, inv.id)} className="text-apple-blue hover:underline">open the invoice</Link>.
+        </p>
       </div>
     </Modal>
   );

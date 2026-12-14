@@ -721,6 +721,11 @@ export async function chargeInvoiceWithDefaultCard(invoiceId: string, actorId?: 
   return runCharge({ invoiceId, paymentMethodId: pm.id, actorId });
 }
 
+/** The card `chargeInvoiceWithDefaultCard` would charge for this member, or null when they have none that can be charged. */
+export async function retryCardForMember(memberId: string): Promise<{ id: string; brand: string | null; last4: string | null } | null> {
+  return getPrisma().paymentMethod.findFirst({ where: { memberId, ...CHARGEABLE_CARD }, orderBy: CHARGEABLE_CARD_ORDER, select: { id: true, brand: true, last4: true } });
+}
+
 /** For each member, the card `chargeInvoiceWithDefaultCard` would charge. Members with no chargeable card are left out. */
 export async function retryCardsForMembers(memberIds: string[]): Promise<Map<string, { brand: string | null; last4: string | null }>> {
   const ids = [...new Set(memberIds)];
