@@ -88,7 +88,7 @@ export default async function RecurringPage({ params, searchParams }: { params: 
     <div className="space-y-6">
       <PageHeader
         title="Recurring"
-        description="Subscriptions and recurring charges. Invoices are generated daily at 09:00 UTC and charged to the default card on file."
+        description="Subscriptions and recurring charges. Invoices are generated daily at 6:00 AM Eastern and charged to the default card on file."
         actions={<RecurringHeaderActions slug={slug} members={members} squareConfigured={squareConfigured} currency={location.currency} />}
       />
       <SquareConnectCallout status={square} slug={slug} />

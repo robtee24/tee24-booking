@@ -50,7 +50,7 @@
     },
     {
       "path": "/api/cron?job=generate-invoices",
-      "schedule": "0 9 * * *"
+      "schedule": "0 10,11 * * *"
     },
     {
       "path": "/api/cron?job=retry-failed-payments",

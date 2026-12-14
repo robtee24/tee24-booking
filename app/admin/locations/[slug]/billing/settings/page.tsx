@@ -36,8 +36,8 @@ export default async function BillingSettingsPage({ params }: { params: Promise<
         <h2 className="text-apple-lg font-semibold text-apple-text">Automated jobs</h2>
         <p className="mt-0.5 text-apple-sm text-apple-text-secondary">Scheduled via Vercel Cron against <code className="rounded bg-apple-fill-secondary px-1 py-0.5 font-mono text-apple-xs">/api/cron</code>.</p>
         <ul className="mt-3 divide-y divide-apple-divider text-apple-sm">
-          <li className="flex items-center justify-between py-2"><span className="text-apple-text">Generate recurring invoices &amp; charge cards</span><span className="font-mono text-apple-xs text-apple-text-tertiary">generate-invoices · daily 09:00 UTC</span></li>
-          <li className="flex items-center justify-between py-2"><span className="text-apple-text">Retry failed payments (dunning)</span><span className="font-mono text-apple-xs text-apple-text-tertiary">retry-failed-payments · hourly</span></li>
+          <li className="flex items-center justify-between py-2"><span className="text-apple-text">Generate recurring invoices &amp; charge cards</span><span className="font-mono text-apple-xs text-apple-text-tertiary">generate-invoices · daily 6:00 AM Eastern</span></li>
+          <li className="flex items-center justify-between py-2"><span className="text-apple-text">Retry failed payments (dunning)</span><span className="font-mono text-apple-xs text-apple-text-tertiary">retry-failed-payments · hourly, from 6:00 AM</span></li>
           <li className="flex items-center justify-between py-2"><span className="text-apple-text">Upcoming payment &amp; card-expiry reminders</span><span className="font-mono text-apple-xs text-apple-text-tertiary">upcoming-payment-reminders · daily 09:30 UTC</span></li>
         </ul>
       </section>

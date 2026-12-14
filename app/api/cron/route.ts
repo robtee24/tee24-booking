@@ -18,8 +18,10 @@
  *                                  extra-visit charges again (covers check-ins that don't come from Kisi);
  *                                  also opens the door for day passes bought ahead whose day has started
  *  - sync-kisi-doors             : refresh door status/placement from Kisi
- *  - generate-invoices           : daily 09:00 UTC — recurring invoices + auto-charge default cards
- *  - retry-failed-payments       : hourly — dunning retries, late fees, mark overdue
+ *  - generate-invoices           : daily at 6:00 AM Eastern — recurring invoices + auto-charge default cards.
+ *                                  The cron fires at 10:00 and 11:00 UTC; only the one that is 6 o'clock
+ *                                  at the club does anything (lib/billing-clock.ts)
+ *  - retry-failed-payments       : hourly — dunning retries (never before the billing hour), late fees, mark overdue
  *  - upcoming-payment-reminders  : daily — payment.upcoming (3 days ahead) + card expiry notices
  *  - league-deadlines            : every 15 min — reveal + finalize league weeks whose Sunday deadline passed,
  *                                  then send "week open" / "results in" texts that haven't gone out
@@ -39,6 +41,7 @@ import { buildMonthlyPayoutBatch } from "@/services/referral.service";
 import { reconcileAllMemberAccess } from "@/services/reconciliation.service";
 import { syncDoorsFromKisi, syncKisiUnlockEvents } from "@/services/door.service";
 import { isMigrationFrozen, MIGRATION_FREEZE_SKIP } from "@/lib/migration-freeze";
+import { BILLING_TIME_LABEL, isBillingHour } from "@/lib/billing-clock";
 import { runLeagueDeadlines } from "@/services/league.service";
 import { runLeagueNotifications } from "@/services/league-notify.service";
 import { checkSwinglabHealth, runSwingRetention } from "@/services/mobile-swing.service";
@@ -131,6 +134,8 @@ async function run(req: NextRequest) {
       }
       case "generate-invoices": {
         if (isMigrationFrozen()) return NextResponse.json({ ok: true, skipped: MIGRATION_FREEZE_SKIP });
+        // Fired at two UTC hours so that one of them is the billing hour whatever the season.
+        if (!isBillingHour(new Date())) return NextResponse.json({ ok: true, skipped: `Billing runs at ${BILLING_TIME_LABEL}` });
         const lapsed = await expireLapsedOneOffSubscriptions();
         const r = await generateDueInvoices();
         return NextResponse.json({ ok: true, ...r, lapsedOneOff: lapsed.expired });

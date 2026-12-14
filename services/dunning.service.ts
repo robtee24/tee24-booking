@@ -9,13 +9,14 @@
  *   PAST_DUE the day after their due date and also emit `payment.overdue`.
  *
  * Cron jobs:
- *   retry-failed-payments        hourly
+ *   retry-failed-payments        hourly (cards are not retried between midnight and the billing hour)
  *   upcoming-payment-reminders   daily  (payment.upcoming 3 days ahead, card.expiring / card.expired)
  */
 import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
 import { emitMemberEvent } from "@/lib/events";
 import { isSquareConfigured } from "@/lib/square";
+import { beforeBillingHour } from "@/lib/billing-clock";
 import {
   addInvoiceLine,
   chargeInvoiceWithDefaultCard,
@@ -118,6 +119,9 @@ export async function retryFailedPayments(now = new Date()): Promise<DunningResu
     take: 200,
   });
   for (const inv of due) {
+    // A retry falls due at the time of day the payment first failed. If that is the middle of
+    // the night, it waits for the billing hour: nobody is charged or texted while they sleep.
+    if (beforeBillingHour(now, inv.location.timezone)) continue;
     if (!(await hasDefaultCard(inv.memberId))) {
       await finalizeOverdueInvoice(inv.id, { reason: inv.lastFailureReason ?? "No card on file" });
       result.finalized++;

@@ -2,7 +2,7 @@
  * Recurring billing — turns ACTIVE subscriptions into invoices on their
  * `nextInvoiceDate` and attempts to collect with the member's default card.
  *
- * Runs from the `generate-invoices` cron (daily 09:00 UTC) and can be invoked
+ * Runs from the `generate-invoices` cron (daily at 6:00 AM Eastern) and can be invoked
  * for a single subscription (e.g. right after creating an ad-hoc recurring charge).
  *
  * Idempotency: at most one invoice per (subscription, scheduledFor) — we

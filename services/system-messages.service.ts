@@ -12,6 +12,7 @@
  */
 import { getPrisma } from "@/lib/db";
 import { bookingUrl } from "@/lib/public-url";
+import { timeOfDayPhrase } from "@/lib/billing-clock";
 import { appBaseUrl, deliverEmail, deliverMemberMessage, deliverSms, memberHasPush, type DeliverResult } from "@/lib/notify";
 import {
   NON_MEMBER_FACING_EVENTS,
@@ -126,7 +127,7 @@ export type MemberForVars = {
   location?: { name: string; slug: string; timezone?: string } | null;
 };
 
-export function buildMemberVars(member: MemberForVars, extra?: Record<string, unknown>): Record<string, string> {
+export function buildMemberVars(member: MemberForVars, extra?: Record<string, unknown>, now = new Date()): Record<string, string> {
   const base = appBaseUrl();
   const vars: Record<string, string> = {
     first_name: member.firstName ?? "",
@@ -150,6 +151,8 @@ export function buildMemberVars(member: MemberForVars, extra?: Record<string, un
     change_summary: "",
     freeze_start: "",
     reason: "",
+    // Messages go out as things happen, so "now" at the member's club is when it happened.
+    time_of_day: timeOfDayPhrase(now, member.location?.timezone),
     // camelCase aliases for legacy {{firstName}} templates
     firstName: member.firstName ?? "",
     lastName: member.lastName ?? "",
