@@ -703,17 +703,37 @@ export class InteractiveChargeDeclined extends Error {
   }
 }
 
+/**
+ * The card an automatic charge or a "retry" uses: one Square can charge, the default
+ * first, then the newest. One rule, shared by the charge and by the screens that say
+ * which card a retry will use, so the two cannot disagree.
+ */
+const CHARGEABLE_CARD = { status: { not: "EXPIRED" }, squareCardId: { not: null } } satisfies Prisma.PaymentMethodWhereInput;
+const CHARGEABLE_CARD_ORDER = [{ isDefault: "desc" }, { createdAt: "desc" }] satisfies Prisma.PaymentMethodOrderByWithRelationInput[];
+
 /** Charge the member's default card (used by cron + "retry" actions). */
 export async function chargeInvoiceWithDefaultCard(invoiceId: string, actorId?: string) {
   const prisma = getPrisma();
   const inv = await prisma.invoice.findUnique({ where: { id: invoiceId }, select: { memberId: true } });
   if (!inv) throw new Error("Invoice not found");
-  const pm = await prisma.paymentMethod.findFirst({
-    where: { memberId: inv.memberId, status: { not: "EXPIRED" }, squareCardId: { not: null } },
-    orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
-  });
+  const pm = await prisma.paymentMethod.findFirst({ where: { memberId: inv.memberId, ...CHARGEABLE_CARD }, orderBy: CHARGEABLE_CARD_ORDER });
   if (!pm) throw new Error("No card on file");
   return runCharge({ invoiceId, paymentMethodId: pm.id, actorId });
+}
+
+/** For each member, the card `chargeInvoiceWithDefaultCard` would charge. Members with no chargeable card are left out. */
+export async function retryCardsForMembers(memberIds: string[]): Promise<Map<string, { brand: string | null; last4: string | null }>> {
+  const ids = [...new Set(memberIds)];
+  const out = new Map<string, { brand: string | null; last4: string | null }>();
+  if (ids.length === 0) return out;
+  const cards = await getPrisma().paymentMethod.findMany({
+    where: { memberId: { in: ids }, ...CHARGEABLE_CARD },
+    orderBy: CHARGEABLE_CARD_ORDER,
+    select: { memberId: true, brand: true, last4: true },
+  });
+  // Sorted best first, so the first card seen for a member is the one that gets charged.
+  for (const c of cards) if (!out.has(c.memberId)) out.set(c.memberId, { brand: c.brand, last4: c.last4 });
+  return out;
 }
 
 /**

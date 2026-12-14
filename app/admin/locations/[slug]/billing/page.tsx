@@ -4,7 +4,7 @@ import { Card, CardHeader, PageHeader, Money, StatusBadge } from "@/components/u
 import { AreaChart, DonutChart, KpiCard } from "@/components/ui/charts";
 import { billingRevenueByMonth } from "@/lib/chart-data";
 import { adminRoutes } from "@/lib/admin/routes";
-import { OVERDUE_STATUSES, queryInvoices } from "@/services/billing.service";
+import { OVERDUE_STATUSES, queryInvoices, retryCardsForMembers } from "@/services/billing.service";
 import { InvoiceTable } from "@/components/admin/billing/InvoiceTable";
 import { toInvoiceTableRow } from "@/components/admin/billing/invoice-row";
 import { SquareConnectCallout } from "@/components/admin/billing/SquareConnectCallout";
@@ -55,6 +55,8 @@ export default async function BillingOverviewPage({ params }: { params: Promise<
     // Renewals still to come this month. They have no invoice until they are billed.
     listUpcomingRenewals({ locationId: location.id, timeZone: location.timezone, taxRateBps: location.taxRateBps, now }),
   ]);
+  // The card each overdue payment would be retried on, for the Retry button.
+  const retryCards = await retryCardsForMembers(overdueRows.map((r) => r.memberId));
 
   const paidNet = (paidMtd._sum.totalCents ?? 0) - (paidMtd._sum.refundedCents ?? 0);
   const overdueCents = (overdueAgg._sum.totalCents ?? 0) - (overdueAgg._sum.refundedCents ?? 0);
@@ -112,13 +114,13 @@ export default async function BillingOverviewPage({ params }: { params: Promise<
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-apple-lg font-semibold text-apple-text">Overdue invoices</h2>
-            <p className="text-apple-sm text-apple-text-secondary">Failed and past-due payments with the latest decline reason. Select rows to retry, mark paid, or write off.</p>
+            <p className="text-apple-sm text-apple-text-secondary">Failed and past-due payments with the latest decline reason. Retry one from its row, or select several to retry, mark paid, or write off.</p>
           </div>
           <Link href={`${adminRoutes.loc.billing.payments(slug)}?tab=OVERDUE`} className="text-apple-sm text-apple-blue hover:underline">View all →</Link>
         </div>
         <InvoiceTable
           slug={slug}
-          rows={overdueRows.map((r) => toInvoiceTableRow(r))}
+          rows={overdueRows.map((r) => toInvoiceTableRow(r, { retryCards }))}
           currency={location.currency}
           squareConfigured={square.configured}
           showDeclineReason

@@ -1,9 +1,9 @@
 import { Suspense } from "react";
 import { getPrisma } from "@/lib/db";
 import { PageHeader } from "@/components/ui";
-import { countInvoices, countInvoicesByTab, parseInvoiceSearch, queryInvoices, type InvoiceTab } from "@/services/billing.service";
+import { countInvoices, countInvoicesByTab, parseInvoiceSearch, queryInvoices, retryCardsForMembers, type InvoiceTab } from "@/services/billing.service";
 import { InvoiceTable } from "@/components/admin/billing/InvoiceTable";
-import { toInvoiceTableRow } from "@/components/admin/billing/invoice-row";
+import { RETRY_STATUSES, toInvoiceTableRow } from "@/components/admin/billing/invoice-row";
 import { InvoiceFilters } from "@/components/admin/billing/InvoiceFilters";
 import { QueryTabs } from "@/components/admin/billing/QueryTabs";
 import { InvoicePager } from "@/components/admin/billing/InvoicePager";
@@ -71,6 +71,8 @@ export default async function PaymentsPage({
   ]);
 
   const total = tab === "ALL" ? matching : Object.values(counts).reduce((s, n) => s + n, 0);
+  // The card each overdue payment would be retried on, for the Retry button.
+  const retryCards = await retryCardsForMembers(rows.filter((r) => RETRY_STATUSES.includes(r.status)).map((r) => r.memberId));
   const square = await squareStatusPayload(location.id);
   // Which card to show in the Card column when the list was searched by card.
   const searchedLast4 = base.last4?.trim() || parseInvoiceSearch(base.q).last4;
@@ -81,7 +83,7 @@ export default async function PaymentsPage({
     <div className="space-y-6">
       <PageHeader
         title="Payments"
-        description="Every transaction: paid, scheduled, overdue, refunded. Click a row to open it, refund it, or take payment."
+        description="Every transaction: paid, scheduled, overdue, refunded. Click a row to open it, refund it, or take payment. Overdue payments have a Retry button."
         actions={<NewInvoiceButton slug={slug} members={members} taxRateBps={location.taxRateBps} currency={location.currency} />}
       />
       <SquareConnectCallout status={square} slug={slug} />
@@ -97,7 +99,7 @@ export default async function PaymentsPage({
 
       <InvoiceTable
         slug={slug}
-        rows={rows.map((r) => toInvoiceTableRow(r, { last4: searchedLast4 }))}
+        rows={rows.map((r) => toInvoiceTableRow(r, { last4: searchedLast4, retryCards }))}
         currency={location.currency}
         squareConfigured={square.configured}
         showDeclineReason={tab === "OVERDUE" || tab === "ALL"}

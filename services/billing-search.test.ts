@@ -107,4 +107,31 @@ describe("toInvoiceTableRow", () => {
   it("shows no card when there is none", () => {
     expect(toInvoiceTableRow({ ...base, member: { ...member, paymentMethods: [] }, charges: [] })).toMatchObject({ card: null, cardOnFile: false });
   });
+
+  describe("the card a retry would charge", () => {
+    const overdue = { ...base, status: "PAST_DUE", paidAt: null, lastFailureReason: "PAN_FAILURE" };
+    const retryCards = new Map([["m_1", { brand: "VISA", last4: "4242" }]]);
+    const declinedOn = (card: { brand: string; last4: string }) => [{ squarePaymentId: null, status: "FAILED", paymentMethod: card }];
+
+    it("is named on an overdue invoice, and is not the declined card when the default has since changed", () => {
+      const row = toInvoiceTableRow({ ...overdue, member, charges: declinedOn(mc) }, { retryCards });
+      // The Card column still shows the card that was declined; the retry goes to the default.
+      expect(row).toMatchObject({ card: "MASTERCARD •••• 5454", retryCard: "VISA •••• 4242", retryCardDeclined: false });
+    });
+
+    it("is flagged when it is the same card that was just declined", () => {
+      expect(toInvoiceTableRow({ ...overdue, member, charges: declinedOn(visa) }, { retryCards })).toMatchObject({ retryCard: "VISA •••• 4242", retryCardDeclined: true });
+      // Same last four on a different brand is a different card.
+      expect(toInvoiceTableRow({ ...overdue, member, charges: declinedOn({ brand: "MASTERCARD", last4: "4242" }) }, { retryCards }).retryCardDeclined).toBe(false);
+    });
+
+    it("is missing when the member has no card that can be charged", () => {
+      expect(toInvoiceTableRow({ ...overdue, member, charges: [] }, { retryCards: new Map() })).toMatchObject({ card: "VISA •••• 4242", retryCard: null, retryCardDeclined: false });
+      expect(toInvoiceTableRow({ ...overdue, status: "FAILED", member, charges: [] })).toMatchObject({ retryCard: null });
+    });
+
+    it("is not offered on an invoice that is not overdue", () => {
+      for (const status of ["PAID", "SCHEDULED", "REFUNDED", "CANCELLED"]) expect(toInvoiceTableRow({ ...base, status, member, charges: [] }, { retryCards }).retryCard).toBeNull();
+    });
+  });
 });

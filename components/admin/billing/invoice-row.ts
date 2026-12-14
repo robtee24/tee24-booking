@@ -19,7 +19,15 @@ export type InvoiceTableRow = {
   /** True when `card` is the member's card on file rather than the card recorded on the payment. */
   cardOnFile: boolean;
   squarePaymentId: string | null;
+  /** Overdue invoices only: the card a retry would charge ("VISA •••• 4242"), or null when the member has no card that can be charged. */
+  retryCard: string | null;
+  /** The last attempt on this invoice was declined on that same card. */
+  retryCardDeclined: boolean;
 };
+
+/** Invoices whose payment failed or is past due: the ones a retry applies to. */
+export const RETRY_STATUSES = ["PAST_DUE", "FAILED"];
+type Card = { brand: string | null; last4: string | null };
 
 type CardOnFile = { brand: string | null; last4: string | null; isDefault: boolean; status: string };
 
@@ -48,9 +56,13 @@ export function toInvoiceTableRow(
     lastFailureReason: string | null;
     member: { id: string; firstName: string; lastName: string; email: string; phone?: string | null; status: string; paymentMethods?: CardOnFile[] };
     subscription: { plan: { name: string } } | null;
-    charges: Array<{ squarePaymentId: string | null; paymentMethod: { brand: string | null; last4: string | null } | null }>;
+    charges: Array<{ squarePaymentId: string | null; status?: string; paymentMethod: { brand: string | null; last4: string | null } | null }>;
   },
-  opts: { last4?: string | null } = {},
+  opts: {
+    last4?: string | null;
+    /** By member id, the card a retry would charge (see `retryCardsForMembers`). */
+    retryCards?: Map<string, Card>;
+  } = {},
 ): InvoiceTableRow {
   const c = r.charges[0];
   const paidWith = c?.paymentMethod?.last4 ? c.paymentMethod : null;
@@ -58,6 +70,7 @@ export function toInvoiceTableRow(
   // The card the list was searched by, when it isn't the one that paid this invoice.
   const searched = opts.last4 && paidWith?.last4 !== opts.last4 ? onFile.find((p) => p.last4 === opts.last4) : undefined;
   const shown = searched ?? paidWith ?? onFile.find((p) => p.isDefault && p.last4) ?? onFile.find((p) => p.last4) ?? null;
+  const retry = RETRY_STATUSES.includes(r.status) ? opts.retryCards?.get(r.member.id) ?? null : null;
   return {
     id: r.id,
     number: r.number,
@@ -75,5 +88,7 @@ export function toInvoiceTableRow(
     card: shown ? cardLabel(shown) : null,
     cardOnFile: Boolean(shown) && shown !== paidWith,
     squarePaymentId: c?.squarePaymentId ?? null,
+    retryCard: retry ? cardLabel(retry) : null,
+    retryCardDeclined: Boolean(retry && c?.status === "FAILED" && paidWith && paidWith.last4 === retry.last4 && paidWith.brand === retry.brand),
   };
 }
