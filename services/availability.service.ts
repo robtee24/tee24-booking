@@ -14,7 +14,7 @@ import type {
   TimeSlot,
   StartTimes,
 } from "@/types/availability";
-import { eligibleBaysInOrder } from "@/lib/bay-rules";
+import { eligibleBaysInOrder, isSameDayAtClub } from "@/lib/bay-rules";
 import { bookingDurationOptions, emptyStartTimes } from "@/lib/booking-rules";
 
 const STEP_MINUTES = 30;
@@ -72,6 +72,8 @@ export async function getAvailableBaysAtExactWindow(
     kind: "SINGLE" | "GROUP";
     hand?: "RH" | "LH";
     ignoreBookingId?: string;
+    /** The moment the booking is being made (decides "same day"). Defaults to now. */
+    now?: Date;
   }
 ): Promise<AvailableBaysResult> {
   const { locationSlug, startUTC, endUTC, kind, hand, ignoreBookingId } = req;
@@ -117,7 +119,9 @@ export async function getAvailableBaysAtExactWindow(
     }),
   ]);
 
-  const eligibleBayNumbers = getEligibleBayNumbers(bays, kind, hand);
+  // A reservation for today at the club opens the group bays to singles (lib/bay-rules).
+  const sameDay = isSameDayAtClub(startUTC, req.now ?? new Date(), tz);
+  const eligibleBayNumbers = getEligibleBayNumbers(bays, kind, hand, sameDay);
   if (eligibleBayNumbers.length === 0) return { availableCount: 0, freeBayNumbers: [] };
 
   const busyByBay = new Map<number, { start: Date; end: Date }[]>();
@@ -144,7 +148,9 @@ export async function getAvailableBaysAtExactWindow(
 // Main availability for a full day
 // ─────────────────────────────────────────────────────────────────────────────
 export async function getAvailability(
-  req: AvailabilityRequest
+  req: AvailabilityRequest,
+  /** The moment the times are being looked at (decides "same day"). */
+  now: Date = new Date(),
 ): Promise<AvailabilityResult> {
   const {
     locationSlug,
@@ -214,7 +220,9 @@ export async function getAvailability(
     }),
   ]);
 
-  const eligibleBayNumbers = getEligibleBayNumbers(bays, kind, hand);
+  // Looking at today's times at the club: group bays are open to singles (lib/bay-rules).
+  const sameDay = dateStr === formatInTimeZone(now, tz, "yyyy-MM-dd");
+  const eligibleBayNumbers = getEligibleBayNumbers(bays, kind, hand, sameDay);
   if (eligibleBayNumbers.length === 0) {
     return {
       startTimes: emptyStartTimes(durations),
@@ -304,6 +312,7 @@ export async function getAvailability(
     ...(includeSlots && slots ? { slots } : {}),
     ...(includeFreeBays && freeBaysBySlot ? { freeBaysBySlot, bays: [...bays].sort((a, b) => a.number - b.number) } : {}),
     ...(groupFullTimes ? { groupFullTimes } : {}),
+    sameDay,
   };
 }
 
@@ -314,9 +323,10 @@ export async function getAvailability(
 export function getEligibleBayNumbers(
   bays: { number: number; kind: string; handedness: string | null }[],
   kind: "SINGLE" | "GROUP",
-  handedness?: "RH" | "LH"
+  handedness?: "RH" | "LH",
+  sameDay = false,
 ): number[] {
-  return eligibleBaysInOrder(bays, kind, handedness);
+  return eligibleBaysInOrder(bays, kind, handedness, { sameDay });
 }
 
 function buildOperatingWindows(localMidnightUTC: Date, location: any, tz: string): { start: Date; end: Date }[] {

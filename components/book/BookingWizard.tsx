@@ -13,7 +13,7 @@ import { SignupClient, type SignupBooking, type SignupFormProps } from "@/app/si
 import type { SquarePublicConfig } from "@/lib/square";
 import type { AvailabilityResult, GroupFullTime } from "@/types/availability";
 import type { WebBookingIdentity, WebBookingQuote, WebBookingResult } from "@/services/web-booking.service";
-import { SINGLE_BAY_NOTE, bayKindLabel, groupBaysFullMessage } from "@/lib/bay-rules";
+import { GROUP_BAY_LATER_NOTE, SAME_DAY_GROUP_BAY_NOTE, SINGLE_BAY_NOTE, bayKindLabel, groupBaysFullMessage } from "@/lib/bay-rules";
 import { addMinutes, bookingDays, bookingWindow, hhmmInTz, hhmmLabel, minutesLabel, money, ymdInTz, ymdLabel } from "@/lib/booking-time";
 import { Counter, Notice, Section, Segmented, StepDots, cx } from "./parts";
 
@@ -232,6 +232,18 @@ export function BookingWizard({ location, signup, square, staging = false }: Boo
   const loadingTimes = timesReady && !current;
   const timesError = current?.error ?? null;
 
+  const bayInfo = (n: number | null) => availability?.bays?.find((b) => b.number === n) ?? null;
+  const isGroupBay = (n: number | null) => bayInfo(n)?.kind === "GROUP";
+  const bayLabel = (n: number | null) => {
+    const info = bayInfo(n);
+    return info ? bayKindLabel(info) : "";
+  };
+  // A single booking for today may use a group bay (lib/bay-rules). The server says which day counts as today.
+  const sameDay = availability?.sameDay ?? date === today;
+  const solo = people === 1;
+  const clubHasGroupBays = !!availability?.bays?.some((b) => b.kind === "GROUP");
+  const freeBaysAt = (t: string): number[] => availability?.freeBaysByTime?.[String(duration)]?.[t] ?? [];
+
   const nowHm = hhmmInTz(new Date(now), tz);
   const upcoming = React.useCallback((t: string) => date !== today || t > nowHm, [date, today, nowHm]);
   const openTimes = React.useMemo(() => (availability?.startTimes[duration] ?? []).filter(upcoming), [availability, duration, upcoming]);
@@ -239,10 +251,12 @@ export function BookingWizard({ location, signup, square, staging = false }: Boo
     () => (kind === "GROUP" ? (availability?.groupFullTimes?.[duration] ?? []).filter((t) => upcoming(t.time) && !openTimes.includes(t.time)) : []),
     [availability, duration, kind, upcoming, openTimes],
   );
-  const grid = React.useMemo(
-    () => [...openTimes.map((t) => ({ time: t, full: null as GroupFullTime | null })), ...fullTimes.map((f) => ({ time: f.time, full: f }))].sort((a, b) => a.time.localeCompare(b.time)),
-    [openTimes, fullTimes],
-  );
+  // `groupBay`: a single who picks this time is put in a group bay, because no single bay for their hand is open then.
+  const grid = [
+    ...openTimes.map((t) => ({ time: t, full: null as GroupFullTime | null, groupBay: kind === "SINGLE" && isGroupBay(freeBaysAt(t)[0] ?? null) })),
+    ...fullTimes.map((f) => ({ time: f.time, full: f as GroupFullTime | null, groupBay: false })),
+  ].sort((a, b) => a.time.localeCompare(b.time));
+  const anyGroupBayTimes = grid.some((g) => g.groupBay);
   const fullNotice = fullTimes.find((f) => f.time === fullNoticeTime) ?? null;
 
   // A pick only counts for the list it was made from, and only while that time is still open.
@@ -263,14 +277,12 @@ export function BookingWizard({ location, signup, square, staging = false }: Boo
 
   const window_ = time ? bookingWindow(date, time, duration) : null;
   const startUtc = time ? fromZonedTime(`${date}T${time}:00`, tz) : null;
-  const freeBays = (time && availability?.freeBaysByTime?.[String(duration)]?.[time]) || [];
+  const freeBays = time ? freeBaysAt(time) : [];
   const bay = pickedBay != null && freeBays.includes(pickedBay) ? pickedBay : freeBays[0] ?? null;
-  const bayInfo = (n: number | null) => availability?.bays?.find((b) => b.number === n) ?? null;
-  const bayLabel = (n: number | null) => {
-    const info = bayInfo(n);
-    return info ? bayKindLabel(info) : "";
-  };
-  const leftyInGroupBay = kind === "SINGLE" && bayHand === "LH" && bayInfo(bay)?.kind === "GROUP";
+  /** In a group bay without asking for one: no single bay for their hand is open at this time. */
+  const putInGroupBay = kind === "SINGLE" && isGroupBay(bay) && pickedBay !== bay;
+  /** In a single bay, with a group bay open at the same time that they could take instead. */
+  const openGroupBay = kind === "SINGLE" && !isGroupBay(bay) ? freeBays.find(isGroupBay) ?? null : null;
 
   const passCovers = !!identity?.pass && !!startUtc && startUtc.getTime() >= new Date(identity.pass.validFrom).getTime() && startUtc.getTime() <= new Date(identity.pass.validThrough).getTime();
   const guestTierTotal = (n: number) => (pass?.guestTiersCents ?? []).slice(0, n).reduce((s, c) => s + c, 0);
@@ -604,7 +616,21 @@ export function BookingWizard({ location, signup, square, staging = false }: Boo
                     {singleMode ? "Show group bay times" : "Show single bay times"}
                   </button>
                 )}
+                {solo && sameDay && clubHasGroupBays && (
+                  <span className="rounded-full bg-brand-600 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-white">+ Group bays today</span>
+                )}
               </div>
+
+              {solo && clubHasGroupBays && (sameDay ? (
+                <p className="mt-2 text-apple-xs text-apple-text-secondary">
+                  <span className="font-semibold text-brand-800">{SAME_DAY_GROUP_BAY_NOTE}</span>{" "}
+                  {anyGroupBayTimes
+                    ? <>You get a single bay when one is free. Times marked <span className="font-semibold text-brand-800">Group bay</span> are in a group bay, because the single bays are taken then.</>
+                    : "You get a single bay when one is free, and you can switch to a group bay once you pick a time."}
+                </p>
+              ) : bayHand !== "LH" ? (
+                <p className="mt-2 text-apple-xs text-apple-text-tertiary">{GROUP_BAY_LATER_NOTE}</p>
+              ) : null)}
 
               {kind === "SINGLE" && people >= 2 && (
                 <div className="mt-3 rounded-xl border border-sky-200 bg-white p-3">
@@ -637,7 +663,7 @@ export function BookingWizard({ location, signup, square, staging = false }: Boo
                   <div key={part.label} className="mt-4 first:mt-3">
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-apple-text-tertiary">{part.label}</p>
                   <div className="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4">
-                    {times.map(({ time: t, full }) => {
+                    {times.map(({ time: t, full, groupBay }) => {
                       const active = t === time;
                       if (full) {
                         const open = fullNotice?.time === t;
@@ -649,12 +675,15 @@ export function BookingWizard({ location, signup, square, staging = false }: Boo
                           </button>
                         );
                       }
+                      // Green is a group bay and blue a single bay, as in the banner above; the caption says so in words.
+                      const green = kind === "GROUP" || groupBay;
                       return (
-                        <button key={t} type="button" onClick={() => pickTime(t)}
-                          className={cx("rounded-xl border py-3 text-apple-sm font-semibold transition-colors", kind === "GROUP"
+                        <button key={t} type="button" onClick={() => pickTime(t)} aria-pressed={active} aria-label={groupBay ? `${hhmmLabel(t)}, in a group bay` : undefined}
+                          className={cx("rounded-xl border text-apple-sm font-semibold transition-colors", groupBay ? "py-2" : "py-3", green
                             ? active ? "border-brand-600 bg-brand-600 text-white" : "border-brand-200 bg-brand-50 text-brand-800 hover:border-brand-400"
                             : active ? "border-sky-600 bg-sky-600 text-white" : "border-sky-200 bg-sky-50 text-sky-800 hover:border-sky-400")}>
-                          {hhmmLabel(t)}
+                          <span className="block">{hhmmLabel(t)}</span>
+                          {groupBay && <span className={cx("block text-[10px] font-medium uppercase tracking-wide", active ? "text-white/85" : "text-brand-700")}>Group bay</span>}
                         </button>
                       );
                     })}
@@ -684,11 +713,25 @@ export function BookingWizard({ location, signup, square, staging = false }: Boo
                     </button>
                   )}
                 </div>
-                {leftyInGroupBay && <p className="mt-2 text-apple-xs text-apple-text-secondary">The left-handed single bay is taken at this time, so you have a group bay.</p>}
+                {putInGroupBay && (
+                  <p className="mt-2 text-apple-xs text-apple-text-secondary">
+                    No {bayHand === "LH" ? "left" : "right"}-handed single bay is open at this time, so you have a group bay{solo && sameDay && bayHand !== "LH" ? ". Group bays are open to single players on the day" : ""}.
+                  </p>
+                )}
+                {openGroupBay != null && !showBays && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-apple-border bg-white px-4 py-2.5">
+                    <p className="text-apple-sm text-apple-text">
+                      {solo && sameDay ? "Prefer a group bay? One is open at this time." : "A group bay is open at this time too."}
+                    </p>
+                    <button type="button" className="text-apple-sm font-semibold text-brand-700 underline underline-offset-2 hover:text-brand-800" onClick={() => pickBay(openGroupBay)}>
+                      Switch to Bay {openGroupBay}
+                    </button>
+                  </div>
+                )}
                 {freeBays.length === 1 && <p className="mt-2 text-apple-xs text-apple-text-tertiary">This is the only bay open for your party at this time.</p>}
                 {showBays && (
                   <div className="mt-3">
-                    <p className="text-apple-xs text-apple-text-secondary">Open for your party at {hhmmLabel(time)}:</p>
+                    <p className="text-apple-xs text-apple-text-secondary">Open for {solo ? "you" : "your party"} at {hhmmLabel(time)}:</p>
                     <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
                       {freeBays.map((n) => (
                         <button key={n} type="button" onClick={() => pickBay(n)}

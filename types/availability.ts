@@ -31,6 +31,8 @@ export type AvailabilityResult = {
    * single bay open (and for which hand), so the screen can say so.
    */
   groupFullTimes?: Record<number, GroupFullTime[]>;
+  /** The day asked about is today at the club, so group bays are open to singles (lib/bay-rules). */
+  sameDay?: boolean;
 };
 
 export type AvailabilityRequest = {
