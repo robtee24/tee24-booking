@@ -25,6 +25,13 @@
  *    prorated charge once; "ongoing" discounts become standing discounts on
  *    the new price, which lowers every renewal and the prorated charge too.
  *    See lib/switch-discounts.ts.
+ *  - A team member can also choose when the switch starts (lib/switch-start.ts):
+ *    today whichever way the price goes, or backdated into the period the member
+ *    is in, so they pay the difference from that day (the whole period's
+ *    difference when it is backdated to the day the period began). A switch to
+ *    a lower price that starts now charges nothing and refunds nothing: what
+ *    the member has paid above the new price is shown so it can be refunded
+ *    by hand if that is wanted.
  */
 import type { Discount, MembershipPlan, MembershipSubscription } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
@@ -36,6 +43,7 @@ import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
 import { addPeriods, guestCentsFor, guestTotalsCents, maxGuestsFor, membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
 import { computeDiscountCents, findRecurringDiscountsForMember, redeemDiscountForMember, stackedDiscountCents } from "@/services/discount.service";
 import { splitDiscountCents, switchDiscountLabel, type SwitchDiscountInput, type SwitchDiscountTerms, type SwitchDiscountTiming } from "@/lib/switch-discounts";
+import { backdatedStart, type SwitchStart } from "@/lib/switch-start";
 import { chargeInvoiceWithDefaultCard, createInvoice, writeOffInvoice } from "@/services/billing.service";
 import { computeProrationCents } from "@/services/membership.service";
 import { PortalError } from "@/services/portal.service";
@@ -60,7 +68,19 @@ export type ChangePreview = {
   requestReason: string | null;
   current: { planId: string; planName: string; displayName: string; guestCount: number; netPriceCents: number; billingCadence: string };
   target: { planId: string; planName: string; displayName: string; guestCount: number; netPriceCents: number; billingCadence: string };
+  /** Which way the price goes. Members switching for themselves: an upgrade starts today, a downgrade at the next renewal. */
   kind: "upgrade" | "downgrade" | "none";
+  /** When the change takes effect. A team member can start a downgrade now, or backdate either kind. */
+  starts: "now" | "renewal";
+  /** Set when a team member backdated the switch: the moment it counts from. */
+  backdatedTo: string | null;
+  /**
+   * A lower price starting now (or backdated): what the member has already paid above the new price for
+   * the days from the start of the switch to the end of the period. Nothing is refunded automatically.
+   */
+  overpaidCents: number;
+  /** The paid billing period the member is in (null when they aren't paid through a future date). A switch can be backdated into it. */
+  currentPeriod: { start: string; end: string } | null;
   deltaPerPeriodCents: number;
   /** Upgrade only: the total charged today: the prorated amount (after any discount on the current period) plus sales tax. */
   dueTodayCents: number;
@@ -417,6 +437,8 @@ type ChangeOptions = {
   allowCancelOffer?: boolean;
   /** Discounts added by a team member (admin only). */
   adjustments?: SwitchDiscountInput[];
+  /** When the switch starts, chosen by a team member (admin only). Default: the standing rule. */
+  start?: SwitchStart;
 };
 
 export async function previewChange(
@@ -468,28 +490,48 @@ async function computeChange(
   else if (sub.plan.productType !== "RECURRING") requestReason = "Day passes can't be changed online.";
 
   const period = currentPeriod(sub, now);
+  const location = await prisma.location.findUnique({ where: { id: sub.locationId }, select: { taxRateBps: true, timezone: true } });
+  // When it starts. The standing rule unless a team member chose otherwise: today, or backdated into the current period.
+  const start: SwitchStart = opts.start ?? { when: "auto" };
+  let changeDate = now;
+  let backdatedTo: Date | null = null;
+  if (kind !== "none" && (start.when === "period" || start.when === "date")) {
+    if (!period) throw new PortalError("This membership isn't paid through a current billing period, so there is nothing to backdate into. Choose Today instead.");
+    if (period.start.getTime() > now.getTime()) throw new PortalError("This membership is paid ahead of its current billing period, so the switch can't be backdated. Choose Today instead.");
+    try {
+      changeDate = start.when === "period" ? period.start : backdatedStart(period, start.date, now, location?.timezone || "America/New_York");
+    } catch (e) {
+      throw new PortalError(e instanceof Error ? e.message : "That date can't be used");
+    }
+    if (changeDate.getTime() < now.getTime()) backdatedTo = changeDate;
+  }
+  const starts: ChangePreview["starts"] = kind === "upgrade" || (kind === "downgrade" && start.when !== "auto") ? "now" : "renewal";
+
   let dueTodayCents = 0;
+  let overpaidCents = 0;
   let proration: ChangePreview["proration"] = null;
   let periodDiscount: ChangePreview["periodDiscount"] = null;
-  if (kind === "upgrade" && period) {
-    const r = computeProrationCents({ currentPriceCents: price.currentNetCents, newPriceCents: price.netPriceCents, periodStart: period.start, periodEnd: period.end, changeDate: now });
+  if (kind !== "none" && starts === "now" && period) {
+    const r = computeProrationCents({ currentPriceCents: price.currentNetCents, newPriceCents: price.netPriceCents, periodStart: period.start, periodEnd: period.end, changeDate });
     dueTodayCents = Math.max(0, r.deltaCents);
+    overpaidCents = Math.max(0, -r.deltaCents);
     proration = { remainingDays: r.remainingDays, totalDays: r.totalDays, periodEnd: period.end.toISOString() };
-    // A discount on this period (e.g. half off the first month) applies to the upgrade too.
-    const found = dueTodayCents > 0 ? await currentPeriodDiscount(sub, period, legacyPromo ? [legacyPromo] : discounts).catch(() => null) : null;
+    // A discount on this period (e.g. half off the first month) applies to the difference too, whichever way it goes.
+    const found = dueTodayCents > 0 || overpaidCents > 0 ? await currentPeriodDiscount(sub, period, legacyPromo ? [legacyPromo] : discounts).catch(() => null) : null;
     if (found) {
       const discounted = computeProrationCents({
         currentPriceCents: withPeriodDiscount(price.currentNetCents, found.discounts),
         newPriceCents: withPeriodDiscount(price.netPriceCents, found.discounts),
         periodStart: period.start,
         periodEnd: period.end,
-        changeDate: now,
+        changeDate,
       });
       const due = Math.min(dueTodayCents, Math.max(0, discounted.deltaCents));
       if (due < dueTodayCents) {
         periodDiscount = { label: found.label, savedCents: dueTodayCents - due, fullCents: dueTodayCents };
         dueTodayCents = due;
       }
+      overpaidCents = Math.min(overpaidCents, Math.max(0, -discounted.deltaCents));
     }
   }
   // Discounts a team member added: signup ones come off today's charge, once.
@@ -511,11 +553,10 @@ async function computeChange(
   // Sales tax where the club charges it (Louisville). No card fee is added to an upgrade.
   let taxCents = 0;
   if (dueTodayCents > 0) {
-    const loc = await prisma.location.findUnique({ where: { id: sub.locationId }, select: { taxRateBps: true } });
-    taxCents = upgradeTaxCents(dueTodayCents, loc?.taxRateBps ?? 0);
+    taxCents = upgradeTaxCents(dueTodayCents, location?.taxRateBps ?? 0);
     dueTodayCents += taxCents;
   }
-  const effectiveAt = kind === "upgrade" ? now.toISOString() : kind === "downgrade" ? (sub.nextInvoiceDate ?? sub.paidThroughDate)?.toISOString() ?? null : null;
+  const effectiveAt = kind === "none" ? null : starts === "now" ? changeDate.toISOString() : (sub.nextInvoiceDate ?? sub.paidThroughDate)?.toISOString() ?? null;
   const hasCard = await hasCardOnFile(memberId);
   const pendingPlan = sub.pendingPlanId ? await prisma.membershipPlan.findUnique({ where: { id: sub.pendingPlanId } }) : null;
   const standing = targetDiscounts.length ? targetDiscounts : legacyPromo ? [legacyPromo] : [];
@@ -528,6 +569,10 @@ async function computeChange(
     current: { planId: sub.planId, planName: sub.plan.name, displayName: membershipDisplayName(sub.plan.name, sub.guestCount, sub.plan.productType), guestCount: sub.guestCount, netPriceCents: price.currentNetCents, billingCadence: sub.billingCadence },
     target: { planId: target.id, planName: target.name, displayName: membershipDisplayName(target.name, guestCount, target.productType), guestCount, netPriceCents: price.netPriceCents, billingCadence: target.billingCadence },
     kind,
+    starts,
+    backdatedTo: backdatedTo?.toISOString() ?? null,
+    overpaidCents,
+    currentPeriod: period && period.start.getTime() <= now.getTime() ? { start: period.start.toISOString(), end: period.end.toISOString() } : null,
     deltaPerPeriodCents: delta,
     dueTodayCents,
     taxCents,
@@ -535,7 +580,7 @@ async function computeChange(
     proration,
     effectiveAt,
     hasCard,
-    requiresCard: kind === "upgrade" && dueTodayCents > 0,
+    requiresCard: starts === "now" && dueTodayCents > 0,
     discount: all.length ? { label: all.map((d) => d.label).join(" + "), name: all.map((d) => d.name).join(", ") } : null,
     pendingChange: pendingView(sub, pendingPlan),
     adjustments,
@@ -609,7 +654,9 @@ function emitPlanChangeEvent(opts: {
     opts.applied === "scheduled"
       ? `You keep ${preview.current.displayName} through ${due}. Nothing is charged today.`
       : opts.chargedCents > 0
-        ? `We charged ${fmtMoney(opts.chargedCents)} today for the rest of this period.`
+        ? preview.backdatedTo
+          ? `We charged ${fmtMoney(opts.chargedCents)} today for the change, which counts from ${fmtDateLong(preview.backdatedTo)}.`
+          : `We charged ${fmtMoney(opts.chargedCents)} today for the rest of this period.`
         : "No extra charge today.";
   void emitMemberEvent(opts.applied === "scheduled" ? "membership.downgrade-scheduled" : "membership.plan-changed", {
     memberId: opts.memberId,
@@ -632,11 +679,22 @@ function emitPlanChangeEvent(opts: {
 export async function applyChange(
   memberId: string,
   input: { planId?: string | null; guestCount: number },
-  opts?: { force?: boolean; actorId?: string; /** Discounts added by a team member: only honoured with `force` (the admin). */ adjustments?: SwitchDiscountInput[] },
+  opts?: {
+    force?: boolean;
+    actorId?: string;
+    /** Discounts added by a team member: only honoured with `force` (the admin). */
+    adjustments?: SwitchDiscountInput[];
+    /** When the switch starts: only honoured with `force` (the admin). */
+    start?: SwitchStart;
+  },
 ): Promise<ApplyResult> {
   const prisma = getPrisma();
   const now = new Date();
-  const { preview, extras, price, sub, target } = await computeChange(memberId, input, now, { allowCancelOffer: Boolean(opts?.force), adjustments: opts?.force ? opts.adjustments : undefined });
+  const { preview, extras, price, sub, target } = await computeChange(memberId, input, now, {
+    allowCancelOffer: Boolean(opts?.force),
+    adjustments: opts?.force ? opts.adjustments : undefined,
+    start: opts?.force ? opts.start : undefined,
+  });
   if (preview.mode === "request" && !opts?.force) throw new PortalError(preview.requestReason ?? "This change needs a team member", 409);
   if (preview.kind === "none") throw new PortalError("That's already your current plan");
 
@@ -648,12 +706,14 @@ export async function applyChange(
   const ongoingNote = adj?.ongoing.length ? ` Ongoing discount${adj.ongoing.length === 1 ? "" : "s"} added: ${adj.ongoing.map((d) => `${d.name} (${d.label})`).join(", ")}.` : "";
   const signupNote = adj?.signup.length && adj.signupSavedCents > 0 ? ` Signup discount${adj.signup.length === 1 ? "" : "s"} on today's charge: ${adj.signup.map((d) => `${d.name} (${d.label}, −${fmtMoney(d.savedCents)})`).join(", ")}.` : "";
   const saveDiscounts = (invoiceId: string | null) => saveSwitchDiscounts({ extras, preview, memberId, memberName: name, organizationId: member.organizationId, subscriptionId: sub.id, target, invoiceId, actorId: opts?.actorId ?? null });
+  const record = { via: opts?.force ? "admin" as const : "portal" as const, actorId: opts?.actorId ?? null, backdatedTo: preview.backdatedTo, overpaidCents: preview.overpaidCents };
+  const backdatedNote = preview.backdatedTo ? `, backdated to ${fmtDateLong(preview.backdatedTo)}` : "";
 
-  if (preview.kind === "downgrade") {
+  if (preview.starts === "renewal") {
     const effectiveAt = preview.effectiveAt ? new Date(preview.effectiveAt) : null;
     if (!effectiveAt) {
       // No renewal date on file: apply immediately (nothing to protect).
-      await applySubscriptionChange(sub, target, preview.target.guestCount, price.storedPriceCents, price.guestCents, memberId);
+      await applySubscriptionChange(sub, target, preview.target.guestCount, price.storedPriceCents, price.guestCents, memberId, record);
       await saveDiscounts(null);
       emitPlanChangeEvent({ preview, applied: "now", memberId, locationId: member.locationId, organizationId: member.organizationId, subscriptionId: sub.id, chargedCents: 0, actorAdminId: opts?.actorId ?? null });
       await notifyStaff(member, sub.id, `Plan change · ${name}`, `${name} switched from ${preview.current.displayName} to ${displayName} (${fmtMoney(price.netPriceCents)}/${sub.billingCadence.toLowerCase()})${opts?.force ? "" : " via the clubhouse"}.${ongoingNote}`);
@@ -671,7 +731,7 @@ export async function applyChange(
     return { applied: "scheduled", displayName, effectiveAt: effectiveAt.toISOString() };
   }
 
-  // Upgrade: collect the prorated difference first, then switch.
+  // Starting now (an upgrade, or whatever a team member chose to start today or backdate): collect any difference first, then switch.
   const signupSavedCents = adj?.signupSavedCents ?? 0;
   let invoiceId: string | null = null;
   let charged = 0;
@@ -684,15 +744,15 @@ export async function applyChange(
         locationId: member.locationId,
         memberId,
         // Deliberately not linked to the subscription so paying it doesn't extend paidThroughDate.
-        description: `Upgrade to ${displayName} — prorated for the rest of your current period`,
+        description: preview.backdatedTo ? `Upgrade to ${displayName} — from ${fmtDateLong(preview.backdatedTo)} to the end of your current period` : `Upgrade to ${displayName} — prorated for the rest of your current period`,
         dueDate: now,
         // A discount on the current period (e.g. half off the first month) carries over to the upgrade,
         // and signup discounts a team member added to the switch come off as well.
-        lines: [{ description: `Prorated upgrade: ${preview.current.displayName} → ${displayName} (${preview.proration?.remainingDays ?? 0} of ${preview.proration?.totalDays ?? 0} days)`, unitCents: preview.periodDiscount?.fullCents ?? preview.dueTodayCents - preview.taxCents + signupSavedCents }],
+        lines: [{ description: `${preview.backdatedTo ? `Upgrade from ${fmtDateLong(preview.backdatedTo)}` : "Prorated upgrade"}: ${preview.current.displayName} → ${displayName} (${preview.proration?.remainingDays ?? 0} of ${preview.proration?.totalDays ?? 0} days)`, unitCents: preview.periodDiscount?.fullCents ?? preview.dueTodayCents - preview.taxCents + signupSavedCents }],
         discountCents: (preview.periodDiscount?.savedCents ?? 0) + signupSavedCents || undefined,
         // Sales tax as on every other membership charge at this club; no card fee on an upgrade.
         taxRateBps: upgradeLocation?.taxRateBps ?? 0,
-        adminNotes: `${opts?.force ? "Upgrade applied by a team member." : "Self-service upgrade from the clubhouse portal."}${preview.periodDiscount ? ` This period's discount (${preview.periodDiscount.label}) applied to the upgrade.` : ""}${signupNote}`,
+        adminNotes: `${opts?.force ? "Upgrade applied by a team member." : "Self-service upgrade from the clubhouse portal."}${preview.backdatedTo ? ` Backdated to ${fmtDateLong(preview.backdatedTo)}.` : ""}${preview.periodDiscount ? ` This period's discount (${preview.periodDiscount.label}) applied to the upgrade.` : ""}${signupNote}`,
       },
       undefined,
     );
@@ -707,11 +767,13 @@ export async function applyChange(
     }
   }
 
-  await applySubscriptionChange(sub, target, preview.target.guestCount, price.storedPriceCents, price.guestCents, memberId);
+  await applySubscriptionChange(sub, target, preview.target.guestCount, price.storedPriceCents, price.guestCents, memberId, record);
   await saveDiscounts(charged > 0 ? invoiceId : null);
 
   emitPlanChangeEvent({ preview, applied: "now", memberId, locationId: member.locationId, organizationId: member.organizationId, subscriptionId: sub.id, chargedCents: charged, invoiceId, actorAdminId: opts?.actorId ?? null });
-  await notifyStaff(member, sub.id, `Plan upgrade · ${name}`, `${name} upgraded from ${preview.current.displayName} to ${displayName} (${fmtMoney(price.netPriceCents)}/${sub.billingCadence.toLowerCase()})${opts?.force ? "" : " via the clubhouse"}${charged ? ` and paid ${fmtMoney(charged)} prorated` : ""}.${ongoingNote}${signupNote}`);
+  const up = preview.kind === "upgrade";
+  const overpaidNote = !up && preview.overpaidCents > 0 ? ` Nothing was refunded: they have paid ${fmtMoney(preview.overpaidCents)} above the new price for this period.` : "";
+  await notifyStaff(member, sub.id, `${up ? "Plan upgrade" : "Plan change"} · ${name}`, `${name} ${up ? "upgraded" : "switched"} from ${preview.current.displayName} to ${displayName} (${fmtMoney(price.netPriceCents)}/${sub.billingCadence.toLowerCase()})${opts?.force ? "" : " via the clubhouse"}${up ? "" : ", starting today"}${backdatedNote}${charged ? ` and paid ${fmtMoney(charged)}${preview.backdatedTo ? "" : " prorated"}` : ""}.${overpaidNote}${ongoingNote}${signupNote}`);
   return { applied: "now", displayName, chargedCents: charged, invoiceId };
 }
 
@@ -793,7 +855,16 @@ export async function cancelPendingChange(memberId: string) {
   return { ok: true };
 }
 
-export async function applySubscriptionChange(sub: SubWithPlan, target: MembershipPlan, guestCount: number, priceCents: number, guestCents: number, memberId: string) {
+export async function applySubscriptionChange(
+  sub: SubWithPlan,
+  target: MembershipPlan,
+  guestCount: number,
+  priceCents: number,
+  guestCents: number,
+  memberId: string,
+  /** Who made the change and how, for the audit log. Default: the member, from the clubhouse. */
+  record?: { via: "admin" | "portal"; actorId?: string | null; backdatedTo?: string | null; overpaidCents?: number },
+) {
   const prisma = getPrisma();
   await prisma.membershipSubscription.update({
     where: { id: sub.id },
@@ -813,13 +884,14 @@ export async function applySubscriptionChange(sub: SubWithPlan, target: Membersh
   });
   await prisma.member.update({ where: { id: sub.memberId }, data: { membershipType: membershipDisplayName(target.name, guestCount, target.productType) } }).catch(() => undefined);
   void audit({
-    actorRole: "MEMBER",
+    actorId: record?.actorId ?? undefined,
+    actorRole: record?.via === "admin" ? "ADMIN" : "MEMBER",
     action: "membership.plan-change",
     entityType: "MembershipSubscription",
     entityId: sub.id,
     before: { planId: sub.planId, priceCents: sub.priceCents, guestCount: sub.guestCount },
     after: { planId: target.id, priceCents, guestCount },
-    metadata: { via: "portal", memberId },
+    metadata: { via: record?.via ?? "portal", memberId, ...(record?.backdatedTo ? { backdatedTo: record.backdatedTo } : {}), ...(record?.overpaidCents ? { overpaidCents: record.overpaidCents } : {}) },
   });
   const desired = await computeDesiredAccessState(sub.memberId);
   void applyAccessState(sub.memberId, desired);

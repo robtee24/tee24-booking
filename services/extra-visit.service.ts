@@ -9,6 +9,8 @@
  *  - A visit is a distinct calendar day (facility time) with a check-in, the
  *    same rule the allowance uses. Several unlocks on one day are one visit.
  *  - Only visits made since the member moved onto the plan count.
+ *  - Visits a team member added for a period (VisitGrant) are included visits too,
+ *    so they are used up before anything is billed.
  *  - Each extra day gets one `ExtraVisitCharge` row (unique per subscription +
  *    day, so a day can never be billed twice) and its own invoice, charged to
  *    the card on file straight away. The invoice is not linked to the
@@ -22,7 +24,7 @@ import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
 import { isMigrationFrozen } from "@/lib/migration-freeze";
 import { chargeInvoiceWithDefaultCard, createInvoice } from "@/services/billing.service";
-import { allowancePeriod, daysBeyondAllowance, visitDaysBetween } from "@/services/visit-allowance.service";
+import { addedVisitsFor, allowancePeriod, daysBeyondAllowance, visitDaysBetween } from "@/services/visit-allowance.service";
 
 export type ExtraVisitRunResult = { scanned: number; billed: number; charged: number; unpaid: number; skipped?: string };
 
@@ -79,8 +81,11 @@ export async function chargeExtraVisits(now = new Date()): Promise<ExtraVisitRun
       for (const period of [previous, current]) {
         const from = onPlanSince > period.start ? onPlanSince : period.start;
         const to = period.end < now ? period.end : now;
-        const days = await visitDaysBetween(sub.memberId, from, to, tz);
-        extraDays.push(...daysBeyondAllowance(days, limit));
+        // A visit on a limited membership is a day with a bay sign-in.
+        const days = await visitDaysBetween(sub.memberId, from, to, tz, "bay");
+        // Visits a team member added to that period are included before anything is billed.
+        const added = await addedVisitsFor(sub.id, "period", period.start);
+        extraDays.push(...daysBeyondAllowance(days, limit + added));
       }
       if (!extraDays.length) continue;
 

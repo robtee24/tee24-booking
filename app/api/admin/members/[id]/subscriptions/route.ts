@@ -6,6 +6,7 @@ import { emitMemberEvent } from "@/lib/events";
 import { subscribeMember } from "@/services/membership.service";
 import { updateMember } from "@/services/member.service";
 import { findRecurringDiscountsForMember, stackedDiscountCents } from "@/services/discount.service";
+import { getSubscriptionVisits, type SubscriptionVisits } from "@/services/visit-allowance.service";
 import { apiError, parseDate, readJson, requireMemberApi } from "../../_shared";
 import { guestCentsFor, isRecurringMembership, maxGuestsFor, membershipDisplayName, oneTimeEndDate, promoTagLabel } from "@/lib/membership-pricing";
 
@@ -22,7 +23,7 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
     prisma.membershipPlan.findMany({
       where: { archived: false, OR: [{ organizationId: g.location.organizationId }, { organizationId: null }] },
       orderBy: { name: "asc" },
-      select: { id: true, name: true, priceCents: true, signupFeeCents: true, billingCadence: true, productType: true, category: true, durationDays: true, allowedLocations: true, guestAddonCents: true, maxGuests: true, dayPassGuestPricing: true },
+      select: { id: true, name: true, priceCents: true, signupFeeCents: true, billingCadence: true, productType: true, category: true, durationDays: true, allowedLocations: true, guestAddonCents: true, maxGuests: true, dayPassGuestPricing: true, visitsPerPeriod: true, visitPeriod: true },
     }),
   ]);
   const visible = plans.filter((p) => !p.allowedLocations || p.allowedLocations.split(",").map((s) => s.trim()).includes(g.location.id));
@@ -45,6 +46,13 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
       netPriceCents: Math.max(0, s.priceCents - stackedDiscountCents(found, s.priceCents)),
     });
   }));
+  // Visit-based memberships (a limited plan, a day pass): visits used and left in the cycle they are in.
+  const VISITS_FOR = new Set(["ACTIVE", "CANCEL_SCHEDULED", "COMP"]);
+  const visitsBySub = new Map<string, SubscriptionVisits>();
+  await Promise.all(subscriptions.filter((s) => VISITS_FOR.has(s.status) && (s.plan.visitsPerPeriod != null || s.plan.productType === "DAY_PASS")).map(async (s) => {
+    const v = await getSubscriptionVisits(s.id).catch(() => null);
+    if (v) visitsBySub.set(s.id, v);
+  }));
   return NextResponse.json({
     subscriptions: subscriptions.map((s) => {
       const pp = s.pendingPlanId ? pendingById.get(s.pendingPlanId) : null;
@@ -52,6 +60,7 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
         ...s,
         promo: (s.promoDiscountId && promoById.get(s.promoDiscountId)) || null,
         standing: standingBySub.get(s.id) ?? null,
+        visits: visitsBySub.get(s.id) ?? null,
         pendingChange: pp && s.pendingChangeAt && s.pendingGuestCount != null && s.pendingPriceCents != null
           ? { displayName: membershipDisplayName(pp.name, s.pendingGuestCount, pp.productType), priceCents: s.pendingPriceCents, effectiveAt: s.pendingChangeAt }
           : null,

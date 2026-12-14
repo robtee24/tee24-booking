@@ -708,6 +708,7 @@ model MembershipSubscription {
   invoices Invoice[]
   charges  Charge[]
   extraVisitCharges ExtraVisitCharge[]
+  visitGrants       VisitGrant[]
 
   billedTo      Member?                  @relation("BilledSubscriptions", fields: [billedToMemberId], references: [id], onDelete: SetNull)
   familyOf      MembershipSubscription?  @relation("FamilySubscriptions", fields: [familyOfSubscriptionId], references: [id], onDelete: SetNull)
@@ -739,6 +740,26 @@ model ExtraVisitCharge {
 
   @@unique([subscriptionId, visitDay])
   @@index([memberId])
+}
+
+/// Visits a team member added to a visit-limited membership (3 visits a month, a day pass).
+/// They count on top of the plan's allowance while `periodStart <= now < periodEnd`:
+/// the billing cycle they were added in, or for a day pass, until the date they are good through.
+model VisitGrant {
+  id             String   @id @default(cuid())
+  subscriptionId String
+  visits         Int
+  periodStart    DateTime
+  periodEnd      DateTime
+  /// Day pass only: when the pass was due to end before these visits kept it open longer.
+  previousEnd    DateTime?
+  reason         String?
+  createdById    String?
+  createdAt      DateTime @default(now())
+
+  subscription MembershipSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+
+  @@index([subscriptionId, periodEnd])
 }
 
 /**
@@ -1266,6 +1287,9 @@ model Visit {
   // De-dupe: visits within the configured window roll into a single Visit row
   dedupedFromAt DateTime?
   unlockCount   Int       @default(1)
+  /// When the member first signed in on a bay kiosk on this visit's day (null: they only opened the door).
+  /// A limited membership's visits are counted on this (services/visit-allowance.service.ts).
+  bayCheckInAt  DateTime?
 
   createdAt DateTime @default(now())
 

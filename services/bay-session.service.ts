@@ -727,7 +727,8 @@ export async function recordBayAppVisit(opts: {
     const today = await findCheckInOnDay(memberId, opts.locationId, opts.enteredAt, opts.timezone);
     if (today) {
       // Already checked in today (the door, or a bay earlier on). Note the bay and reservation on that visit.
-      const fill = { ...(today.bayId || !bay ? {} : { bayId: bay.id }), ...(today.bookingId ? {} : { bookingId: opts.bookingId }) };
+      // The sign-in itself is recorded too: a limited membership uses a visit on the day of a bay sign-in, not a door open.
+      const fill = { ...(today.bayId || !bay ? {} : { bayId: bay.id }), ...(today.bookingId ? {} : { bookingId: opts.bookingId }), ...(today.bayCheckInAt ? {} : { bayCheckInAt: opts.enteredAt }) };
       if (Object.keys(fill).length) await prisma.visit.update({ where: { id: today.id }, data: fill });
       return;
     }
@@ -738,7 +739,7 @@ export async function recordBayAppVisit(opts: {
 
   const type = opts.type ?? "RESERVATION";
   const visit = await prisma.visit.create({
-    data: { memberId, locationId: opts.locationId, bayId: bay?.id ?? null, bookingId: opts.bookingId, type, source: "BAY_APP", enteredAt: opts.enteredAt, unlockCount: 1 },
+    data: { memberId, locationId: opts.locationId, bayId: bay?.id ?? null, bookingId: opts.bookingId, type, source: "BAY_APP", enteredAt: opts.enteredAt, bayCheckInAt: opts.enteredAt, unlockCount: 1 },
   });
   if (memberId) {
     void emitMemberEvent("visit.checked-in", { memberId, locationId: opts.locationId, refs: { visitId: visit.id }, vars: { visitType: type, source: "BAY_APP" } });

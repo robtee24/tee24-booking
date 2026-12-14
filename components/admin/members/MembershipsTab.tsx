@@ -2,14 +2,29 @@
 
 import React from "react";
 import { useRouter } from "next/navigation";
-import { BadgeCheck, CalendarPlus, ExternalLink, FileCheck, Pause, Pencil, Play, Plus, RotateCcw, Shuffle, Users, XCircle } from "lucide-react";
+import { BadgeCheck, CalendarPlus, ExternalLink, FileCheck, Pause, Pencil, Play, Plus, RotateCcw, Shuffle, TicketPlus, Users, XCircle } from "lucide-react";
 import { Badge, Button, Card, CardHeader, EmptyState, Input, Modal, Money, Select, StatusBadge, Textarea, useToast } from "@/components/ui";
-import { Checkbox, ErrorBanner, LoadingRows, api, errMsg, fmtDate, todayInput } from "./shared";
+import { Checkbox, ErrorBanner, LoadingRows, api, errMsg, fmtDate, fmtDateTime, todayInput } from "./shared";
 import { earlyCancelFeeDue, guestCentsFor, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
 
 type Plan = {
   id: string; name: string; priceCents: number; signupFeeCents: number; billingCadence: string; productType: string; category: string | null; durationDays: number | null;
   guestAddonCents: number | null; maxGuests: number; dayPassGuestPricing: unknown;
+  visitsPerPeriod?: number | null; visitPeriod?: string | null;
+};
+/** Visits on a visit-based membership (a limited plan, a day pass) for the cycle it is in. */
+type Visits = {
+  kind: "period" | "pass";
+  /** What uses a visit: a day with a bay sign-in (limited memberships) or any check-in, door or bay (day passes). */
+  counts: "bay" | "check-in";
+  planLimit: number; added: number; limit: number; used: number; remaining: number;
+  periodStart: string; periodEnd: string; periodLabel: string;
+  todayCounted: boolean; visitDays: string[];
+  extraVisitCents: number | null;
+  /** A day pass with no added visits isn't held to its one visit. */
+  enforced: boolean;
+  timezone: string;
+  grants: { id: string; visits: number; reason: string | null; createdAt: string; createdBy: string | null }[];
 };
 type Sub = {
   id: string; status: string; startDate: string; endDate: string | null; paidThroughDate: string | null; nextInvoiceDate: string | null; priceCents: number; billingCadence: string;
@@ -20,6 +35,7 @@ type Sub = {
   /** Ongoing discounts renewals are billed with, and the price after them. */
   standing?: { discounts: { id: string; code: string; name: string; label: string }[]; netPriceCents: number } | null;
   pendingChange?: { displayName: string; priceCents: number; effectiveAt: string } | null;
+  visits?: Visits | null;
   plan: Plan;
 };
 type Upload = { id: string; kind: string; label: string | null; mimeType: string; sizeBytes: number; status: string; createdAt: string; reviewedAt: string | null; reviewNotes: string | null; discountId: string | null };
@@ -27,9 +43,16 @@ type Upload = { id: string; kind: string; label: string | null; mimeType: string
 const subName = (s: Sub) => membershipDisplayName(s.plan.name, s.guestCount, s.plan.productType);
 
 const CURRENT = new Set(["ACTIVE", "PENDING", "FROZEN", "FREEZE_SCHEDULED", "CANCEL_SCHEDULED", "COMP"]);
+/** Memberships that open the door today: visits can be added to these. */
+const OPEN_NOW = new Set(["ACTIVE", "CANCEL_SCHEDULED", "COMP"]);
+const plural = (n: number, word = "visit") => `${n} ${word}${n === 1 ? "" : "s"}`;
+/** "Dec 14" for a YYYY-MM-DD visit day, without shifting it across time zones. */
+const dayLabel = (day: string) => new Date(`${day}T12:00:00Z`).toLocaleDateString("en-US", { timeZone: "UTC", month: "short", day: "numeric" });
+/** The last day a cycle covers ("Jan 10, 2027"), in the club's time zone. */
+const lastDayOf = (v: Visits) => new Date(new Date(v.periodEnd).getTime() - 1).toLocaleDateString("en-US", { timeZone: v.timezone, month: "short", day: "numeric", year: "numeric" });
 const CANCEL_REASONS = ["Moving", "Too expensive", "Not using enough", "Injury / health", "Schedule change", "Dissatisfied", "Switching gyms", "Other"];
 
-type ModalKind = null | { kind: "add" } | { kind: "cancel" | "freeze" | "extend" | "change" | "edit"; sub: Sub };
+type ModalKind = null | { kind: "add" } | { kind: "cancel" | "freeze" | "extend" | "change" | "edit" | "visits"; sub: Sub };
 
 export function MembershipsTab({ memberId }: { slug: string; memberId: string }) {
   const { toast } = useToast();
@@ -119,6 +142,7 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
                   <Item label="Next invoice" value={fmtDate(s.nextInvoiceDate)} />
                   <Item label="Ends" value={fmtDate(s.endDate)} />
                 </dl>
+                {s.visits && <VisitsLine v={s.visits} />}
                 {s.status === "CANCEL_SCHEDULED" && (
                   <p className="text-apple-xs text-apple-orange">Cancels {fmtDate(s.cancelScheduledFor)}{s.cancellationReason ? ` · ${s.cancellationReason}` : ""}</p>
                 )}
@@ -144,6 +168,7 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
                   <Button size="sm" variant="secondary" iconLeft={<Pause className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "freeze", sub: s })}>Freeze</Button>
                 )}
                 <Button size="sm" variant="secondary" iconLeft={<CalendarPlus className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "extend", sub: s })}>Extend</Button>
+                {s.visits && OPEN_NOW.has(s.status) && <Button size="sm" variant="secondary" iconLeft={<TicketPlus className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "visits", sub: s })}>Add visits</Button>}
                 <Button size="sm" variant="secondary" iconLeft={<Shuffle className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "change", sub: s })}>Switch membership</Button>
                 <Button size="sm" variant="secondary" iconLeft={<Pencil className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "edit", sub: s })}>Edit</Button>
               </div>
@@ -239,6 +264,19 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
       )}
       {modal?.kind === "freeze" && <FreezeModal sub={modal.sub} busy={busy === "freeze"} onClose={() => setModal(null)} onSubmit={(body) => run("freeze", () => api(`/api/admin/memberships/${modal.sub.id}/freeze`, { method: "POST", json: body }), "Freeze scheduled")} />}
       {modal?.kind === "extend" && <ExtendModal sub={modal.sub} busy={busy === "extend"} onClose={() => setModal(null)} onSubmit={(body) => run("extend", () => api(`/api/admin/memberships/${modal.sub.id}/extend`, { method: "POST", json: body }), "Membership extended")} />}
+      {modal?.kind === "visits" && modal.sub.visits && (
+        <AddVisitsModal
+          sub={modal.sub}
+          visits={modal.sub.visits}
+          busy={busy === "visits" || busy === "visits-remove"}
+          onClose={() => setModal(null)}
+          onSubmit={(body) => run("visits", () => api(`/api/admin/memberships/${modal.sub.id}/visits`, { method: "POST", json: body }), (r) => {
+            const v = (r as { visits?: Visits }).visits;
+            return { title: `${plural(Number(body.visits))} added`, description: v ? `${plural(v.remaining)} left ${v.kind === "pass" ? "on this pass" : "this cycle"}.` : undefined };
+          })}
+          onRemove={(grantId) => run("visits-remove", () => api(`/api/admin/memberships/${modal.sub.id}/visits?grantId=${encodeURIComponent(grantId)}`, { method: "DELETE" }), "Added visits removed")}
+        />
+      )}
       {modal?.kind === "change" && <ChangePlanModal sub={modal.sub} plans={data.plans} busy={busy === "change"} onClose={() => setModal(null)} onSubmit={(body) => run("change", () => api(`/api/admin/memberships/${modal.sub.id}/change-plan`, { method: "POST", json: body }), (r) => {
                 const result = (r as { result?: { applied?: string; displayName?: string; chargedCents?: number; effectiveAt?: string } }).result;
                 if (result?.applied === "scheduled") return { title: "Change scheduled", description: `${result.displayName} starts ${result.effectiveAt ? fmtDate(result.effectiveAt) : "at the next renewal"}.` };
@@ -372,6 +410,78 @@ function FreezeModal({ sub, busy, onClose, onSubmit }: { sub: Sub; busy: boolean
   );
 }
 
+/* ---------------- Visits ---------------- */
+/** What uses a visit, in words. Any number of door opens and sign-ins on one calendar day is one visit. */
+const visitRule = (v: Visits) =>
+  v.counts === "bay"
+    ? "A visit is a day they sign in on a bay. Opening the door doesn't use one, and signing in more than once on the same day counts once."
+    : "A visit is a day they open the door or sign in on a bay. However many times they do that day, it counts once.";
+
+function VisitsLine({ v }: { v: Visits }) {
+  const tone = v.remaining > 0 ? "success" : v.extraVisitCents != null || !v.enforced ? "muted" : "warn";
+  const head = v.kind === "pass" ? "Visits on this pass" : `Visits this cycle (${v.periodLabel})`;
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-1 text-apple-xs text-apple-text-secondary">
+      <span className="uppercase tracking-wide text-apple-text-tertiary">{head}</span>
+      <Badge tone={tone} size="sm">{v.remaining} left</Badge>
+      <span>{v.used} of {v.limit} used{v.added > 0 ? ` (${v.planLimit} included + ${v.added} added)` : ""}</span>
+      {v.visitDays.length > 0 && <span className="text-apple-text-tertiary">· {v.visitDays.map(dayLabel).join(", ")}</span>}
+      <span className="text-apple-text-tertiary" title={visitRule(v)}>· {v.counts === "bay" ? "counted by bay sign-in" : "counted by door check-in or bay sign-in"}</span>
+      {v.kind === "period" && v.extraVisitCents != null && <span className="text-apple-text-tertiary">· further visits are billed at <Money cents={v.extraVisitCents} /> each</span>}
+      {v.kind === "pass" && <span className="text-apple-text-tertiary">· {v.enforced ? `good through ${lastDayOf(v)} or until the visits are used` : `door access until ${fmtDateTime(v.periodEnd)}`}</span>}
+    </div>
+  );
+}
+
+function AddVisitsModal({ sub, visits: v, busy, onClose, onSubmit, onRemove }: { sub: Sub; visits: Visits; busy: boolean; onClose: () => void; onSubmit: (b: Record<string, unknown>) => void; onRemove: (grantId: string) => void }) {
+  const isPass = v.kind === "pass";
+  const today = todayInput();
+  const plusDays = (days: number) => { const d = new Date(`${today}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + days); return d.toISOString().slice(0, 10); };
+  const [count, setCount] = React.useState("1");
+  const [goodThrough, setGoodThrough] = React.useState(plusDays(30));
+  const [reason, setReason] = React.useState("");
+  const n = Number(count);
+  const valid = Number.isInteger(n) && n >= 1 && n <= 31 && (!isPass || (!!goodThrough && goodThrough >= today));
+  const where = isPass ? "on this pass" : "this cycle";
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={`Add visits to ${subName(sub)}`}
+      description={isPass ? "Each added visit is one more day at the club on this pass." : `For the cycle they are in: ${v.periodLabel}. Added visits don't carry over to the next cycle.`}
+      footer={<Footer onClose={onClose} busy={busy} label={valid ? `Add ${plural(n)}` : "Add visits"} disabled={!valid} onSubmit={() => onSubmit({ visits: n, reason: reason.trim() || undefined, goodThrough: isPass ? goodThrough : undefined })} />}
+    >
+      <div className="space-y-3">
+        <div className="rounded-apple bg-apple-fill-secondary p-3 text-apple-sm space-y-1">
+          <div className="flex justify-between"><span className="text-apple-text-secondary">Included{isPass ? " with the pass" : " with the plan"}</span><span>{plural(v.planLimit)}</span></div>
+          {v.added > 0 && <div className="flex justify-between"><span className="text-apple-text-secondary">Already added</span><span>{plural(v.added)}</span></div>}
+          <div className="flex justify-between"><span className="text-apple-text-secondary">Used {where}</span><span>{v.used}{v.visitDays.length ? ` (${v.visitDays.map(dayLabel).join(", ")})` : ""}</span></div>
+          <div className="flex justify-between"><span className="text-apple-text-secondary">Left now</span><span className="font-medium">{v.remaining}</span></div>
+          {valid && <div className="flex justify-between text-apple-green"><span>Left after adding</span><span className="font-medium">{Math.max(0, v.limit + n - v.used)}</span></div>}
+        </div>
+        <Input label="Visits to add" type="number" min={1} max={31} step={1} value={count} onChange={(e) => setCount(e.target.value)} hint={visitRule(v)} />
+        {isPass && <Input label="Good through" type="date" min={today} value={goodThrough} onChange={(e) => setGoodThrough(e.target.value)} hint="The pass stays open through this day, or until the visits are used, whichever comes first. From now on the pass is limited to its visits." />}
+        <Input label="Reason (optional)" value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} placeholder="Why they are getting them" />
+        {!isPass && v.extraVisitCents != null && <p className="text-apple-xs text-apple-text-tertiary">Added visits are used before any further visit is billed at <Money cents={v.extraVisitCents} />.</p>}
+        <p className="text-apple-xs text-apple-text-tertiary">Nothing is charged for added visits. Door access is updated straight away.</p>
+        {v.grants.length > 0 && (
+          <div className="space-y-1">
+            <div className="text-apple-xs font-medium uppercase tracking-wide text-apple-text-tertiary">Added {where}</div>
+            <ul className="divide-y divide-apple-divider rounded-apple border border-apple-border">
+              {v.grants.map((g) => (
+                <li key={g.id} className="flex items-center justify-between gap-2 px-3 py-2 text-apple-sm">
+                  <span>+{plural(g.visits)} <span className="text-apple-text-tertiary">· {fmtDate(g.createdAt)}{g.createdBy ? ` · ${g.createdBy}` : ""}{g.reason ? ` · ${g.reason}` : ""}</span></span>
+                  <Button size="sm" variant="secondary" disabled={busy} onClick={() => onRemove(g.id)}>Remove</Button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
 /* ---------------- Extend ---------------- */
 function ExtendModal({ sub, busy, onClose, onSubmit }: { sub: Sub; busy: boolean; onClose: () => void; onSubmit: (b: Record<string, unknown>) => void }) {
   const [days, setDays] = React.useState("30");
@@ -391,6 +501,12 @@ function ExtendModal({ sub, busy, onClose, onSubmit }: { sub: Sub; busy: boolean
 /* ---------------- Change plan ---------------- */
 type Preview = {
   kind: "upgrade" | "downgrade" | "none";
+  /** When it takes effect: an upgrade starts now and a downgrade at the next renewal, unless Starts says otherwise. */
+  starts: "now" | "renewal";
+  backdatedTo: string | null;
+  /** A lower price starting now: what they have paid above it for the rest of the period. Not refunded automatically. */
+  overpaidCents: number;
+  currentPeriod: { start: string; end: string } | null;
   dueTodayCents: number;
   taxCents?: number;
   effectiveAt: string | null;
@@ -414,6 +530,9 @@ type Preview = {
 type DiscountOption = { id: string; code: string; name: string; label: string; terms: string; oneTime: boolean; planIds: string[] };
 type DiscountRow = { key: number; kind: "standard" | "custom"; discountId: string; type: "PERCENT" | "FIXED"; amount: string; label: string; timing: "signup" | "ongoing" };
 const MAX_SWITCH_DISCOUNTS = 8;
+type StartChoice = "auto" | "now" | "period" | "date";
+/** YYYY-MM-DD for a date input, in the viewer's own time zone (the server checks it against the club's). */
+const inputDay = (iso: string) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 
 /** A row as the server expects it, or null while it is still being filled in. */
 function discountPayload(r: DiscountRow): Record<string, unknown> | null {
@@ -433,6 +552,10 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
   const [options, setOptions] = React.useState<DiscountOption[]>([]);
   const [canDiscount, setCanDiscount] = React.useState(false);
   const [rows, setRows] = React.useState<DiscountRow[]>([]);
+  const [starts, setStarts] = React.useState<StartChoice>("auto");
+  const [startDate, setStartDate] = React.useState("");
+  // The billing period they are in, kept from the last good preview so the choices stay put while a new one loads.
+  const [period, setPeriod] = React.useState<{ start: string; end: string } | null>(null);
   const nextKey = React.useRef(1);
   const newPlan = list.find((p) => p.id === newPlanId) ?? sub.plan;
   const maxG = maxGuestsFor(newPlan);
@@ -441,15 +564,19 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
   const incomplete = payloads.some((p) => p === null);
   const discounts = payloads.filter((p): p is Record<string, unknown> => p !== null);
   const discountsKey = JSON.stringify(discounts);
+  const dateMissing = starts === "date" && !startDate;
+  const startBody = starts === "auto" ? {} : { starts, ...(starts === "date" ? { startDate } : {}) };
   React.useEffect(() => {
     const t = setTimeout(() => {
       const extra = discountsKey !== "[]" ? `&discounts=${encodeURIComponent(discountsKey)}` : "";
-      api<{ preview: Preview; canDiscount?: boolean; discountOptions?: DiscountOption[] }>(`/api/admin/memberships/${sub.id}/change-plan?planId=${encodeURIComponent(newPlanId)}&guestCount=${guestCount}${extra}`)
-        .then((r) => { setPreview(r.preview); setPreviewError(null); setCanDiscount(!!r.canDiscount); if (r.discountOptions) setOptions(r.discountOptions); })
+      // Until a date is picked, show the standing rule rather than an error.
+      const when = starts === "auto" || (starts === "date" && !startDate) ? "" : `&starts=${starts}${starts === "date" ? `&startDate=${encodeURIComponent(startDate)}` : ""}`;
+      api<{ preview: Preview; canDiscount?: boolean; discountOptions?: DiscountOption[] }>(`/api/admin/memberships/${sub.id}/change-plan?planId=${encodeURIComponent(newPlanId)}&guestCount=${guestCount}${extra}${when}`)
+        .then((r) => { setPreview(r.preview); setPreviewError(null); setCanDiscount(!!r.canDiscount); if (r.discountOptions) setOptions(r.discountOptions); setPeriod(r.preview.currentPeriod); })
         .catch((e) => { setPreview(null); setPreviewError(errMsg(e)); });
     }, 250);
     return () => clearTimeout(t);
-  }, [sub.id, newPlanId, guestCount, discountsKey]);
+  }, [sub.id, newPlanId, guestCount, discountsKey, starts, startDate]);
 
   const patch = (key: number, change: Partial<DiscountRow>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...change } : r)));
   const addRow = () => setRows((rs) => [...rs, { key: nextKey.current++, kind: options.length ? "standard" : "custom", discountId: "", type: "PERCENT", amount: "", label: "", timing: "signup" }]);
@@ -457,20 +584,41 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
   const adj = preview?.adjustments ?? null;
   const cadence = preview?.target.billingCadence.toLowerCase().replace("ly", "") ?? "month";
 
-  const label = preview?.kind === "upgrade" && preview.dueTodayCents > 0
-    ? `Charge $${(preview.dueTodayCents / 100).toFixed(2)} & switch`
-    : preview?.kind === "downgrade"
-      ? "Schedule for next renewal"
-      : preview?.kind === "upgrade"
-        ? "Switch today"
-        : "Switch membership";
+  const changing = !!preview && preview.kind !== "none";
+  const startsNow = changing && preview.starts === "now";
+  // Money is only taken when the new price is higher and the switch starts now (today or backdated).
+  const charging = startsNow && preview.kind === "upgrade";
+  const backdated = startsNow && preview.backdatedTo ? fmtDate(preview.backdatedTo) : null;
+  const daysNote = preview?.proration ? (backdated ? ` for ${preview.proration.remainingDays} of ${preview.proration.totalDays} days, from ${backdated}` : ` prorated (${preview.proration.remainingDays} of ${preview.proration.totalDays} days left)`) : "";
+  const label = !changing
+    ? "Switch membership"
+    : charging && preview.dueTodayCents > 0
+      ? `Charge $${(preview.dueTodayCents / 100).toFixed(2)} & switch`
+      : !startsNow
+        ? "Schedule for next renewal"
+        : backdated
+          ? `Switch from ${backdated}`
+          : "Switch today";
   return (
-    <Modal open onClose={onClose} title="Switch membership" description="An upgrade (including adding a guest) starts today and the prorated difference is charged to the card on file. A downgrade starts at the next renewal date." footer={<Footer onClose={onClose} busy={busy} label={label} disabled={!preview || preview.kind === "none" || incomplete} onSubmit={() => onSubmit({ newPlanId, guestCount, discounts })} />}>
+    <Modal open onClose={onClose} title="Switch membership" description="Unless you choose otherwise under Starts, an upgrade (including adding a guest) starts today for the prorated difference, charged to the card on file, and a downgrade starts at the next renewal date." footer={<Footer onClose={onClose} busy={busy} label={label} disabled={!preview || preview.kind === "none" || incomplete || dateMissing} onSubmit={() => onSubmit({ newPlanId, guestCount, discounts, ...startBody })} />}>
       <div className="space-y-3">
         <Select label="Plan" value={newPlanId} onChange={(e) => { setNewPlanId(e.target.value); setGuests(0); }}>
           {list.map((p) => <option key={p.id} value={p.id}>{p.name} — {(p.priceCents / 100).toFixed(2)} / {p.billingCadence.toLowerCase()}{p.id === sub.plan.id ? " (current)" : ""}</option>)}
         </Select>
         {maxG > 0 && <GuestSelect plan={newPlan} value={guestCount} onChange={setGuests} />}
+
+        <Select
+          label="Starts"
+          value={starts}
+          onChange={(e) => { const v = e.target.value as StartChoice; setStarts(v); if (v === "date" && !startDate && period) setStartDate(inputDay(period.start)); }}
+          hint={starts === "period" || starts === "date" ? "Backdated: they are charged the difference from that day to the end of the billing period, as if they had been on the new plan since then." : starts === "now" ? "Starts today even when the new price is lower. Nothing is refunded for the days already paid." : undefined}
+        >
+          <option value="auto">Standard: an upgrade today, a downgrade at the next renewal</option>
+          <option value="now">Today, whichever way the price goes</option>
+          <option value="period" disabled={!period}>Backdated to the start of this billing period{period ? ` (${fmtDate(period.start)})` : ""}</option>
+          <option value="date" disabled={!period}>Backdated to another date in this billing period</option>
+        </Select>
+        {starts === "date" && <Input label="Counts from" type="date" min={period ? inputDay(period.start) : undefined} max={todayInput()} value={startDate} onChange={(e) => setStartDate(e.target.value)} />}
 
         {canDiscount && (
           <div className="space-y-2">
@@ -538,17 +686,24 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
             <div className="flex justify-between"><span className="text-apple-text-secondary">New</span><span className="font-medium text-apple-text">{preview.target.displayName} · <Money cents={preview.target.netPriceCents} /> / {preview.target.billingCadence.toLowerCase()}</span></div>
             {preview.kind !== "none" && preview.discount && <p className="text-right text-apple-xs text-apple-text-secondary">New price includes ongoing {preview.discount.label} ({preview.discount.name})</p>}
             {adj?.ongoing.map((d, i) => <div key={`o${i}`} className="flex justify-between text-apple-xs text-apple-green"><span>Ongoing · {d.name} ({d.label})</span><span>−<Money cents={d.perPeriodCents} /> every {cadence}</span></div>)}
-            {preview.kind === "upgrade" && adj && adj.signup.length > 0 && !adj.signupUnused && (
+            {charging && adj && adj.signup.length > 0 && !adj.signupUnused && (
               <>
-                <div className="flex justify-between"><span className="text-apple-text-secondary">Prorated{preview.proration ? ` (${preview.proration.remainingDays} of ${preview.proration.totalDays} days left)` : ""}</span><span><Money cents={adj.proratedCents} /></span></div>
+                <div className="flex justify-between"><span className="text-apple-text-secondary">{backdated ? `Difference${daysNote}` : `Prorated${preview.proration ? ` (${preview.proration.remainingDays} of ${preview.proration.totalDays} days left)` : ""}`}</span><span><Money cents={adj.proratedCents} /></span></div>
                 {adj.signup.map((d, i) => <div key={`s${i}`} className="flex justify-between text-apple-xs text-apple-green"><span>Signup · {d.name} ({d.label})</span><span>−<Money cents={d.savedCents} /></span></div>)}
                 {preview.taxCents ? <div className="flex justify-between text-apple-xs text-apple-text-secondary"><span>Sales tax</span><span><Money cents={preview.taxCents} /></span></div> : null}
                 <div className="flex justify-between"><span className="text-apple-text-secondary">Due today</span><span className="font-medium"><Money cents={preview.dueTodayCents} /></span></div>
               </>
             )}
-            {preview.kind === "upgrade" && !(adj && adj.signup.length > 0 && !adj.signupUnused) && <div className="flex justify-between"><span className="text-apple-text-secondary">Due today</span><span className="font-medium"><Money cents={preview.dueTodayCents} /> prorated{preview.proration ? ` (${preview.proration.remainingDays} of ${preview.proration.totalDays} days left)` : ""}{preview.taxCents ? `, incl. $${(preview.taxCents / 100).toFixed(2)} tax` : ""}</span></div>}
-            {preview.kind === "upgrade" && preview.periodDiscount && <p className="text-apple-xs text-apple-green">This period&apos;s discount ({preview.periodDiscount.label}) applies to the upgrade: <Money cents={preview.periodDiscount.fullCents} /> becomes <Money cents={preview.periodDiscount.fullCents - preview.periodDiscount.savedCents} />{adj?.signupSavedCents ? " before signup discounts" : ""}{preview.taxCents ? " before tax" : ""}.</p>}
-            {preview.kind === "downgrade" && <p className="text-apple-xs text-apple-text-secondary">Starts {preview.effectiveAt ? fmtDate(preview.effectiveAt) : "at the next renewal"}. Nothing is charged today.{adj?.ongoing.length ? " Ongoing discounts start with that renewal." : ""}</p>}
+            {charging && !(adj && adj.signup.length > 0 && !adj.signupUnused) && <div className="flex justify-between gap-3"><span className="text-apple-text-secondary">Due today</span><span className="text-right font-medium"><Money cents={preview.dueTodayCents} />{daysNote}{preview.taxCents ? `, incl. $${(preview.taxCents / 100).toFixed(2)} tax` : ""}</span></div>}
+            {charging && preview.periodDiscount && <p className="text-apple-xs text-apple-green">This period&apos;s discount ({preview.periodDiscount.label}) applies to the upgrade: <Money cents={preview.periodDiscount.fullCents} /> becomes <Money cents={preview.periodDiscount.fullCents - preview.periodDiscount.savedCents} />{adj?.signupSavedCents ? " before signup discounts" : ""}{preview.taxCents ? " before tax" : ""}.</p>}
+            {changing && !startsNow && <p className="text-apple-xs text-apple-text-secondary">Starts {preview.effectiveAt ? fmtDate(preview.effectiveAt) : "at the next renewal"}. Nothing is charged today.{adj?.ongoing.length ? " Ongoing discounts start with that renewal." : ""} To switch them now instead, change Starts.</p>}
+            {startsNow && !charging && (
+              <p className="text-apple-xs text-apple-text-secondary">
+                Starts today{backdated ? `, counted from ${backdated}` : ""}. Nothing is charged and nothing is refunded.
+                {preview.overpaidCents > 0 ? <> They have already paid <Money cents={preview.overpaidCents} /> above the new price for {preview.proration ? `${preview.proration.remainingDays} of ${preview.proration.totalDays} days` : "the rest"} of this billing period. To give it back, refund it from the Payments tab.</> : null}
+              </p>
+            )}
+            {startsNow && newPlan.id !== sub.plan.id && newPlan.visitsPerPeriod != null && <p className="text-apple-xs text-apple-orange">{newPlan.name} includes {plural(newPlan.visitsPerPeriod)} a {newPlan.visitPeriod === "ROLLING_WEEK" ? "week" : "month"}. Visits they have already made this cycle count toward it.</p>}
             {adj?.signupUnused && <p className="text-apple-xs text-apple-orange">Nothing is charged today, so the signup discount{adj.signup.length === 1 ? " has" : "s have"} nothing to come off. {preview.kind === "downgrade" ? "Make it ongoing to lower the renewals, or remove it." : "Remove it, or make it ongoing to lower the renewals."}</p>}
             {preview.kind === "none" && <p className="text-apple-xs text-apple-text-tertiary">That&apos;s already their current plan.</p>}
             {preview.requiresCard && !preview.hasCard && <p className="text-apple-xs text-apple-orange">No card on file — add one on the Payments tab first.</p>}

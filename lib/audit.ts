@@ -21,6 +21,7 @@ export type AuditAction =
   | "membership.freeze" | "membership.freeze-immediate"
   | "membership.unfreeze" | "membership.extend"
   | "membership.plan-change"
+  | "membership.visits-add" | "membership.visits-remove"
   // Billing
   | "billing.charge" | "billing.refund" | "billing.write-off"
   | "billing.invoice-edit" | "billing.invoice-cancel"
