@@ -200,8 +200,8 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
                       {open ? <ChevronUp className="h-4 w-4 text-apple-text-tertiary" /> : <ChevronDown className="h-4 w-4 text-apple-text-tertiary" />}
                     </div>
                   </button>
-                  {canRetry && (
-                    // Beside the row, not inside it: the row itself opens the invoice.
+                  {canRetry && !open && (
+                    // Beside the row, not inside it: the row itself opens the invoice. Once the invoice is open the button is with its other actions.
                     <div className="shrink-0 pr-4">
                       <Button
                         size="sm"
@@ -264,8 +264,20 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
                       )}
 
                       {inv.adminNotes && <p className="whitespace-pre-wrap text-apple-xs text-apple-text-tertiary">{inv.adminNotes}</p>}
+                      {canRetry && !retryCard && <p className="text-apple-xs text-apple-text-tertiary">This payment can&apos;t be retried yet: the member has no card on file that can be charged. Add a card above first.</p>}
 
                       <div className="flex flex-wrap gap-2">
+                        {canRetry && (
+                          <Button
+                            size="sm"
+                            iconLeft={<RefreshCw className="h-3.5 w-3.5" />}
+                            disabled={!retryCard || busy}
+                            title={retryCard ? `Charge ${cardLabel(retryCard)} now` : "No card on file that can be charged. Add a card first, or mark the invoice paid."}
+                            onClick={() => setModal({ kind: "retry", inv })}
+                          >
+                            Retry payment
+                          </Button>
+                        )}
                         <Link href={adminRoutes.loc.billing.invoiceDetail(slug, inv.id)} className="inline-flex h-8 items-center rounded-apple-sm border border-apple-border bg-white px-3 text-apple-xs font-medium text-apple-text hover:bg-apple-fill-secondary">Open invoice</Link>
                         {canMarkPaid && <Button size="sm" variant="secondary" onClick={() => setModal({ kind: "markPaid", inv })}>Mark paid</Button>}
                         {canMarkPaid && <Button size="sm" variant="danger" onClick={() => setModal({ kind: "cancel", inv })}>Cancel invoice</Button>}
