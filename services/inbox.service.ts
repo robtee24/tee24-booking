@@ -18,6 +18,11 @@ import { resolveMemberByAddress } from "@/lib/message-ledger";
 import { defaultReplyTo, parseReplyAddress, threadReplyTo } from "@/lib/inbound-email";
 import { emailFrontDeskMemberMessage } from "@/lib/front-desk-email";
 import { findOrCreateLeadByEmail, findOrCreateLeadByPhone } from "./lead.service";
+import { consentPatch, phoneKey } from "@/lib/message-consent";
+import { phoneSpellings } from "@/lib/booking-person";
+
+/** When one phone number is on several records, the one a reply belongs to: a current member first. */
+const memberRank = (status: string) => (status === "ACTIVE" ? 3 : status === "FROZEN" ? 2 : status === "CANCELLED" ? 0 : 1);
 
 export type InboxFilter = {
   /** Single location (location-scoped inbox). */
@@ -242,20 +247,37 @@ export async function ingestInboundSms(input: { from: string; to?: string | null
     if (dup) return { duplicate: true, messageId: dup.id };
   }
 
-  const member = await prisma.member.findFirst({ where: { phone: { in: candidates }, mergedIntoId: null }, include: { location: { select: { slug: true, organizationId: true } } } });
+  // Numbers are on file however they were typed, mostly "(502) 555-0101", so they are matched on
+  // the last ten digits. One number can sit on more than one record (a guest who later joined).
+  const ten = phoneKey(from);
+  const sameNumber = (
+    await prisma.member.findMany({
+      where: { mergedIntoId: null, OR: [{ phone: { in: candidates } }, ...(ten ? [{ phone: { endsWith: ten } }, { phone: { in: phoneSpellings(ten) } }] : [])] },
+      include: { location: { select: { slug: true, organizationId: true } } },
+      take: 20,
+    })
+  ).sort((a, b) => memberRank(b.status) - memberRank(a.status) || b.updatedAt.getTime() - a.updatedAt.getTime());
+  const member = sameNumber[0] ?? null;
 
-  // Opt-out / opt-in handling (member only — leads have no consent flags)
+  // Opt-out / opt-in handling (member only — leads have no consent flags). STOP takes the number
+  // off the text list on every record that carries it.
   let consentChange: "opt-out" | "opt-in" | null = null;
   if (member) {
-    if (isOptOutMessage(input.text)) {
+    const optOut = isOptOutMessage(input.text);
+    const optIn = !optOut && isOptInMessage(input.text);
+    const changing = optOut ? sameNumber.filter((m) => m.optInSmsMarketing) : optIn ? sameNumber.filter((m) => !m.optInSmsMarketing) : [];
+    if (optOut) {
       consentChange = "opt-out";
-      await prisma.member.update({ where: { id: member.id }, data: { optInSmsMarketing: false } });
-      await prisma.message.updateMany({ where: { memberId: member.id, channel: "SMS", status: "QUEUED", category: "MARKETING" }, data: { status: "UNSUBSCRIBED", scheduledFor: null } });
-      await audit({ action: "member.update", entityType: "Member", entityId: member.id, before: { optInSmsMarketing: member.optInSmsMarketing }, after: { optInSmsMarketing: false }, metadata: { source: "quo_inbound_optout" } });
-    } else if (isOptInMessage(input.text) && !member.optInSmsMarketing) {
+      await prisma.message.updateMany({ where: { memberId: { in: sameNumber.map((m) => m.id) }, channel: "SMS", status: "QUEUED", category: "MARKETING" }, data: { status: "UNSUBSCRIBED", scheduledFor: null } });
+    } else if (changing.length) {
       consentChange = "opt-in";
-      await prisma.member.update({ where: { id: member.id }, data: { optInSmsMarketing: true, smsConsentAt: new Date(), smsConsentSource: "quo_inbound_optin" } });
-      await audit({ action: "member.update", entityType: "Member", entityId: member.id, before: { optInSmsMarketing: false }, after: { optInSmsMarketing: true }, metadata: { source: "quo_inbound_optin" } });
+    }
+    if (changing.length) {
+      const source = optOut ? "quo_inbound_optout" : "quo_inbound_optin";
+      await prisma.member.updateMany({ where: { id: { in: changing.map((m) => m.id) } }, data: consentPatch("SMS", !optOut, source, new Date()) });
+      for (const m of changing) {
+        await audit({ action: "member.update", entityType: "Member", entityId: m.id, before: { optInSmsMarketing: m.optInSmsMarketing }, after: { optInSmsMarketing: !optOut }, metadata: { source } });
+      }
     }
   }
 

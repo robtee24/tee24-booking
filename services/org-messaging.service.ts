@@ -2,7 +2,8 @@
  * Organization messaging: build one list across locations and message it.
  *
  *  - Who: current members (picked by how often they come in), everyone who has cancelled, and guests.
- *  - Rules that are always applied: only people who agreed to that kind of message, one message per
+ *  - Rules that are always applied: nobody who has been taken off that kind of message (by staff, by
+ *    replying STOP, by unsubscribing: services/message-list.service.ts), one message per
  *    address, merged duplicate accounts and complimentary (staff and test) accounts left out.
  *  - Sending: every message is queued and goes out through the same five-minute run that delivers
  *    scheduled messages, so a list of thousands never ties up the page, and a person who opts out

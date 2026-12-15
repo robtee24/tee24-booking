@@ -6,6 +6,7 @@ import { Badge, Button, Card, CardHeader, Input, Modal, Textarea, useToast } fro
 import { MergeFieldChips, SegmentCounter } from "@/components/admin/marketing/shared";
 import type { BroadcastSummary, OrgAudience, OrgMessageChannel, OrgMessageGroup, OrgRecipient, Reach } from "@/services/org-messaging.service";
 import type { UsageTier } from "@/services/member-usage.service";
+import { RemovePeople } from "./RemovePeople";
 
 type Loc = { id: string; name: string; shortName: string; slug: string };
 type Props = {
@@ -26,7 +27,7 @@ const GROUPS: { key: OrgMessageGroup; label: string; hint: string; icon: React.R
   { key: "GUESTS", label: "Guests", hint: "Day-pass buyers and visitors who never joined", icon: <UserX className="h-4 w-4" /> },
 ];
 const GROUP_LABEL: Record<OrgMessageGroup, string> = { MEMBERS: "Member", CANCELLED: "Cancelled", GUESTS: "Guest" };
-const REACH_LABEL: Record<Reach, string> = { OK: "Will receive it", OPTED_OUT: "Opted out", NO_ADDRESS: "No address", DUPLICATE: "Same address as another", EXCLUDED: "Removed by you" };
+const REACH_LABEL: Record<Reach, string> = { OK: "Will receive it", OPTED_OUT: "Taken off the list", NO_ADDRESS: "No address", DUPLICATE: "Same address as another", EXCLUDED: "Removed by you" };
 const REACH_TONE: Record<Reach, "success" | "warn" | "muted" | "danger"> = { OK: "success", OPTED_OUT: "warn", NO_ADDRESS: "muted", DUPLICATE: "muted", EXCLUDED: "danger" };
 const PAGE = 100;
 
@@ -66,6 +67,9 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
   const [windowDays, setWindowDays] = useState<number>(windows[0] ?? 30);
   const [includeFrozen, setIncludeFrozen] = useState(false);
   const [excludeIds, setExcludeIds] = useState<string[]>([]);
+  // Bumped when someone is taken off the list or added back, so the list below is rebuilt.
+  const [listVersion, setListVersion] = useState(0);
+  const [removing, setRemoving] = useState(false);
   // What
   const [channel, setChannel] = useState<OrgMessageChannel>("EMAIL");
   const [subject, setSubject] = useState("");
@@ -110,7 +114,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
       stale = true;
       clearTimeout(t);
     };
-  }, [filterKey, excludeKey]);
+  }, [filterKey, excludeKey, listVersion]);
 
   const recipients = useMemo(() => audience?.recipients ?? [], [audience]);
   const receiving = useMemo(() => recipients.filter((r) => r.reach === "OK"), [recipients]);
@@ -205,6 +209,23 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
       toast({ tone: "error", title: "Nothing was sent", description: e instanceof Error ? e.message : String(e) });
     } finally {
       setBusy(null);
+    }
+  }
+
+  /** The people unticked for this message come off this kind of message for good. */
+  async function removeForGood() {
+    const count = excludeIds.length;
+    if (!window.confirm(`Take ${people(count)} off ${isEmail ? "email" : "texts"} for good?\n\nThey will be left out of every ${noun} you send from here until you add them back under "Remove people from messages".`)) return;
+    setRemoving(true);
+    try {
+      await post("/api/admin/org-messaging/list", { action: "remove", channels: [channel], memberIds: excludeIds });
+      toast({ tone: "success", title: `${people(count)} taken off ${isEmail ? "email" : "texts"}` });
+      setExcludeIds([]);
+      setListVersion((v) => v + 1);
+    } catch (e) {
+      toast({ tone: "error", title: "Nothing was changed", description: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setRemoving(false);
     }
   }
 
@@ -323,7 +344,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
 
             {!isEmail && (
               <p className="mt-3 rounded-apple-sm bg-apple-orange/10 p-2.5 text-apple-xs text-apple-text">
-                Texts only go to people who have agreed to receive them, and never between 9 pm and 9 am. Members with the app and notifications on get it as an app notification instead.
+                Texts go to everyone on file except people who have been taken off texts or have replied STOP, and never between 9 pm and 9 am. Members with the app and notifications on get it as an app notification instead.
               </p>
             )}
 
@@ -372,14 +393,15 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
                     <div key={id} className="flex justify-between gap-3"><dt className="text-apple-text-tertiary">at {locName(id)}</dt><dd className="tabular-nums text-apple-text-secondary">{n(counts.byLocation[id]?.willSend ?? 0)}</dd></div>
                   ))}
                   {(counts.optedOut > 0 || counts.noAddress > 0 || counts.duplicates > 0 || counts.excluded > 0) && <div className="my-2 border-t border-apple-divider" />}
-                  {counts.optedOut > 0 && <div className="flex justify-between gap-3"><dt className="text-apple-text-secondary">Left out: {isEmail ? "unsubscribed from email" : "have not agreed to texts"}</dt><dd className="tabular-nums text-apple-orange">{n(counts.optedOut)}</dd></div>}
+                  {counts.optedOut > 0 && <div className="flex justify-between gap-3"><dt className="text-apple-text-secondary">Left out: taken off {isEmail ? "email" : "texts"}</dt><dd className="tabular-nums text-apple-orange">{n(counts.optedOut)}</dd></div>}
                   {counts.noAddress > 0 && <div className="flex justify-between gap-3"><dt className="text-apple-text-secondary">Left out: no {isEmail ? "email address" : "mobile number"}</dt><dd className="tabular-nums text-apple-text-secondary">{n(counts.noAddress)}</dd></div>}
                   {counts.duplicates > 0 && <div className="flex justify-between gap-3"><dt className="text-apple-text-secondary">Left out: same {isEmail ? "address" : "number"} as someone else</dt><dd className="tabular-nums text-apple-text-secondary">{n(counts.duplicates)}</dd></div>}
                   {counts.excluded > 0 && <div className="flex justify-between gap-3"><dt className="text-apple-text-secondary">Removed by you</dt><dd className="tabular-nums text-apple-text-secondary">{n(counts.excluded)} <button type="button" className="ml-1 font-medium text-apple-blue hover:underline" onClick={() => setExcludeIds([])}>undo</button></dd></div>}
+                  {counts.excluded > 0 && <div className="flex justify-end"><button type="button" disabled={removing} className="font-medium text-apple-red hover:underline disabled:opacity-50" onClick={removeForGood}>Take them off {isEmail ? "email" : "texts"} for good</button></div>}
                 </dl>
               )}
               {!isEmail && counts && counts.matched > 0 && willSend < counts.matched * 0.2 && (
-                <p className="mt-3 rounded-apple-sm bg-apple-orange/10 p-2 text-apple-xs text-apple-text">Only {n(willSend)} of these {n(counts.matched)} people have agreed to texts. Email reaches far more of them.</p>
+                <p className="mt-3 rounded-apple-sm bg-apple-orange/10 p-2 text-apple-xs text-apple-text">Only {n(willSend)} of these {n(counts.matched)} people will get a text. The list below shows why each of the others is left out.</p>
               )}
             </div>
 
@@ -405,7 +427,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
                   )}
                 </div>
               )}
-              {isEmail && <p className="mt-2 text-[11px] text-apple-text-tertiary">Every email also carries the Tee24 header and an unsubscribe link that works without signing in{comms.bccEmail ? `. A copy of each one goes to ${comms.bccEmail}` : ""}. Anyone who unsubscribes is left out of later sends automatically.</p>}
+              {isEmail && <p className="mt-2 text-[11px] text-apple-text-tertiary">Every email also carries the Tee24 header and an unsubscribe link that works without signing in{comms.bccEmail ? `. A copy of each one goes to ${comms.bccEmail}` : ""}. Anyone who unsubscribes is taken off email automatically.</p>}
             </div>
 
             <div className="mt-4 space-y-2">
@@ -429,7 +451,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
         <div className="flex flex-wrap items-end justify-between gap-3 p-5 pb-3">
           <div>
             <h2 className="text-apple-base font-semibold text-apple-text">The list</h2>
-            <p className="text-apple-sm text-apple-text-secondary">{counts ? `${n(counts.matched)} matched · ${n(willSend)} will receive it` : "Loading…"}. Untick anyone you want to leave out.</p>
+            <p className="text-apple-sm text-apple-text-secondary">{counts ? `${n(counts.matched)} matched · ${n(willSend)} will receive it` : "Loading…"}. Untick anyone you want to leave out of this message.</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <div className="w-56"><Input placeholder="Search name, email or phone" value={search} onChange={(e) => { setSearch(e.target.value); setShown(PAGE); }} prefix={<Search className="h-4 w-4" />} /></div>
@@ -482,6 +504,8 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
           </div>
         )}
       </Card>
+
+      <RemovePeople locations={locations} version={listVersion} onChanged={() => setListVersion((v) => v + 1)} />
 
       {/* ── Recent ── */}
       <Card>

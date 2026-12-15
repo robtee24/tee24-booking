@@ -425,10 +425,18 @@ model Member {
   magicLinkLastSentAt DateTime?
 
   // Communication preferences
+  // On: this person gets news and offers by that channel. Off: they were taken off the
+  // message list or opted out (lib/message-consent.ts).
   optInEmailMarketing Boolean   @default(true)
   optInSmsMarketing   Boolean   @default(false)
+  // When they were opted in, and how: signup_form | mobile_app | admin_create | admin_edit |
+  // quo_inbound_optin | email_link | message_list | staff_bulk_opt_in (everyone on file on
+  // 2026-12-15, dated to their first enrollment).
   smsConsentAt        DateTime?
   smsConsentSource    String?
+  // A new record is opted in to email as it is created, so the date defaults to now.
+  emailConsentAt      DateTime? @default(now())
+  emailConsentSource  String?
 
   // Referral
   referralCode String? @unique

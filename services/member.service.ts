@@ -497,6 +497,8 @@ export async function createMember(input: CreateMemberInput) {
       membershipType: input.membershipType ?? null,
       joinDate: input.joinDate ?? new Date(),
       optInEmailMarketing: input.optInEmailMarketing ?? true,
+      // Opted in to email: the date defaults to now. Created with email off: no date.
+      emailConsentAt: input.optInEmailMarketing === false ? null : undefined,
       optInSmsMarketing: input.optInSmsMarketing ?? false,
       smsConsentAt: smsConsent ? new Date() : null,
       smsConsentSource: smsConsent ? input.smsConsentSource ?? "admin_create" : null,
@@ -569,6 +571,10 @@ export async function updateMember(memberId: string, patch: UpdateMemberInput, a
   if ((patch.optInSmsMarketing === true && !before.optInSmsMarketing) || (smsConsent === true && !before.smsConsentAt)) {
     data.smsConsentAt = new Date();
     data.smsConsentSource = "admin_edit";
+  }
+  if (patch.optInEmailMarketing === true && !before.optInEmailMarketing) {
+    data.emailConsentAt = new Date();
+    data.emailConsentSource = "admin_edit";
   }
   if (smsConsent === false) {
     data.smsConsentAt = null;

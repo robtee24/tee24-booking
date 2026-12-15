@@ -5,6 +5,7 @@
  */
 import { getPrisma } from "@/lib/db";
 import { membershipDisplayName } from "@/lib/membership-pricing";
+import { consentPatch } from "@/lib/message-consent";
 import { getVisitAllowance } from "@/services/visit-allowance.service";
 import { getActiveDevice, MobileError } from "@/services/mobile-auth.service";
 import { getBookingAccess } from "@/services/mobile-booking-access.service";
@@ -195,16 +196,19 @@ export async function requestCancellation(memberId: string, reason?: string) {
 }
 
 export async function updatePreferences(memberId: string, prefs: { optInSmsMarketing?: boolean; optInEmailMarketing?: boolean }) {
+  const prisma = getPrisma();
+  const before = await prisma.member.findUnique({ where: { id: memberId }, select: { optInSmsMarketing: true, optInEmailMarketing: true } });
+  const now = new Date();
+  // The opt-in date is only stamped when a switch actually goes from off to on, so saving the
+  // settings again never replaces the date someone was first opted in.
   const data: Record<string, unknown> = {};
   if (typeof prefs.optInSmsMarketing === "boolean") {
-    data.optInSmsMarketing = prefs.optInSmsMarketing;
-    if (prefs.optInSmsMarketing) {
-      data.smsConsentAt = new Date();
-      data.smsConsentSource = "mobile_app";
-    }
+    Object.assign(data, prefs.optInSmsMarketing && before?.optInSmsMarketing ? { optInSmsMarketing: true } : consentPatch("SMS", prefs.optInSmsMarketing, "mobile_app", now));
   }
-  if (typeof prefs.optInEmailMarketing === "boolean") data.optInEmailMarketing = prefs.optInEmailMarketing;
-  await getPrisma().member.update({ where: { id: memberId }, data });
+  if (typeof prefs.optInEmailMarketing === "boolean") {
+    Object.assign(data, prefs.optInEmailMarketing && before?.optInEmailMarketing ? { optInEmailMarketing: true } : consentPatch("EMAIL", prefs.optInEmailMarketing, "mobile_app", now));
+  }
+  await prisma.member.update({ where: { id: memberId }, data });
   return data;
 }
 
