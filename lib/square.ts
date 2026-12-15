@@ -620,6 +620,34 @@ export async function squareCreatePayment(creds: SquareCreds, input: {
   };
 }
 
+/**
+ * Payments Square holds that carry our reference (the invoice id) and were taken in a time window.
+ * Used to find out what became of a charge attempt we never got an answer for.
+ */
+export async function squareFindPaymentsByReference(creds: SquareCreds, input: { referenceId: string; from: Date; to: Date }): Promise<Array<SquarePaymentResult & { amountCents: number }>> {
+  const out: Array<SquarePaymentResult & { amountCents: number }> = [];
+  let cursor: string | undefined;
+  do {
+    const qs = new URLSearchParams({ begin_time: input.from.toISOString(), end_time: input.to.toISOString(), limit: "100" });
+    if (creds.locationId) qs.set("location_id", creds.locationId);
+    if (cursor) qs.set("cursor", cursor);
+    const data = await squareFetch(creds, `/v2/payments?${qs.toString()}`);
+    for (const p of data.payments ?? []) {
+      if (p.reference_id !== input.referenceId) continue;
+      out.push({
+        id: p.id,
+        status: p.status,
+        receiptUrl: p.receipt_url ?? null,
+        cardBrand: p.card_details?.card?.card_brand ?? null,
+        last4: p.card_details?.card?.last_4 ?? null,
+        amountCents: Number(p.amount_money?.amount ?? 0),
+      });
+    }
+    cursor = data.cursor || undefined;
+  } while (cursor);
+  return out;
+}
+
 export async function squareGetPayment(creds: SquareCreds, paymentId: string): Promise<SquarePaymentResult & { amountCents: number }> {
   const data = await squareFetch(creds, `/v2/payments/${encodeURIComponent(paymentId)}`);
   const p = data.payment;

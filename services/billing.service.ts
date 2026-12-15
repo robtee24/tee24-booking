@@ -40,16 +40,20 @@ import {
   squareCreateRefund,
   squareDisableCard,
   squareFailureReason,
+  squareFindPaymentsByReference,
+  squareGetPayment,
   SQUARE_NOT_CONNECTED,
   type SquareCreds,
 } from "@/lib/square";
 import { isMigrationFrozen } from "@/lib/migration-freeze";
-import type { Invoice, Location, Prisma } from "@prisma/client";
+import type { Charge, Invoice, Location, Prisma } from "@prisma/client";
 import { memberBaseUrl } from "@/lib/public-url";
 import { isRecurringMembership, oneTimeEndDate } from "@/lib/membership-pricing";
 import { collectedChargeWhere, sandboxLocationIds, settledRefundWhere } from "@/services/revenue.service";
 import { keepAlive } from "@/lib/background";
 import { isGuestPlan } from "@/lib/member-standing";
+import { refundCentsOffInvoice } from "@/lib/refund-accounting";
+import { ABANDONED_ATTEMPT_MS, openChargeAttempt, type AttemptHooks } from "@/services/charge-attempt.service";
 import { settleAfterGuestPassStarted } from "@/services/member-standing.service";
 
 // ---------------------------------------------------------------------------
@@ -580,6 +584,58 @@ async function cardChargeRoute(
   return { creds: route.creds, viaOtherAccount: route.viaOtherAccount, customerId: customerId ?? (route.viaOtherAccount ? undefined : (memberCustomerId ?? undefined)) };
 }
 
+/**
+ * What became of a charge attempt that never recorded an answer (the request died
+ * while Square was working). Square is asked: if it took the money, the charge
+ * is recorded and the invoice settled; if it has no payment, the attempt is
+ * closed as failed. If Square cannot be asked, nothing is assumed.
+ */
+async function settleAbandonedAttempt(pending: Charge): Promise<"paid" | "failed" | "unknown"> {
+  const prisma = getPrisma();
+  if (!pending.invoiceId || !pending.locationId) return "unknown";
+  try {
+    const route = await getSquareCredsForAccount(pending.locationId, pending.squareMerchantId);
+    if (!route.ok) return "unknown";
+    const found = pending.squarePaymentId
+      ? [await squareGetPayment(route.creds, pending.squarePaymentId)]
+      : await squareFindPaymentsByReference(route.creds, {
+          referenceId: pending.invoiceId,
+          from: new Date(pending.createdAt.getTime() - 60_000),
+          to: new Date(pending.createdAt.getTime() + ABANDONED_ATTEMPT_MS),
+        });
+    // Payments already recorded against another attempt are not this one's.
+    const recorded = new Set(
+      (await prisma.charge.findMany({ where: { squarePaymentId: { in: found.map((f) => f.id) }, id: { not: pending.id } }, select: { squarePaymentId: true } })).map((c) => c.squarePaymentId),
+    );
+    const mine = found.filter((f) => !recorded.has(f.id) && f.amountCents === pending.amountCents);
+    const taken = mine.find((f) => f.status === "COMPLETED" || f.status === "APPROVED");
+    if (taken) {
+      const done = await prisma.charge.updateMany({ where: { id: pending.id, status: "PENDING" }, data: { status: "SUCCEEDED", squarePaymentId: taken.id, failureReason: null } });
+      if (done.count === 1) {
+        void audit({ organizationId: pending.organizationId, action: "billing.charge", entityType: "Charge", entityId: pending.id, metadata: { recovered: true, squarePaymentId: taken.id, note: "attempt never recorded an answer; Square had taken the payment" } });
+        await onInvoicePaid(pending.invoiceId, { paidCents: pending.amountCents, method: "CARD", chargeId: pending.id });
+      }
+      return "paid";
+    }
+    if (mine.some((f) => f.status === "PENDING")) return "unknown"; // Square is still working on it
+    await prisma.charge.updateMany({ where: { id: pending.id, status: "PENDING" }, data: { status: "FAILED", failureReason: "The attempt never finished and Square has no payment for it" } });
+    return "failed";
+  } catch (e) {
+    console.warn("[billing] could not find out what became of charge attempt", pending.id, e);
+    return "unknown";
+  }
+}
+
+const CHARGE_ATTEMPT_HOOKS: AttemptHooks = {
+  settleAbandoned: settleAbandonedAttempt,
+  // A successful charge covers the invoice but the invoice was never marked paid (the request died in
+  // between). Settle it now; a charge from the last two minutes is still being settled by its own request.
+  onAlreadyCollected: async (charge) => {
+    if (!charge.invoiceId || Date.now() - charge.updatedAt.getTime() < 120_000) return;
+    await onInvoicePaid(charge.invoiceId, { paidCents: charge.amountCents, method: "CARD", chargeId: charge.id });
+  },
+};
+
 export type RunChargeInput = {
   invoiceId: string;
   paymentMethodId: string;
@@ -600,8 +656,8 @@ export type RunChargeInput = {
  * Run a charge against a member's card on file.
  * Persists a Charge row with the result of the Square call.
  *
- * Idempotency key: invoiceId + attempt count (prevents duplicate Square charges
- * even if our webhook retries).
+ * Idempotency key: invoiceId + attempt count. Only one attempt per invoice can be
+ * in flight at a time, so two requests can never both send a payment to Square.
  */
 export async function runCharge(input: RunChargeInput) {
   const prisma = getPrisma();
@@ -624,12 +680,9 @@ export async function runCharge(input: RunChargeInput) {
   // The card's own Square account, which is not always the invoice's location.
   const { creds: square, customerId, viaOtherAccount } = await cardChargeRoute(inv.locationId, pm, inv.member.squareCustomerId);
 
-  const attemptCount = await prisma.charge.count({ where: { invoiceId: inv.id } });
-  const idempotencyKey = `inv_${inv.id}_attempt_${attemptCount + 1}`;
-
-  // Optimistically write a PENDING charge so retries can dedupe
-  const charge = await prisma.charge.create({
-    data: {
+  // Hold the invoice: only one charge at a time may go to Square for it (see charge-attempt.service).
+  const charge = await openChargeAttempt(
+    {
       invoiceId: inv.id,
       memberId: inv.memberId,
       subscriptionId: inv.subscriptionId,
@@ -638,11 +691,10 @@ export async function runCharge(input: RunChargeInput) {
       locationId: inv.locationId,
       squareMerchantId: square.merchantId,
       amountCents,
-      status: "PENDING",
-      idempotencyKey,
-      attempt: attemptCount + 1,
     },
-  });
+    CHARGE_ATTEMPT_HOOKS,
+  );
+  const idempotencyKey = charge.idempotencyKey!;
 
   try {
     const result = await squareCreatePayment(square, {
@@ -774,10 +826,8 @@ export async function chargeInvoiceWithSource(input: {
   const amountCents = invoiceRemainingCents(inv);
   if (amountCents <= 0) throw new Error("Nothing to charge");
 
-  const attemptCount = await prisma.charge.count({ where: { invoiceId: inv.id } });
-  const idempotencyKey = `inv_${inv.id}_attempt_${attemptCount + 1}`;
-  const charge = await prisma.charge.create({
-    data: {
+  const charge = await openChargeAttempt(
+    {
       invoiceId: inv.id,
       memberId: inv.memberId,
       subscriptionId: inv.subscriptionId,
@@ -785,11 +835,10 @@ export async function chargeInvoiceWithSource(input: {
       locationId: inv.locationId,
       squareMerchantId: square.merchantId,
       amountCents,
-      status: "PENDING",
-      idempotencyKey,
-      attempt: attemptCount + 1,
     },
-  });
+    CHARGE_ATTEMPT_HOOKS,
+  );
+  const idempotencyKey = charge.idempotencyKey!;
 
   try {
     const result = await squareCreatePayment(square, {
@@ -1009,6 +1058,12 @@ export async function refundCharge(input: RefundInput) {
     throw new Error("Invalid refund amount");
   }
 
+  // What the invoice has collected so far across all its charges, less refunds already given.
+  const collectedNetBefore = charge.invoiceId
+    ? (await prisma.charge.findMany({ where: { invoiceId: charge.invoiceId, status: { in: ["SUCCEEDED", "PARTIALLY_REFUNDED"] } }, select: { amountCents: true, refunds: { select: { amountCents: true, status: true } } } }))
+        .reduce((s, c) => s + c.amountCents - c.refunds.filter((r) => r.status !== "FAILED" && r.status !== "REJECTED").reduce((x, r) => x + r.amountCents, 0), 0)
+    : 0;
+
   let squareRefundId: string | null = null;
   let status = "COMPLETED";
   if (input.asCredit) {
@@ -1049,8 +1104,13 @@ export async function refundCharge(input: RefundInput) {
     data: { status: totalRefundedOnCharge >= charge.amountCents ? "REFUNDED" : "PARTIALLY_REFUNDED" },
   });
 
-  if (charge.invoice) {
-    const totalRefunded = charge.invoice.refundedCents + input.amountCents;
+  // An invoice collected twice and refunded once is paid, not refunded: only what is given
+  // back beyond the extra payment comes off the invoice (see lib/refund-accounting).
+  const offInvoice = charge.invoice
+    ? refundCentsOffInvoice({ refundCents: input.amountCents, invoiceTotalCents: charge.invoice.totalCents, invoiceRefundedCents: charge.invoice.refundedCents, collectedNetCents: collectedNetBefore })
+    : 0;
+  if (charge.invoice && offInvoice > 0) {
+    const totalRefunded = charge.invoice.refundedCents + offInvoice;
     await prisma.invoice.update({
       where: { id: charge.invoice.id },
       data: {

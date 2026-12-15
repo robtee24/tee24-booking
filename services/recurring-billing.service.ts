@@ -32,6 +32,7 @@ import type { Prisma } from "@prisma/client";
 import { keepAlive } from "@/lib/background";
 import { isGuestPlan } from "@/lib/member-standing";
 import { settleAfterSubscriptionEnded } from "./member-standing.service";
+import { ChargeInProgressError } from "./charge-attempt.service";
 
 export const AD_HOC_PLAN_DESCRIPTION = "Ad-hoc recurring charge";
 
@@ -154,8 +155,13 @@ export async function handleUnpaidAtRenewal(
     try {
       await chargeInvoiceWithDefaultCard(outstanding.id, opts.actorId);
       return { invoiceId: outstanding.id, outcome: "recovered" };
-    } catch {
-      /* fall through to cancellation */
+    } catch (e) {
+      // Someone else is paying this invoice right now (or just did): that is not a failed payment,
+      // and must never end the membership. Leave it; the next run looks again.
+      if (e instanceof ChargeInProgressError) throw e;
+      const now = await prisma.invoice.findUnique({ where: { id: outstanding.id }, select: { status: true } });
+      if (now && ["PAID", "PARTIALLY_REFUNDED", "REFUNDED"].includes(now.status)) return { invoiceId: outstanding.id, outcome: "recovered" };
+      /* otherwise fall through to cancellation */
     }
   }
 

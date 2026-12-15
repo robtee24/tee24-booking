@@ -27,6 +27,7 @@ import { applyAccessState } from "@/lib/access-sync";
 import { adminNotify } from "@/lib/admin-notify";
 import { emitMemberEvent } from "@/lib/events";
 import { onInvoicePaid, onInvoiceChargeFailed, PAID_STATUSES } from "@/services/billing.service";
+import { invoiceRefundedTotal } from "@/lib/refund-accounting";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -153,8 +154,12 @@ async function dispatchSquareEvent(event: SquareEvent): Promise<void> {
       const chargeStatus = refundedCents >= charge.amountCents ? "REFUNDED" : refundedCents > 0 ? "PARTIALLY_REFUNDED" : charge.status;
       await prisma.charge.update({ where: { id: charge.id }, data: { status: chargeStatus } });
       if (charge.invoice) {
-        const invRefunded = await prisma.refund.aggregate({ where: { invoiceId: charge.invoice.id, status: "COMPLETED" }, _sum: { amountCents: true } });
-        const invRefundedCents = invRefunded._sum.amountCents ?? 0;
+        const [invRefunded, invCollected] = await Promise.all([
+          prisma.refund.aggregate({ where: { invoiceId: charge.invoice.id, status: "COMPLETED" }, _sum: { amountCents: true } }),
+          prisma.charge.aggregate({ where: { invoiceId: charge.invoice.id, status: { in: ["SUCCEEDED", "PARTIALLY_REFUNDED", "REFUNDED"] } }, _sum: { amountCents: true } }),
+        ]);
+        // An invoice collected twice and refunded once is paid, not refunded (see lib/refund-accounting).
+        const invRefundedCents = invoiceRefundedTotal({ invoiceTotalCents: charge.invoice.totalCents, collectedCents: invCollected._sum.amountCents ?? 0, refundedCents: invRefunded._sum.amountCents ?? 0 });
         await prisma.invoice.update({
           where: { id: charge.invoice.id },
           data: { refundedCents: invRefundedCents, status: invRefundedCents >= charge.invoice.totalCents ? "REFUNDED" : invRefundedCents > 0 ? "PARTIALLY_REFUNDED" : charge.invoice.status },

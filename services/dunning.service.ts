@@ -26,6 +26,7 @@ import {
 } from "./billing.service";
 import { RECURRING_MEMBERSHIP_WHERE, previewNextInvoiceCents } from "./recurring-billing.service";
 import type { Location } from "@prisma/client";
+import { ChargeInProgressError } from "./charge-attempt.service";
 
 export const LATE_FEE_LINE = "Late fee";
 export const UPCOMING_REMINDER_DAYS = 3;
@@ -131,7 +132,8 @@ export async function retryFailedPayments(now = new Date()): Promise<DunningResu
     try {
       await chargeInvoiceWithDefaultCard(inv.id);
       result.recovered++;
-    } catch {
+    } catch (e) {
+      if (e instanceof ChargeInProgressError) continue; // being paid right now by another request: not a failure
       result.stillFailing++;
       const after = await prisma.invoice.findUnique({ where: { id: inv.id }, select: { nextRetryAt: true, status: true } });
       if (after && after.status === "PAST_DUE" && !after.nextRetryAt) {
