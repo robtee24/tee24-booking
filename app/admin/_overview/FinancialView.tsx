@@ -13,6 +13,7 @@ import { getRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.s
 import { getBillingMonth, type BillingMonth } from "@/services/billing-month.service";
 import { GUEST_SOURCES, GUEST_SOURCE_HINTS } from "@/lib/billing-day";
 import { collectionRate, dayShortLabel, monthLongLabel } from "@/lib/billing-month";
+import { memberLifetimeValue } from "@/lib/overview-summary";
 import { ExpandableFigureTable, type FigureRow } from "@/components/admin/billing/ExpandableFigureTable";
 import { at, lastMonths, locationSeries, monthsBetween, safe, stackByLocation, sumOver, yearOverYear, type ViewProps } from "./shared";
 
@@ -81,16 +82,13 @@ export async function FinancialView({ locations, now }: ViewProps) {
   const ttmGross = sumOver(gross, ttmMonths);
   const ttmRefunds = sumOver(refunds, ttmMonths);
   const ttmPayments = sumOver(payments, ttmMonths);
-  const membersLastMonth = history.months.find((m) => m.ym === lastYm)?.active ?? 0;
-  const perMember = membersLastMonth > 0 ? lastMonth / membersLastMonth : 0;
+  // Revenue per member and lifetime value: what an average member pays a month, for as long as an average member stays.
+  const lifetime = memberLifetimeValue({ months: history.months, net, currentYm });
+  const { members: membersLastMonth, perMemberCents: perMember, lifetimeMonths } = lifetime;
   const owed = [...outstanding.values()].reduce((s, o) => s + o.cents, 0);
   const owedMembers = [...outstanding.values()].reduce((s, o) => s + o.members, 0);
   const scheduledCents = scheduled.reduce((s, d) => s + d.cents, 0);
   const scheduledCount = scheduled.reduce((s, d) => s + d.count, 0);
-  // Lifetime value: what an average member pays a month, for as long as an average member stays.
-  const recent = history.months.filter((m) => m.ym < currentYm).slice(-6);
-  const churn = recent.length ? recent.reduce((s, m) => s + (m.churnPct ?? 0), 0) / recent.length : 0;
-  const lifetimeMonths = churn > 0 ? 100 / churn : null;
 
   // Charts
   const byLocation = stackByLocation(revRows, locations, allMonths, (r) => (r.grossCents - r.refundedCents) / 100);

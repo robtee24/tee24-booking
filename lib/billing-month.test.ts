@@ -110,6 +110,26 @@ describe("summarizeMonth", () => {
     for (const f of [summary.toDate, summary.month]) expect(f.collectedCents + f.owedCents + f.writtenOffCents + f.refundedCents + f.toBillCents).toBe(f.expectedCents);
   });
 
+  it("counts a payment that failed apart from one that has simply not been charged yet", () => {
+    expect(line("2026-12-05")).toMatchObject({ owed: 1, failed: 1, failedCents: 10000 });
+    const s = summarizeMonth({
+      days,
+      today: "2026-12-13",
+      invoices: [
+        { dueDay: "2026-12-13", status: "SCHEDULED", totalCents: 10000, paidCents: 0, refundedCents: 0 },
+        { dueDay: "2026-12-10", status: "FAILED", totalCents: 6000, paidCents: 0, refundedCents: 0 },
+        // Part paid, the rest declined: only the rest is failed.
+        { dueDay: "2026-12-11", status: "PAST_DUE", totalCents: 10000, paidCents: 4000, refundedCents: 0 },
+        // Written off or paid: not a failed payment any more.
+        { dueDay: "2026-12-11", status: "CANCELLED", totalCents: 6000, paidCents: 0, refundedCents: 0 },
+        paid("2026-12-12", 10000),
+      ],
+      toBill: [],
+      money: [],
+    });
+    expect(s.month).toMatchObject({ owed: 3, owedCents: 22000, failed: 2, failedCents: 12000, writtenOffCents: 6000 });
+  });
+
   it("never counts more collected than was due", () => {
     const s = summarizeMonth({ days, today: "2026-12-13", invoices: [{ dueDay: "2026-12-02", status: "PAID", totalCents: 10000, paidCents: 20000, refundedCents: 0 }], toBill: [], money: [] });
     expect(s.month).toMatchObject({ expectedCents: 10000, collectedCents: 10000 });

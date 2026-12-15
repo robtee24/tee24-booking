@@ -66,6 +66,8 @@ export function dayShortLabel(day: string): string {
 /* ── Expected against collected ─────────────────────────────────────────── */
 
 const UNPAID = new Set(["SCHEDULED", "PAST_DUE", "FAILED"]);
+/** Unpaid because the payment did not go through, rather than not having been charged yet. */
+const PAYMENT_FAILED = new Set(["PAST_DUE", "FAILED"]);
 
 /** A renewal that has been invoiced. */
 export type RenewalInvoice = {
@@ -88,6 +90,9 @@ export type MonthFigures = {
   /** Invoiced and still unpaid. */
   owed: number;
   owedCents: number;
+  /** The part of `owed` where a payment was tried and did not go through (past due), not just waiting to be charged. */
+  failed: number;
+  failedCents: number;
   /** Given up on: the invoice was written off, usually when the membership ended unpaid. */
   writtenOff: number;
   writtenOffCents: number;
@@ -101,7 +106,7 @@ export type MonthFigures = {
 };
 
 export const NO_MONTH_FIGURES: MonthFigures = {
-  due: 0, expectedCents: 0, collectedCents: 0, owed: 0, owedCents: 0, writtenOff: 0, writtenOffCents: 0, refundedCents: 0, toBill: 0, toBillCents: 0, takenCents: 0,
+  due: 0, expectedCents: 0, collectedCents: 0, owed: 0, owedCents: 0, failed: 0, failedCents: 0, writtenOff: 0, writtenOffCents: 0, refundedCents: 0, toBill: 0, toBillCents: 0, takenCents: 0,
 };
 
 export type MonthDayLine = MonthFigures & { day: string; future: boolean; isToday: boolean };
@@ -145,6 +150,10 @@ export function summarizeMonth(input: {
     if (UNPAID.has(inv.status)) {
       line.owed += 1;
       line.owedCents += rest;
+      if (PAYMENT_FAILED.has(inv.status)) {
+        line.failed += 1;
+        line.failedCents += rest;
+      }
     } else if (inv.status === "CANCELLED") {
       line.writtenOff += 1;
       line.writtenOffCents += rest;

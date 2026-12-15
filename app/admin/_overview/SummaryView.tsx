@@ -7,11 +7,14 @@ import { Kpi, Note, change, num, usd } from "@/components/admin/overview/parts";
 import { LocationRowActions } from "@/components/admin/staff/LocationRowActions";
 import { rangeBounds, rangeDates, type RangeKey } from "@/components/admin/staff/DateRangeSelect";
 import { adminRoutes } from "@/lib/admin/routes";
-import { addMonths, blendCurrentMonth, fillMonths, forecastMonthly, monthLabel, trimLeadingZeros, ymOf } from "@/lib/forecast";
+import { collectionRate } from "@/lib/billing-month";
+import { addMonths, blendCurrentMonth, fillMonths, forecastMonthly, monthLabel, trimLeadingZeros, ymOf, type MonthValue } from "@/lib/forecast";
+import { memberLifetimeValue, recurringThisMonth, visitsPerMember, yearOutlook } from "@/lib/overview-summary";
+import { getBillingMonth, type BillingMonth } from "@/services/billing-month.service";
 import { getScheduledThisMonth } from "@/services/dashboard.service";
 import {
-  buildMembershipHistory, firstTimeMembersBetween, getMemberships, getOutstanding, getRevenueByMonth, getStatusCounts, getTodayStats, getVisitPatterns, monthProgress, sumByMonth,
-  type MembershipRow, type RevenueMonthRow, type StatusCounts, type TodayStats, type VisitPatterns,
+  buildMembershipHistory, firstTimeMembersBetween, getMemberships, getOutstanding, getRevenueByMonth, getStatusCounts, getTodayStats, getVisitPatterns, getVisitsByMonth, monthProgress, sumByMonth,
+  type MembershipRow, type RevenueMonthRow, type StatusCounts, type TodayStats, type VisitMonthRow, type VisitPatterns,
 } from "@/services/org-analytics.service";
 import { getRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.service";
 import { lastMonths, locationSeries, safe, stackByLocation, type ViewProps } from "./shared";
@@ -24,8 +27,10 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
   const bounds = rangeBounds(range, now);
   const showPending = range === "ytd" || range === "mtd";
 
-  const [revenue, pending, status, today, revRows, memberships, patterns, outstanding] = await Promise.all([
-    safe("revenue", () => getRevenue({ locationIds: ids, start: bounds.start, end: bounds.end }), { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() }),
+  const noRevenue = { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() };
+
+  const [revenue, pending, status, today, revRows, memberships, patterns, outstanding, billing, visitMonths, ytd] = await Promise.all([
+    safe("revenue", () => getRevenue({ locationIds: ids, start: bounds.start, end: bounds.end }), noRevenue),
     showPending ? safe("scheduled", () => getScheduledThisMonth(ids, now), { cents: 0, count: 0 }) : Promise.resolve({ cents: 0, count: 0 }),
     safe("status", () => getStatusCounts(ids), new Map<string, StatusCounts>()),
     safe("today", () => getTodayStats(ids, now), EMPTY_TODAY),
@@ -33,6 +38,11 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
     safe("memberships", () => getMemberships(ids), [] as MembershipRow[]),
     safe("visits", () => getVisitPatterns(ids, 30, now), EMPTY_PATTERNS),
     safe("outstanding", () => getOutstanding(ids), new Map<string, { cents: number; invoices: number; members: number }>()),
+    // This calendar month's renewals, one location at a time (each on its own clock): the figures on Billing → Month.
+    Promise.all(locations.map((l) => safe(`month ${l.slug}`, () => getBillingMonth({ locationId: l.id, now }), null as BillingMonth | null))),
+    safe("visits by month", () => getVisitsByMonth(ids), { rows: [] as VisitMonthRow[], uniqueMembers: [] as MonthValue[] }),
+    // The year so far, counted as on the Financial tab.
+    safe("ytd", () => getRevenue({ locationIds: ids, start: new Date(now.getFullYear(), 0, 1), end: new Date(now.getTime() + 1) }), noRevenue),
   ]);
 
   const history = buildMembershipHistory(memberships, now);
@@ -91,6 +101,31 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
     outlook.points[0] = blendCurrentMonth(outlook.points[0], { toDate, progress: monthProgress(now), mode: "sum", previous: netByMonth[netByMonth.length - 1].value, integer: true });
   }
 
+  // This calendar month's recurring payments: renewals due in the month, and what has become of them.
+  const billingMonths = billing.filter((m): m is BillingMonth => m != null);
+  const hasMonth = billingMonths.length > 0;
+  const recurring = recurringThisMonth(billingMonths.map((m) => m.summary));
+  const recurringByLoc = new Map(billingMonths.map((m) => [m.location.id, m.summary.month.expectedCents]));
+  const monthName = new Date(`${billingMonths[0]?.when.month ?? currentYm}-15T12:00:00Z`).toLocaleDateString("en-US", { month: "long", timeZone: "UTC" });
+  const collectedRate = collectionRate({ expectedCents: recurring.dueSoFarCents, collectedCents: recurring.collectedCents });
+  const lostCents = recurring.writtenOffCents + recurring.refundedCents;
+
+  // The year: what is in, and what the Forecast tab expects it to come to.
+  const thisYear = Number(currentYm.slice(0, 4));
+  const ytdCents = ytd.total.netCents;
+  const netToDate = sumByMonth(revRows, (r) => (r.grossCents - r.refundedCents) / 100).find((m) => m.ym === currentYm)?.value ?? 0;
+  const yearForecast = yearOutlook({ history: netByMonth.map((m) => ({ ym: m.ym, value: Math.round(m.value) })), currentYm, toDate: Math.round(netToDate), progress: monthProgress(now) });
+  // Never less than what has already been collected.
+  const yearExpectedCents = yearForecast ? Math.max(yearForecast.expected * 100, ytdCents) : null;
+
+  // Visits per member this month, and what a member is worth over their stay.
+  const lastYm = addMonths(currentYm, -1);
+  const visitsIn = (ym: string) => visitMonths.rows.filter((r) => r.ym === ym).reduce((s, r) => s + r.visits, 0);
+  const visitsThisMonth = visitsIn(currentYm);
+  const uses = visitsPerMember({ visits: visitsThisMonth, members: membersNow, progress: monthProgress(now) });
+  const usesLastMonth = lastMonthEnd > 0 ? visitsIn(lastYm) / lastMonthEnd : null;
+  const lifetime = memberLifetimeValue({ months: history.months, net: sumByMonth(revRows, (r) => r.grossCents - r.refundedCents), currentYm });
+
   const revMap = revenue.byLocation;
   const hqId = locations[0]?.id ?? null;
   const rangeLabel = range === "mtd" ? "this month" : bounds.label.toLowerCase();
@@ -99,17 +134,57 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
     <div className="space-y-6">
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <Kpi label="Active members" value={num(totals.active)} hint={`${num(totals.frozen)} frozen · ${num(totals.guests)} guests on file`} href={viewHref("members")} />
-        <Kpi label="Monthly recurring revenue" value={usd(history.mrrCents)} hint={`${usd(history.mrrCents * 12)} a year at today's memberships`} href={viewHref("financial")} />
+        <Kpi
+          label={`Recurring revenue expected · ${monthName}`}
+          value={hasMonth ? usd(recurring.expectedCents) : "—"}
+          hint={hasMonth ? `${num(recurring.due)} renewal${recurring.due === 1 ? "" : "s"} due in ${monthName}${recurring.toComeCents > 0 ? ` · ${usd(recurring.toComeCents)} still to be charged` : ""}` : "Could not be loaded"}
+          href={viewHref("financial")}
+        />
+        <Kpi
+          label={`Recurring collected · ${monthName}`}
+          value={hasMonth ? usd(recurring.collectedCents) : "—"}
+          hint={hasMonth ? [collectedRate != null ? `${Math.min(100, collectedRate).toFixed(1)}% of the ${usd(recurring.dueSoFarCents)} due so far` : "Nothing due yet", lostCents > 0 ? `${usd(lostCents)} written off or refunded` : null].filter(Boolean).join(" · ") : undefined}
+          href={viewHref("financial")}
+        />
+        <Kpi
+          label={`Failed payments · ${monthName}`}
+          value={hasMonth ? usd(recurring.failedCents) : "—"}
+          hint={hasMonth ? `${num(recurring.failed)} renewal${recurring.failed === 1 ? "" : "s"} due this month, still unpaid · older balances not counted` : undefined}
+          href={viewHref("members")}
+        />
         <Kpi
           label={`Revenue · ${range === "mtd" ? "this month" : bounds.label}`}
           value={usd(revenue.total.netCents)}
           hint={showPending && pending.cents > 0 ? `${usd(pending.cents)} more scheduled this month (${usd(revenue.total.netCents + pending.cents)} in all)` : rangeDates(bounds)}
           href={viewHref("financial")}
         />
+        <Kpi label={`Collected · ${thisYear} to date`} value={usd(ytdCents)} hint="Every payment less refunds, since January 1" href={viewHref("financial")} />
+        <Kpi
+          label={`Expected for ${thisYear}`}
+          value={yearExpectedCents != null ? usd(yearExpectedCents) : "—"}
+          hint={
+            yearForecast && yearExpectedCents != null
+              ? `${usd(Math.max(0, yearExpectedCents - ytdCents))} more by December 31, from the forecast · likely ${usd(Math.max(yearForecast.low * 100, ytdCents))} – ${usd(Math.max(yearForecast.high * 100, ytdCents))}`
+              : "Needs a finished month to forecast from"
+          }
+          href={viewHref("forecast")}
+        />
+        <Kpi
+          label="Lifetime value of a member"
+          value={lifetime.valueCents != null ? usd(lifetime.valueCents) : "—"}
+          hint={lifetime.lifetimeMonths != null ? `${usd(lifetime.perMemberCents)} a month for about ${lifetime.lifetimeMonths.toFixed(1)} months` : "Not enough history yet"}
+          href={viewHref("financial")}
+        />
         <Kpi label={`New members · ${rangeLabel}`} value={num(totals.newMembers)} hint="First membership started in the period" href={viewHref("members")} />
         <Kpi label="Visits today" value={num(totals.visitsToday)} hint={`${num(visits7)} in 7 days · ${num(visits30)} in 30 days`} href={viewHref("usage")} />
         <Kpi label="Members, change this month" value={`${membersNow - lastMonthEnd >= 0 ? "+" : "−"}${num(Math.abs(membersNow - lastMonthEnd))}`} delta={change(membersNow, lastMonthEnd)} deltaLabel="against the end of last month" hint={`${num(membersNow)} memberships running`} href={viewHref("members")} />
-        <Kpi label="Past due" value={usd(totals.owed)} hint={`${num(totals.owedMembers)} member${totals.owedMembers === 1 ? "" : "s"} with an unpaid invoice`} href={viewHref("members")} />
+        <Kpi
+          label={`Visits per member · ${monthName}`}
+          value={uses.soFar != null ? uses.soFar.toFixed(1) : "—"}
+          hint={[`${num(visitsThisMonth)} visits over ${num(membersNow)} members so far`, uses.pace != null ? `on pace for ${uses.pace.toFixed(1)}` : null, usesLastMonth != null ? `${monthLabel(lastYm)} was ${usesLastMonth.toFixed(1)}` : null].filter(Boolean).join(" · ")}
+          href={viewHref("usage")}
+        />
+        <Kpi label="Past due, all months" value={usd(totals.owed)} hint={`${num(totals.owedMembers)} member${totals.owedMembers === 1 ? "" : "s"} with an unpaid invoice, however old`} href={viewHref("members")} />
         <Kpi label="New leads · 30 days" value={num(totals.leads)} hint={`${num(totals.atRisk)} members at risk of leaving`} />
       </div>
 
@@ -143,7 +218,7 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
       </Card>
 
       <Card padded={false}>
-        <CardHeader title="By location" subtitle={`Revenue and new members for ${rangeLabel} · everything else as of now`} className="p-5 pb-3" />
+        <CardHeader title="By location" subtitle={`Revenue and new members for ${rangeLabel} · recurring expected is ${monthName}'s renewals · everything else as of now`} className="p-5 pb-3" />
         {locations.length === 0 ? (
           <p className="px-5 pb-5 text-apple-sm text-apple-text-tertiary">No locations accessible.</p>
         ) : (
@@ -155,7 +230,7 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
                   <th className="px-3 py-2 text-right">Active</th>
                   <th className="px-3 py-2 text-right">Frozen</th>
                   <th className="px-3 py-2 text-right">Guests</th>
-                  <th className="px-3 py-2 text-right">Monthly recurring</th>
+                  <th className="px-3 py-2 text-right">Recurring expected</th>
                   <th className="px-3 py-2 text-right">Revenue</th>
                   <th className="px-3 py-2 text-right">New</th>
                   <th className="px-3 py-2 text-right">Leads 30d</th>
@@ -183,7 +258,7 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
                       <td className="px-3 py-2.5 text-right tabular-nums">{num(s?.active ?? 0)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{num(s?.frozen ?? 0)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{num(s?.guests ?? 0)}</td>
-                      <td className="px-3 py-2.5 text-right tabular-nums">{usd(history.mrrByLocation.get(l.id) ?? 0)}</td>
+                      <td className="px-3 py-2.5 text-right tabular-nums">{recurringByLoc.has(l.id) ? usd(recurringByLoc.get(l.id) ?? 0) : "—"}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{usd(revMap.get(l.id)?.netCents ?? 0)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{num(newByLoc.get(l.id) ?? 0)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{num(today.leads30d.get(l.id) ?? 0)}</td>
@@ -202,7 +277,7 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
                     <td className="px-3 py-2.5 text-right tabular-nums">{num(totals.active)}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{num(totals.frozen)}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{num(totals.guests)}</td>
-                    <td className="px-3 py-2.5 text-right tabular-nums">{usd(history.mrrCents)}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums">{hasMonth ? usd(recurring.expectedCents) : "—"}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{usd(revenue.total.netCents)}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{num(totals.newMembers)}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{num(totals.leads)}</td>
