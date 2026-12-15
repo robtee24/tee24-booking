@@ -58,11 +58,10 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
         leads: t.leads + (today.leads30d.get(l.id) ?? 0),
         atRisk: t.atRisk + (today.atRisk.get(l.id) ?? 0),
         owed: t.owed + (outstanding.get(l.id)?.cents ?? 0),
-        owedMembers: t.owedMembers + (outstanding.get(l.id)?.members ?? 0),
         newMembers: t.newMembers + (newByLoc.get(l.id) ?? 0),
       };
     },
-    { active: 0, frozen: 0, guests: 0, visitsToday: 0, leads: today.unassignedLeads30d, atRisk: 0, owed: 0, owedMembers: 0, newMembers: 0 },
+    { active: 0, frozen: 0, guests: 0, visitsToday: 0, leads: today.unassignedLeads30d, atRisk: 0, owed: 0, newMembers: 0 },
   );
 
   // Trends
@@ -184,8 +183,6 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
           hint={[`${num(visitsThisMonth)} visits over ${num(membersNow)} members so far`, uses.pace != null ? `on pace for ${uses.pace.toFixed(1)}` : null, usesLastMonth != null ? `${monthLabel(lastYm)} was ${usesLastMonth.toFixed(1)}` : null].filter(Boolean).join(" · ")}
           href={viewHref("usage")}
         />
-        <Kpi label="Past due, all months" value={usd(totals.owed)} hint={`${num(totals.owedMembers)} member${totals.owedMembers === 1 ? "" : "s"} with an unpaid invoice, however old`} href={viewHref("members")} />
-        <Kpi label="New leads · 30 days" value={num(totals.leads)} hint={`${num(totals.atRisk)} members at risk of leaving`} />
       </div>
 
       <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
