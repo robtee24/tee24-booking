@@ -48,6 +48,8 @@ export type AuditAction =
   // Mobile app
   | "device.bind" | "device.unlock" | "device.transfer-request" | "device.transfer-approve" | "device.transfer-deny"
   | "door.mobile-unlock" | "door.mobile-unlock-denied"
+  // Reservations
+  | "booking.cancel"
   // Events
   | "event.create" | "event.update" | "event.delete"
   // League

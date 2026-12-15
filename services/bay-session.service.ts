@@ -41,6 +41,7 @@ import { getPrisma } from "@/lib/db";
 import { toE164 } from "@/lib/phone";
 import { emitMemberEvent } from "@/lib/events";
 import { personConditions } from "@/lib/booking-person";
+import type { CancelVia } from "@/lib/booking-cancellation";
 import { kioskSwitches } from "@/lib/kiosk-switches";
 import { findMemberByPhone } from "@/services/mobile-auth.service";
 import { getBookingAccess, GUEST_PLAY_FEE_CENTS, UNAUTHORIZED_GUEST_FEE_CENTS } from "@/services/mobile-booking-access.service";
@@ -320,7 +321,7 @@ async function startSession(
   const at = await findElsewhere(guard.person, deviceId, now);
   if (!at) return session;
   await prisma.baySession.updateMany({ where: { id: session.id, endedAt: null }, data: { endedAt: now, endReason: "CANCELLED" } });
-  if (guard.createdBookingId) await prisma.booking.updateMany({ where: { id: guard.createdBookingId, canceledAt: null }, data: { canceledAt: now } });
+  if (guard.createdBookingId) await prisma.booking.updateMany({ where: { id: guard.createdBookingId, canceledAt: null }, data: { canceledAt: now, canceledVia: "KIOSK_SIGN_IN" satisfies CancelVia } });
   console.log(`[bay-session] device ${deviceId}: sign-in undone, already in use on bay ${at.bayNumber}`);
   throw elsewhereError(at, "you");
 }

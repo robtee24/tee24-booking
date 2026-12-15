@@ -36,6 +36,7 @@ const SOURCE_LABELS: Record<string, string> = {
   "booking.confirmation": "Booking confirmation",
   "booking.updated": "Booking updated",
   "booking.reminder": "Booking reminder",
+  "booking.cancelled": "Booking cancelled",
   "billing.receipt": "Receipt",
   "billing.pay-link": "Payment link",
   "billing.year-end-summary": "Year-end summary",

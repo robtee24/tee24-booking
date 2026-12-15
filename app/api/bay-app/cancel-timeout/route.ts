@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getPrisma } from '@/lib/db';
+import type { CancelVia } from '@/lib/booking-cancellation';
 import { kioskSwitches } from '@/lib/kiosk-switches';
 
 export const runtime = 'nodejs';
@@ -81,7 +82,7 @@ export async function POST(req: Request) {
     // Re-check atomically so a check-in racing with the timeout wins.
     const result = await prisma.booking.updateMany({
       where: { id: bookingId, canceledAt: null, checkedInAt: null },
-      data: { canceledAt: new Date() },
+      data: { canceledAt: new Date(), canceledVia: "KIOSK_TIMEOUT" satisfies CancelVia },
     });
     if (result.count === 0) {
       return NextResponse.json({ ok: true, cancelled: false, reason: 'state changed' });

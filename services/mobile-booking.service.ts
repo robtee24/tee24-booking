@@ -216,7 +216,7 @@ export async function cancelMemberBooking(memberId: string, bookingId: string) {
   if (!owns) throw new MobileError("That reservation isn't yours", 403, "FORBIDDEN");
   if (booking.canceledAt) throw new MobileError("Already cancelled", 410, "ALREADY_CANCELLED");
   if (booking.start < new Date()) throw new MobileError("This reservation has already started", 400, "ALREADY_STARTED");
-  await cancelBooking(bookingId);
+  await cancelBooking(bookingId, { via: "MEMBER_APP", memberId });
   if (booking.guestInvoiceId) {
     const inv = await prisma.invoice.findUnique({ where: { id: booking.guestInvoiceId }, select: { status: true } });
     if (inv && ["SCHEDULED", "PAST_DUE", "FAILED"].includes(inv.status)) await writeOffInvoice(booking.guestInvoiceId, { reason: "Reservation cancelled by member" }).catch(() => null);

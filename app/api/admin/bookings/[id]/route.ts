@@ -61,7 +61,7 @@ export async function DELETE(req: NextRequest) {
     const guard = await guardBooking(id);
     if (!guard.ok) return guard.response;
 
-    await cancelBooking(id);
+    await cancelBooking(id, { via: "ADMIN", adminId: guard.admin.id });
     return new NextResponse(null, { status: 204 });
   } catch (err: any) {
     console.error("[DELETE /api/admin/bookings/[id]] Error:", err);

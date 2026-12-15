@@ -221,6 +221,12 @@ model Booking {
   email           String
   managementToken String    @unique @default(uuid())
   canceledAt      DateTime?
+  // How it was cancelled: MANAGE_LINK | MEMBER_APP | ADMIN | KIOSK_TIMEOUT | KIOSK_SIGN_IN
+  // (lib/booking-cancellation.ts). Null on cancellations made before this was recorded.
+  canceledVia       String?
+  // The staff member who cancelled it, when canceledVia is ADMIN.
+  canceledByAdminId String?
+  canceledByAdmin   Admin?  @relation("BookingCanceledBy", fields: [canceledByAdminId], references: [id], onDelete: SetNull)
   checkedInAt     DateTime?
 
   // Optional link to the member who made this booking
@@ -268,6 +274,7 @@ model Admin {
   permissions AdminPermission[]
   auditLogs   AuditLog[]
   tasks       Task[]
+  canceledBookings Booking[] @relation("BookingCanceledBy")
 }
 
 model AdminLocation {

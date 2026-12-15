@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { MERGE_FIELDS } from "@/lib/template-vars";
+import { DEFAULT_CANCELLATION_TEXT } from "@/lib/booking-cancellation";
 
 /* ----------------------------- Types ----------------------------- */
 type ScheduledItem = {
@@ -24,6 +25,9 @@ type LoadedData = {
   };
   changeNotifications: {
     email: { enabled: boolean; template: string };
+    sms: { enabled: boolean; template: string };
+  };
+  cancellationNotifications?: {
     sms: { enabled: boolean; template: string };
   };
 };
@@ -249,6 +253,8 @@ export default function NotificationsPage() {
   const [changeEmailTpl, setChangeEmailTpl] = useState('');
   const [changeSmsEnabled, setChangeSmsEnabled] = useState(false);
   const [changeSmsTpl, setChangeSmsTpl] = useState('');
+  const [cancelSmsEnabled, setCancelSmsEnabled] = useState(true);
+  const [cancelSmsTpl, setCancelSmsTpl] = useState(DEFAULT_CANCELLATION_TEXT);
   const [emailNotifs, setEmailNotifs] = useState<ScheduledItem[]>([]);
   const [textNotifs, setTextNotifs] = useState<ScheduledItem[]>([]);
 
@@ -273,6 +279,8 @@ export default function NotificationsPage() {
         setChangeEmailTpl(data.changeNotifications?.email?.template ?? '');
         setChangeSmsEnabled(!!data.changeNotifications?.sms?.enabled);
         setChangeSmsTpl(data.changeNotifications?.sms?.template ?? '');
+        setCancelSmsEnabled(data.cancellationNotifications?.sms?.enabled ?? true);
+        setCancelSmsTpl(data.cancellationNotifications?.sms?.template ?? DEFAULT_CANCELLATION_TEXT);
 
         const emails = [...(data.notifications.emails ?? [])]
           .sort((a, b) => a.orderIndex - b.orderIndex)
@@ -308,6 +316,9 @@ export default function NotificationsPage() {
         changeNotifications: {
           email: { enabled: changeEmailEnabled, template: changeEmailTpl },
           sms: { enabled: changeSmsEnabled, template: changeSmsTpl },
+        },
+        cancellationNotifications: {
+          sms: { enabled: cancelSmsEnabled, template: cancelSmsTpl },
         },
         notifications: {
           emails: emails.map(stripClientOnlyFields),
@@ -478,7 +489,31 @@ export default function NotificationsPage() {
         </div>
       </section>
 
-      {/* ─── Section 3: Scheduled Reminders ─── */}
+      {/* ─── Section 3: Cancellation Confirmation ─── */}
+      <section className="card overflow-hidden">
+        <div className="border-b border-apple-divider bg-apple-fill-secondary/50 px-6 py-4">
+          <div className="flex items-center gap-3">
+            <span className="flex h-8 w-8 items-center justify-center rounded-full bg-apple-red/10">
+              <svg className="h-4 w-4 text-apple-red" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M9.75 9.75l4.5 4.5m0-4.5l-4.5 4.5M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
+            </span>
+            <div>
+              <h2 className="text-apple-lg font-semibold text-apple-text">Cancellation Confirmation</h2>
+              <p className="text-apple-sm text-apple-text-secondary">Sent when a reservation that has not ended is cancelled from the link in a message, in the Tee24 app, or by staff. Not sent when the bay kiosk cancels a reservation nobody checked in to.</p>
+            </div>
+          </div>
+        </div>
+        <div className="grid gap-6 p-6 lg:grid-cols-2">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <label className="text-apple-sm font-semibold text-apple-text">Text Message <span className="font-normal text-apple-text-tertiary">· app push when installed</span></label>
+              <ToggleSwitch checked={cancelSmsEnabled} onChange={setCancelSmsEnabled} />
+            </div>
+            <SmsTextArea value={cancelSmsTpl} onChange={setCancelSmsTpl} />
+          </div>
+        </div>
+      </section>
+
+      {/* ─── Section 4: Scheduled Reminders ─── */}
       <section className="card overflow-hidden">
         <div className="border-b border-apple-divider bg-apple-fill-secondary/50 px-6 py-4">
           <div className="flex items-center gap-3">

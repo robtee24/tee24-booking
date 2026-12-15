@@ -3,11 +3,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getPrisma } from '@/lib/db';
 import { MERGE_FIELDS } from "@/lib/template-vars";
 import { requireLocationAdminApi } from "@/lib/api-auth";
+import { cancellationTextSetting } from "@/lib/booking-cancellation";
 
 export const dynamic = 'force-dynamic';
 
 const CHANNEL = { EMAIL: 'EMAIL', TEXT: 'TEXT' } as const;
-const KIND = { CONFIRMATION: 'CONFIRMATION', NOTIFICATION: 'NOTIFICATION', CHANGE: 'CHANGE' } as const;
+const KIND = { CONFIRMATION: 'CONFIRMATION', NOTIFICATION: 'NOTIFICATION', CHANGE: 'CHANGE', CANCELLATION: 'CANCELLATION' } as const;
 
 // GET: load current config
 export async function GET(
@@ -102,6 +103,11 @@ export async function GET(
       (r) => r.kind === KIND.CHANGE && r.channel === CHANNEL.TEXT
     );
 
+    // Cancellation text: a location that has never saved one gets the default, on.
+    const cancelText = cancellationTextSetting(
+      rows.find((r) => r.kind === KIND.CANCELLATION && r.channel === CHANNEL.TEXT)
+    );
+
     return NextResponse.json({
       location,
       confirmations: {
@@ -127,6 +133,9 @@ export async function GET(
           enabled: changeText?.enabled ?? false,
           template: changeText?.template ?? '',
         },
+      },
+      cancellationNotifications: {
+        sms: { enabled: cancelText.enabled, template: cancelText.template },
       },
       mergeFields: MERGE_FIELDS,
     });
@@ -168,6 +177,10 @@ export async function POST(
       : [];
     const chEmail = body?.changeNotifications?.email ?? { enabled: false, template: '' };
     const chSms = body?.changeNotifications?.sms ?? { enabled: false, template: '' };
+    // A page loaded before this setting existed saves without it: keep the default rather than switch it off.
+    const cancelSms = cancellationTextSetting(body?.cancellationNotifications?.sms
+      ? { enabled: !!body.cancellationNotifications.sms.enabled, template: String(body.cancellationNotifications.sms.template ?? '') }
+      : null);
 
     await getPrisma().$transaction(async (tx) => {
       await tx.notification.deleteMany({ where: { locationId: location.id } });
@@ -209,6 +222,16 @@ export async function POST(
           hoursBefore: 0,
           enabled: !!chSms.enabled,
           template: String(chSms.template ?? ''),
+          order: 0,
+        },
+        // cancellation text
+        {
+          locationId: location.id,
+          kind: KIND.CANCELLATION,
+          channel: CHANNEL.TEXT,
+          hoursBefore: 0,
+          enabled: cancelSms.enabled,
+          template: cancelSms.template,
           order: 0,
         },
         // scheduled emails

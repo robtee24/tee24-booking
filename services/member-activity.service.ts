@@ -8,6 +8,7 @@
 // Reservations made before members had accounts carry no member id, so they are
 // matched the way the door check-in does it: by the member's email or phone.
 import { getPrisma } from "@/lib/db";
+import { cancellationActivity } from "@/lib/booking-cancellation";
 import type { Prisma } from "@prisma/client";
 
 export type ActivityKind = "check-in" | "reservation" | "door";
@@ -169,7 +170,12 @@ export async function listMemberActivity(
       ? prisma.booking.findMany({ where: { AND: [bookingWhere, older ? { createdAt: older } : {}] }, orderBy: { createdAt: "desc" }, take, select: bookingSelect })
       : [],
     want("reservation")
-      ? prisma.booking.findMany({ where: { AND: [bookingWhere, { canceledAt: older ? older : { not: null } }] }, orderBy: { canceledAt: "desc" }, take, select: bookingSelect })
+      ? prisma.booking.findMany({
+          where: { AND: [bookingWhere, { canceledAt: older ? older : { not: null } }] },
+          orderBy: { canceledAt: "desc" },
+          take,
+          select: { ...bookingSelect, canceledVia: true, canceledByAdmin: { select: { name: true } } },
+        })
       : [],
     want("reservation")
       ? prisma.bookingCompanion.findMany({
@@ -227,15 +233,19 @@ export async function listMemberActivity(
       location: b.Location.name,
       tone: "default" as const,
     })),
-    cancelled.map((b) => ({
-      id: `cancelled:${b.id}`,
-      kind: "reservation" as const,
-      at: b.canceledAt!.toISOString(),
-      title: "Cancelled a reservation",
-      details: slotDetails(b),
-      location: b.Location.name,
-      tone: "muted" as const,
-    })),
+    cancelled.map((b) => {
+      // Who cancelled it: the member, staff, or the kiosk.
+      const by = cancellationActivity(b.canceledVia, b.canceledByAdmin?.name);
+      return {
+        id: `cancelled:${b.id}`,
+        kind: "reservation" as const,
+        at: b.canceledAt!.toISOString(),
+        title: by.title,
+        details: [...slotDetails(b), ...(by.detail ? [by.detail] : [])],
+        location: b.Location.name,
+        tone: "muted" as const,
+      };
+    }),
     joined.map((c) => ({
       id: `joined:${c.id}`,
       kind: "reservation" as const,

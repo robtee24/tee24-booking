@@ -13,6 +13,9 @@ import {
   simultaneousBookingMessage,
 } from "@/lib/booking-rules";
 import { checkBookingLimits, identifyByFrom, personConditions } from "@/lib/booking-person";
+import { audit } from "@/lib/audit";
+import { buildTemplateVars } from "@/lib/template-vars";
+import { cancellationTextSetting, shouldSendCancellationText, type CancelVia } from "@/lib/booking-cancellation";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PUBLIC + ADMIN: CREATE BOOKING (unified + now supports admin bay selection)
@@ -389,14 +392,106 @@ export async function adminUpdateBooking(input: AdminUpdateBookingInput) {
 // ─────────────────────────────────────────────────────────────────────────────
 // CANCEL & ADMIN DAY VIEW
 // ─────────────────────────────────────────────────────────────────────────────
-export async function cancelBooking(bookingId: string) {
-  const booking = await getPrisma().booking.findUnique({ where: { id: bookingId } });
+/** Who is cancelling: how, and the staff member or member doing it when one is signed in. */
+export type CancelBookingBy = { via: Exclude<CancelVia, "KIOSK_TIMEOUT" | "KIOSK_SIGN_IN">; adminId?: string | null; memberId?: string | null };
+
+/**
+ * Cancel a reservation. Records who did it (on the booking and in the audit
+ * log) and texts the person who held it that it is cancelled.
+ */
+export async function cancelBooking(bookingId: string, by: CancelBookingBy) {
+  const prisma = getPrisma();
+  const booking = await prisma.booking.findUnique({
+    where: { id: bookingId },
+    select: {
+      id: true, locationId: true, bayNumber: true, start: true, end: true, firstName: true, lastName: true,
+      email: true, phone: true, managementToken: true, memberId: true, canceledAt: true,
+      Location: {
+        select: {
+          name: true, slug: true, organizationId: true,
+          notifications: { where: { kind: "CANCELLATION", channel: "TEXT" }, select: { enabled: true, template: true }, take: 1 },
+        },
+      },
+    },
+  });
   if (!booking) throw new Error("Booking not found");
   if (booking.canceledAt) throw new Error("Booking already canceled");
-  return await getPrisma().booking.update({
-    where: { id: bookingId },
-    data: { canceledAt: new Date() },
+
+  const now = new Date();
+  const adminId = by.via === "ADMIN" ? by.adminId ?? null : null;
+  // Only the request that actually cancels it records and texts: a double tap does both once.
+  const { count } = await prisma.booking.updateMany({
+    where: { id: bookingId, canceledAt: null },
+    data: { canceledAt: now, canceledVia: by.via, canceledByAdminId: adminId },
   });
+  if (count === 0) throw new Error("Booking already canceled");
+
+  const { Location: location, ...row } = booking;
+  const memberId = by.memberId ?? (by.via === "MEMBER_APP" ? booking.memberId : null);
+  void audit({
+    organizationId: location.organizationId,
+    actorId: adminId ?? memberId,
+    actorRole: by.via === "ADMIN" ? "ADMIN" : by.via === "MEMBER_APP" ? "MEMBER" : "GUEST",
+    action: "booking.cancel",
+    entityType: "Booking",
+    entityId: booking.id,
+    metadata: {
+      via: by.via,
+      locationId: booking.locationId,
+      bayNumber: booking.bayNumber,
+      start: booking.start.toISOString(),
+      end: booking.end.toISOString(),
+      name: `${booking.firstName} ${booking.lastName}`.trim(),
+      bookingMemberId: booking.memberId,
+    },
+  });
+
+  const text = cancellationTextSetting(location.notifications[0]);
+  if (text.enabled && shouldSendCancellationText({ via: by.via, end: booking.end, now })) {
+    await sendCancellationText({ booking: row, locationName: location.name ?? "", locationSlug: location.slug, template: text.template });
+  }
+
+  return { ...row, canceledAt: now, canceledVia: by.via, canceledByAdminId: adminId };
+}
+
+/** "Your reservation has been cancelled for …" to the phone on the booking. Never throws: the cancellation stands either way. */
+async function sendCancellationText({
+  booking,
+  locationName,
+  locationSlug,
+  template,
+}: {
+  booking: { id: string; locationId: string; bayNumber: number; start: Date; end: Date; firstName: string; lastName: string; email: string; phone: string; managementToken: string; memberId: string | null };
+  locationName: string;
+  locationSlug: string;
+  template: string;
+}) {
+  try {
+    const phones = booking.phone
+      .split(",")
+      .map((s) => normalizePhone(s.trim()))
+      .filter((p): p is string => !!p);
+    if (phones.length === 0) return;
+
+    const vars = buildTemplateVars({
+      bookingId: booking.id,
+      managementToken: booking.managementToken,
+      startISO: booking.start.toISOString(),
+      endISO: booking.end.toISOString(),
+      firstName: booking.firstName,
+      lastName: booking.lastName,
+      email: booking.email,
+      phone: booking.phone,
+      bayNumber: booking.bayNumber,
+      locationName,
+      locationSlug,
+    });
+    const text = renderTemplate(template, vars).trim();
+    if (!text) return;
+    await sendBookingText({ booking, phones, text, title: `Reservation cancelled — ${locationName}`, source: "booking.cancelled" });
+  } catch (e) {
+    console.error("[booking] cancellation text failed:", e);
+  }
 }
 
 // Admin day view
@@ -706,7 +801,7 @@ async function sendBookingText({
   phones: string[];
   text: string;
   title: string;
-  source: "booking.confirmation" | "booking.updated" | "booking.reminder";
+  source: "booking.confirmation" | "booking.updated" | "booking.reminder" | "booking.cancelled";
 }) {
   const [primary, ...others] = phones;
   const data = { type: "booking", bookingId: booking.id, url: `/book/${booking.id}` };

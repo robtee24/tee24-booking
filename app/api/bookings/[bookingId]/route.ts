@@ -71,8 +71,8 @@ export async function DELETE(
       return NextResponse.json({ error: "Booking already canceled" }, { status: 410 });
     }
 
-    // Use shared service → soft delete + future hooks
-    await cancelBooking(bookingId);
+    // Shared service: soft delete, records how it was cancelled, texts the confirmation.
+    await cancelBooking(bookingId, { via: "MANAGE_LINK" });
 
     // Same rule as the member app: cancel before the start time and an unpaid guest fee is waived.
     if (booking.guestInvoiceId && booking.start > new Date()) {

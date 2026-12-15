@@ -232,7 +232,8 @@ export default function LocationBookingsPage() {
   };
 
   const deleteBooking = async (id: string) => {
-    if (!confirm("Delete this booking?")) return;
+    // Cancelling texts the customer (Notifications → Cancellation Confirmation), so staff are told before they confirm.
+    if (!confirm("Delete this booking?\n\nIf it has not ended yet, the customer is texted that their reservation has been cancelled (unless that text is switched off in Notifications).")) return;
     try {
       await apiFetch(`/api/admin/bookings/${id}`, { method: "DELETE" });
       await load();

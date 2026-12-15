@@ -1,0 +1,53 @@
+// lib/booking-cancellation.ts
+//
+// Who cancelled a reservation, and what the person who held it is told.
+// Kept free of database and network code so the rules can be tested directly.
+
+/** How a reservation was cancelled. Stored on Booking.canceledVia. */
+export type CancelVia =
+  | "MANAGE_LINK" // the link in the confirmation or reminder message
+  | "MEMBER_APP" // the Tee24 app
+  | "ADMIN" // a staff member, from the admin schedule
+  | "KIOSK_TIMEOUT" // the bay kiosk: nobody checked in before the unlock window closed
+  | "KIOSK_SIGN_IN"; // the bay kiosk: a sign-in that made the reservation was undone
+
+/** The text sent when a location has not written its own. */
+export const DEFAULT_CANCELLATION_TEXT = "Your Tee24 Golf reservation has been cancelled for {{date}} at {{startTime}}.";
+
+/**
+ * A cancellation is confirmed by text when a person cancelled it (the holder
+ * from their link or the app, or staff on their behalf) and the reservation
+ * had not already ended. The kiosk's own cancellations stay silent.
+ */
+export function shouldSendCancellationText(input: { via: CancelVia; end: Date; now: Date }): boolean {
+  if (input.via === "KIOSK_TIMEOUT" || input.via === "KIOSK_SIGN_IN") return false;
+  return input.end.getTime() > input.now.getTime();
+}
+
+/**
+ * The location's cancellation text setting. A location that has never saved
+ * one gets the default, switched on.
+ */
+export function cancellationTextSetting(row: { enabled: boolean; template: string } | null | undefined): { enabled: boolean; template: string } {
+  if (!row) return { enabled: true, template: DEFAULT_CANCELLATION_TEXT };
+  return { enabled: row.enabled, template: row.template };
+}
+
+/** How a cancellation reads in a member's activity log. */
+export function cancellationActivity(via: string | null | undefined, adminName?: string | null): { title: string; detail: string | null } {
+  switch (via) {
+    case "MANAGE_LINK":
+      return { title: "Cancelled a reservation", detail: "From the link in their confirmation or reminder message" };
+    case "MEMBER_APP":
+      return { title: "Cancelled a reservation", detail: "In the Tee24 app" };
+    case "ADMIN":
+      return { title: "Reservation cancelled by staff", detail: adminName?.trim() ? `By ${adminName.trim()}` : null };
+    case "KIOSK_TIMEOUT":
+      return { title: "Reservation cancelled by the bay kiosk", detail: "Not checked in on time" };
+    case "KIOSK_SIGN_IN":
+      return { title: "Reservation cancelled by the bay kiosk", detail: "Already signed in on another bay" };
+    default:
+      // Cancelled before this was recorded: we do not know who did it.
+      return { title: "Reservation cancelled", detail: null };
+  }
+}
