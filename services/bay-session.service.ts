@@ -33,6 +33,11 @@
 //     else's reservation.
 //   - A session outlives its reservation for as long as the kiosk reports GSPro
 //     running, so the guest check keeps working when a player runs over.
+//   - With five minutes left the kiosk offers more time (kiosk 1.5.7+): 15 minute
+//     steps, up to three hours more or up to the next reservation, whichever
+//     comes first. The location's longest-reservation rule is not applied.
+//   - The holder of a reservation is asked about the state of the bay once,
+//     when they sign in (kiosk 1.5.7+; services/bay-check.service.ts).
 //
 // The server clock decides everything; the kiosk's clock is never trusted.
 
@@ -41,6 +46,8 @@ import { getPrisma } from "@/lib/db";
 import { toE164 } from "@/lib/phone";
 import { emitMemberEvent } from "@/lib/events";
 import { personConditions } from "@/lib/booking-person";
+import { audit } from "@/lib/audit";
+import { extensionOfferDue, extensionOptions, extensionPromptAt, extensionStillOpen, EXTEND_MAX_MINUTES, type ExtensionOption } from "@/lib/bay-extension";
 import type { CancelVia } from "@/lib/booking-cancellation";
 import { kioskSwitches } from "@/lib/kiosk-switches";
 import { findMemberByPhone } from "@/services/mobile-auth.service";
@@ -118,6 +125,8 @@ export type SignInResult =
       players: SessionPlayers | null;
       /** The bay was reserved by this sign-in */
       created: boolean;
+      /** Ask the three questions about the bay (kiosk 1.5.7+): once per reservation, of the person whose reservation it is */
+      bayCheck: boolean;
       serverNow: string;
       timezone: string;
     };
@@ -344,6 +353,22 @@ async function checkIn(booking: BookingRow, reg: Registration, now: Date, member
   return booking.checkedInAt ?? now;
 }
 
+/**
+ * Should this sign-in be asked about the state of the bay? The person whose
+ * reservation it is, once per reservation. Staff and members added to someone
+ * else's bay are not asked. A failure here never gets in the way of a sign-in.
+ */
+async function shouldAskBayCheck(session: SessionRow): Promise<boolean> {
+  if (!session.bookingId || (session.bookingRole !== "CREATED" && session.bookingRole !== "HOLDER")) return false;
+  try {
+    const asked = await getPrisma().bayCheckReport.findFirst({ where: { bookingId: session.bookingId }, select: { id: true } });
+    return !asked;
+  } catch (e) {
+    console.warn("[bay-session] bay check lookup failed", e);
+    return false;
+  }
+}
+
 const clockLabel = (at: Date, timezone: string) => new Intl.DateTimeFormat("en-US", { timeZone: timezone, hour: "numeric", minute: "2-digit" }).format(at);
 
 export async function signIn(input: { deviceId: string; phone: string; minutes?: number | null }, now = new Date()): Promise<SignInResult> {
@@ -371,7 +396,7 @@ export async function signIn(input: { deviceId: string; phone: string; minutes?:
     } catch (e) {
       console.warn("[bay-session] player allowance failed", e);
     }
-    return { step: "ready", session: view(session), booking: booking ? publicBooking(booking, checkedInAt) : null, players, created, serverNow, timezone };
+    return { step: "ready", session: view(session), booking: booking ? publicBooking(booking, checkedInAt) : null, players, created, bayCheck: await shouldAskBayCheck(session), serverNow, timezone };
   };
 
   const [current, admin] = await Promise.all([
@@ -578,6 +603,137 @@ export async function signOut(input: { deviceId: string; reason: SessionEndReaso
   }
   console.log(`[bay-session] device ${input.deviceId}: ${open.length} session(s) ended (${input.reason}), ${released} reservation(s) released`);
   return { ok: true, ended: open.length, released };
+}
+
+// ---------- More time ----------
+
+/** What the kiosk needs to ask "would you like to extend?": sent on the status poll from shortly before the question is due. */
+export type ExtensionOffer = {
+  bookingId: string;
+  /** When the reservation ends now */
+  end: string;
+  /** When to ask: five minutes before the end */
+  promptAt: string;
+  options: ExtensionOption[];
+  /** The reservation that limits it, when one does (never contact details) */
+  next: SessionBooking | null;
+};
+
+/**
+ * How far a reservation can be extended: the choices, and the reservation on
+ * the bay that stops it when there is one. It cannot run into the next
+ * reservation on the bay, or into the holder's own next reservation on another
+ * bay (one person, one bay at a time).
+ */
+async function extensionRoom(session: SessionRow, booking: BookingRow): Promise<{ options: ExtensionOption[]; next: BookingRow | null }> {
+  const prisma = getPrisma();
+  const horizon = new Date(booking.end.getTime() + EXTEND_MAX_MINUTES * 60_000);
+  const holder = personConditions({ memberId: booking.memberId, phone: booking.phone });
+  const [next, ownNext] = await Promise.all([
+    prisma.booking.findFirst({
+      where: { locationId: session.locationId, bayNumber: session.bayNumber, canceledAt: null, id: { not: booking.id }, start: { lt: horizon }, end: { gt: booking.end } },
+      select: BOOKING_SELECT,
+      orderBy: { start: "asc" },
+    }),
+    holder
+      ? prisma.booking.findFirst({
+          where: { canceledAt: null, id: { not: booking.id }, start: { lt: horizon }, end: { gt: booking.end }, OR: holder },
+          select: { id: true, start: true },
+          orderBy: { start: "asc" },
+        })
+      : null,
+  ]);
+  return { options: extensionOptions(booking.end, [next?.start, ownNext?.start]), next };
+}
+
+/**
+ * For the status poll: the offer of more time, or null. Only looked up in the
+ * last few minutes of the reservation the signed-in session is playing on, and
+ * only when there is room to add at least 15 minutes.
+ */
+export async function extensionOfferFor(live: { session: SessionRow; booking: BookingRow | null } | null, now = new Date()): Promise<ExtensionOffer | null> {
+  if (!live?.booking || live.booking.canceledAt || !extensionOfferDue(live.booking, now)) return null;
+  const { options, next } = await extensionRoom(live.session, live.booking);
+  if (!options.length) return null;
+  return {
+    bookingId: live.booking.id,
+    end: live.booking.end.toISOString(),
+    promptAt: extensionPromptAt(live.booking.end).toISOString(),
+    options,
+    next: next ? publicBooking(next) : null,
+  };
+}
+
+/** For the status poll: the session on this kiosk and, near the end of its reservation, the offer of more time. */
+export async function sessionAndExtensionForStatus(deviceId: string, opts: { playing?: boolean; now?: Date } = {}): Promise<{ session: SessionView | null; extension: ExtensionOffer | null }> {
+  const live = await getLiveSession(deviceId, opts);
+  if (!live) return { session: null, extension: null };
+  let extension: ExtensionOffer | null = null;
+  try {
+    extension = await extensionOfferFor(live, opts.now ?? new Date());
+  } catch (e) {
+    console.warn("[bay-session] extension offer failed", e);
+  }
+  return { session: view(live.session), extension };
+}
+
+/**
+ * "Extend": add time to the reservation being played on this kiosk. The
+ * choices are worked out again here, so a reservation made on this bay since
+ * the kiosk asked is never run into; the refusal then carries what can still
+ * be added.
+ */
+export async function extendReservation(input: { deviceId: string; minutes: number }, now = new Date()) {
+  const prisma = getPrisma();
+  const reg = await registrationFor(input.deviceId);
+  const live = await getLiveSession(input.deviceId, { now });
+  if (!live) throw new BaySessionError(409, "NOT_SIGNED_IN", "Nobody is signed in on this bay. Sign in first.");
+  const { session, booking } = live;
+  if (!booking || booking.canceledAt) throw new BaySessionError(409, "NO_RESERVATION", "There is no reservation on this bay to extend.");
+  if (!extensionStillOpen(booking, now)) throw new BaySessionError(409, "RESERVATION_ENDED", "This reservation has already ended, so it can no longer be extended.");
+
+  const timezone = reg.location.timezone || "America/New_York";
+  const minutes = Math.floor(Number(input.minutes));
+  const { options, next } = await extensionRoom(session, booking);
+  const choice = Number.isFinite(minutes) ? options.find((o) => o.minutes === minutes) : undefined;
+  if (!choice) {
+    const most = options.length ? options[options.length - 1].minutes : 0;
+    const why = next ? `${next.firstName} ${initial(next.lastName)}. has this bay reserved at ${clockLabel(next.start, timezone)}.` : "That much time cannot be added.";
+    throw new BaySessionError(409, "EXTENSION_UNAVAILABLE", most ? `${why} The most you can add is ${most} minutes.` : `${why} There is no time to add.`, { options, next: next ? publicBooking(next) : null });
+  }
+
+  const newEnd = new Date(choice.end);
+  // Only when the reservation still ends where the choices were worked out from: a second tap, or a change made elsewhere, adds nothing twice.
+  const moved = await prisma.booking.updateMany({ where: { id: booking.id, canceledAt: null, end: booking.end }, data: { end: newEnd } });
+  if (moved.count === 0) throw new BaySessionError(409, "RESERVATION_CHANGED", "This reservation just changed. Please try again.");
+
+  // Someone may have reserved the bay in the instant between the check and the change: they keep their time.
+  const conflict = await prisma.booking.findFirst({
+    where: { locationId: session.locationId, bayNumber: session.bayNumber, canceledAt: null, id: { not: booking.id }, start: { lt: newEnd }, end: { gt: booking.end } },
+    select: BOOKING_SELECT,
+    orderBy: { start: "asc" },
+  });
+  if (conflict) {
+    await prisma.booking.updateMany({ where: { id: booking.id, end: newEnd }, data: { end: booking.end } });
+    throw new BaySessionError(409, "EXTENSION_UNAVAILABLE", "This bay was just reserved by someone else. Please choose again.", {
+      options: extensionOptions(booking.end, [conflict.start]),
+      next: publicBooking(conflict),
+    });
+  }
+
+  void audit({
+    organizationId: reg.location.organizationId,
+    actorId: session.adminId ?? session.memberId,
+    actorRole: session.adminId ? "ADMIN" : session.memberId ? "MEMBER" : "GUEST",
+    action: "booking.extend",
+    entityType: "Booking",
+    entityId: booking.id,
+    before: { end: booking.end.toISOString() },
+    after: { end: newEnd.toISOString() },
+    metadata: { via: "KIOSK", locationId: session.locationId, bayNumber: session.bayNumber, addedMinutes: choice.minutes, sessionId: session.id, deviceId: input.deviceId },
+  });
+  console.log(`[bay-session] booking ${booking.id}: extended ${choice.minutes} min to ${newEnd.toISOString()} (bay ${session.bayNumber}, device ${input.deviceId})`);
+  return { ok: true, addedMinutes: choice.minutes, booking: publicBooking({ ...booking, end: newEnd }), serverNow: now.toISOString(), timezone };
 }
 
 // ---------- More players ----------

@@ -29,6 +29,10 @@ import { courseWipeDue, wipeCourses } from './maintenance';
  *    screen count down to it. Nothing counts down to the end of the member's
  *    own reservation, and nothing happens when it ends: they stay signed in
  *    until they sign out, go idle, close GSPro, or the next reservation locks.
+ *  - extension (1.5.7): with five minutes left on the reservation being
+ *    played, and room after it, the "extend" modal asks whether they would
+ *    like more time. The server works out what can be added; saying no
+ *    changes nothing (they still play on until the next reservation).
  *  - help is user-initiated from the strip or the home screen; the schedule
  *    only from the home screen.
  *
@@ -41,16 +45,31 @@ import { courseWipeDue, wipeCourses } from './maintenance';
  * cannot be reached.
  */
 
-export type OverlayMode = 'none' | 'signin' | 'upcoming' | 'help' | 'schedule' | 'export' | 'league' | 'signout' | 'idle' | 'players' | 'restart';
+export type OverlayMode = 'none' | 'signin' | 'upcoming' | 'help' | 'schedule' | 'export' | 'league' | 'signout' | 'idle' | 'players' | 'restart' | 'extend';
 
 /** Why the sign-in modal is up, and how far along it is. */
 export interface SignInPrompt {
   /** play: GSPro was started and nobody is signed in. lock: a reservation has started on this bay. */
   reason: 'play' | 'lock';
-  /** phone: waiting for a phone number. summary: signed in; shows who they are and how many may play. */
-  stage: 'phone' | 'summary';
+  /**
+   * phone: waiting for a phone number. summary: signed in; shows who they are and how many may play.
+   * check: "Start playing" was pressed; the three questions about the bay (1.5.7).
+   */
+  stage: 'phone' | 'summary' | 'check';
   /** The server's answer, once signed in */
   result: SignInReady | null;
+}
+
+/** Set while the overlay mode is 'extend': the time that can be added, then (once added) the new end. */
+export interface ExtendPrompt {
+  bookingId: string;
+  /** When the reservation ends now */
+  end: string;
+  options: { minutes: number; end: string }[];
+  /** The reservation that limits it, when one does */
+  next: Booking | null;
+  /** Time was just added: the modal says until when, for a few seconds */
+  extendedTo: string | null;
 }
 
 /** An admin opened an IDRA tool (GolfIn Launcher); home is hidden until they come back. */
@@ -67,6 +86,8 @@ export interface KioskState {
   overlay: { mode: OverlayMode; booking: Booking | null; deadline: string | null };
   /** Set while the overlay mode is 'signin' */
   signin: SignInPrompt | null;
+  /** Set while the overlay mode is 'extend' */
+  extend: ExtendPrompt | null;
   /** Who is signed in on this kiosk (the server's answer, corrected by what just happened here) */
   session: SessionInfo | null;
   /** Countdown shown in the toolbar (ISO server time) */
@@ -100,6 +121,7 @@ let state: KioskState = {
   status: null,
   overlay: { mode: 'none', booking: null, deadline: null },
   signin: null,
+  extend: null,
   session: null,
   countdown: null,
   launcher: getLauncherState(),
@@ -117,7 +139,7 @@ const dismissedUnlock = new Set<string>();
 const cancelRequested = new Set<string>();
 /** Reservations this kiosk has put the lock up for. Only those can time out as a no-show. */
 const lockOffered = new Set<string>();
-type UserMode = Exclude<OverlayMode, 'signin' | 'upcoming' | 'idle' | 'players' | 'restart'>;
+type UserMode = Exclude<OverlayMode, 'signin' | 'upcoming' | 'idle' | 'players' | 'restart' | 'extend'>;
 let userMode: UserMode = 'none';
 
 // ---------- Sign-in ----------
@@ -145,8 +167,21 @@ let signInDeadline = 0;
 let signInWaived = false;
 /** Signed in a moment ago; the summary is on screen. */
 let summary: { reason: SignInPrompt['reason']; result: SignInReady; until: number } | null = null;
+/** "Start playing" was pressed and the server asked for the three questions about the bay: the form is on screen. */
+let bayCheck: { reason: SignInPrompt['reason']; result: SignInReady; until: number } | null = null;
+/** How long the questions stay up if nobody answers them. They never keep anyone from playing. */
+const BAY_CHECK_MS = 4 * 60_000;
 /** Reservations unlocked on this kiosk, until the status poll shows them checked in. */
 const unlockedHere = new Set<string>();
+
+// ---------- More time ----------
+
+/** Offers answered with "No thanks", as `bookingId|end`: not asked again until the reservation has a new end. */
+const declinedExtension = new Set<string>();
+/** Time was just added: the modal says until when, briefly. */
+let extended: { bookingId: string; end: string; until: number } | null = null;
+const EXTENDED_VISIBLE_MS = 8_000;
+const extensionKey = (o: { bookingId: string; end: string }) => `${o.bookingId}|${o.end}`;
 /**
  * A reservation lock opened while the server could not be reached. An outage
  * must not keep a member out of the bay they booked, so the lock opens on the
@@ -189,6 +224,8 @@ async function flushSignOut(): Promise<void> {
 /** The session on this kiosk is over: forget it here and tell the server. */
 function endServerSession(reason: SessionEndReason) {
   summary = null;
+  bayCheck = null;
+  extended = null;
   if (!isRegistered() || !sessionsInUse(state.status)) return;
   sessionOverride = { value: null, at: Date.now() };
   pendingSignOut = reason;
@@ -397,8 +434,10 @@ function applyWindows() {
   const { overlay, launcher } = state;
   const overlayUp = overlay.mode !== 'none';
   // The idle and restart countdowns must not take the keyboard: doing so can
-  // count as input and reset the idle clock they are counting down.
-  if (overlayUp) windows.showOverlay(overlay.mode !== 'idle' && overlay.mode !== 'restart');
+  // count as input and reset the idle clock they are counting down. The same
+  // goes for the offer of more time: it is answered with a tap, and on a bay
+  // everyone has left it must not put off the inactivity close.
+  if (overlayUp) windows.showOverlay(overlay.mode !== 'idle' && overlay.mode !== 'restart' && overlay.mode !== 'extend');
   else windows.hideOverlay();
   // A modal just closed. Windows leaves the keyboard with our hidden window
   // rather than giving it back to GSPro, so do that explicitly below.
@@ -640,9 +679,77 @@ export async function sessionCancel(): Promise<{ ok: true }> {
   return { ok: true };
 }
 
-/** "Start playing" on the summary shown after sign-in. */
+/**
+ * "Start playing" on the summary shown after sign-in. Where the server asked
+ * for them, the three questions about the bay come next; GSPro (started by the
+ * caller when it is not running) loads behind them.
+ */
 export function sessionDone(): { ok: true } {
+  if (summary?.result.bayCheck) bayCheck = { reason: summary.reason, result: summary.result, until: Date.now() + BAY_CHECK_MS };
   summary = null;
+  evaluate();
+  publish();
+  return { ok: true };
+}
+
+/**
+ * The three questions were answered. The modal closes straight away: sending
+ * the answers never keeps anyone from playing, and is tried again a few times
+ * if the server does not answer.
+ */
+export function bayCheckSubmit(answers: api.BayCheckAnswers): { ok: true } {
+  const sessionId = bayCheck?.result.session.id ?? currentSession()?.id ?? null;
+  bayCheck = null;
+  evaluate();
+  publish();
+  const problems = [!answers.clean && 'not clean', answers.leftBehind && 'something left behind', !answers.workingOrder && 'not working'].filter(Boolean);
+  log.info(`[bay-check] answered: ${problems.length ? problems.join(', ') : 'all good'}`);
+  void sendBayCheck(answers, sessionId, 1);
+  return { ok: true };
+}
+
+const BAY_CHECK_TRIES = 4;
+async function sendBayCheck(answers: api.BayCheckAnswers, sessionId: string | null, attempt: number): Promise<void> {
+  try {
+    const r = await api.sessionBayCheck(answers);
+    log.info(`[bay-check] sent (report ${r.id}${r.duplicate ? ', already answered for this reservation' : ''})`);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message.slice(0, 200) : String(e);
+    // Refused (nobody signed in any more, a server that predates the questions): trying again cannot help.
+    const again = serverDown(e) && attempt < BAY_CHECK_TRIES && !!sessionId && currentSession()?.id === sessionId;
+    log.warn(`[bay-check] answers not sent (attempt ${attempt}${again ? ', will retry' : ''}): ${msg}`);
+    if (again) setTimeout(() => void sendBayCheck(answers, sessionId, attempt + 1), 20_000);
+  }
+}
+
+// ---------- More time actions (overlay) ----------
+
+/** "Extend" on the five-minutes-left modal. The server decides again what can be added. */
+export async function extendReservation(minutes: number) {
+  const offer = state.extend;
+  if (!offer) throw new Error('There is no reservation to extend right now.');
+  try {
+    const r = await api.sessionExtend(Math.floor(Number(minutes)));
+    log.info(`[extend] reservation ${r.booking.id}: ${r.addedMinutes} min added, now ends ${r.booking.end}`);
+    // The offer on screen is for the old end; the poll brings the new one.
+    declinedExtension.add(extensionKey(offer));
+    extended = { bookingId: r.booking.id, end: r.booking.end, until: Date.now() + EXTENDED_VISIBLE_MS };
+    evaluate();
+    publish();
+    schedulePoll(250);
+    return r;
+  } catch (e) {
+    log.warn('[extend] not extended:', e instanceof Error ? e.message.slice(0, 200) : e);
+    // What can be added may have changed (someone reserved the bay): fetch the offer again.
+    schedulePoll(250);
+    throw e;
+  }
+}
+
+/** "No thanks", or closing the "you're extended" note. */
+export function extendDismiss(): { ok: true } {
+  if (state.extend) declinedExtension.add(extensionKey(state.extend));
+  extended = null;
   evaluate();
   publish();
   return { ok: true };
@@ -761,7 +868,7 @@ export async function pollNow() {
   polling = true;
   try {
     if (!isRegistered()) {
-      state = { ...state, status: null, overlay: { mode: userMode, booking: null, deadline: null }, signin: null, session: null, countdown: null };
+      state = { ...state, status: null, overlay: { mode: userMode, booking: null, deadline: null }, signin: null, extend: null, session: null, countdown: null };
       publish();
       return;
     }
@@ -814,7 +921,9 @@ export async function pollNow() {
       sessionOverride = null;
       pendingSignOut = null;
       summary = null;
-      state = { ...state, status: null, overlay: { mode: 'none', booking: null, deadline: null }, signin: null, session: null, countdown: null, lastError: 'This computer is no longer assigned to a bay.' };
+      bayCheck = null;
+      extended = null;
+      state = { ...state, status: null, overlay: { mode: 'none', booking: null, deadline: null }, signin: null, extend: null, session: null, countdown: null, lastError: 'This computer is no longer assigned to a bay.' };
       publish();
     } else {
       state = { ...state, online: false, lastError: err.message ?? 'Network error' };
@@ -835,9 +944,13 @@ function evaluate() {
   let overlay: KioskState['overlay'] = { mode: userMode, booking: null, deadline: null };
   let countdown: KioskState['countdown'] = null;
   let signin: SignInPrompt | null = null;
+  let extend: ExtendPrompt | null = null;
 
   // Just signed in: who they are and how many may play, until they press Start.
   if (summary && (Date.now() >= summary.until || session?.id !== summary.result.session.id)) summary = null;
+  // Then the questions about the bay, until they are answered (or nobody answers them).
+  if (bayCheck && (Date.now() >= bayCheck.until || session?.id !== bayCheck.result.session.id)) bayCheck = null;
+  if (extended && (Date.now() >= extended.until || session?.bookingId !== extended.bookingId)) extended = null;
 
   if (st && st.location.bayAppEnabled && !st.bay.disabled) {
     const now = serverNow();
@@ -895,6 +1008,10 @@ function evaluate() {
     signInSince = 0;
     overlay = { mode: 'signin', booking: summary.result.booking, deadline: null };
     signin = { reason: summary.reason, stage: 'summary', result: summary.result };
+  } else if (bayCheck && overlay.mode !== 'signin') {
+    signInSince = 0;
+    overlay = { mode: 'signin', booking: bayCheck.result.booking, deadline: null };
+    signin = { reason: bayCheck.reason, stage: 'check', result: bayCheck.result };
   } else if (overlay.mode !== 'signin' && signInRequired(st, launcher, session)) {
     // GSPro is up (or starting) and nobody is signed in. It closes again if nobody does.
     if (!signInSince) {
@@ -913,6 +1030,29 @@ function evaluate() {
     }
   } else {
     signInSince = 0;
+  }
+
+  // Five minutes left on the reservation being played, and room after it:
+  // would they like more time? Below the sign-in and next-reservation modals,
+  // above help/schedule. Only while GSPro is up: nobody is asked on the home screen.
+  const offer = st?.extension ?? null;
+  if (overlay.mode !== 'signin' && overlay.mode !== 'upcoming' && session?.bookingId) {
+    const now = serverNow();
+    if (extended) {
+      // Just added: say until when.
+      extend = { bookingId: extended.bookingId, end: extended.end, options: [], next: null, extendedTo: extended.end };
+    } else if (
+      offer &&
+      offer.options.length > 0 &&
+      offer.bookingId === session.bookingId &&
+      launcher.running &&
+      now >= new Date(offer.promptAt).getTime() &&
+      now < new Date(offer.end).getTime() &&
+      !declinedExtension.has(extensionKey(offer))
+    ) {
+      extend = { bookingId: offer.bookingId, end: offer.end, options: offer.options, next: offer.next, extendedTo: null };
+    }
+    if (extend) overlay = { mode: 'extend', booking: null, deadline: extend.end };
   }
 
   // Too many players in GSPro for the reservation being played: blocks until
@@ -946,6 +1086,7 @@ function evaluate() {
   }
 
   if (overlay.mode !== 'signin') signin = null;
+  if (overlay.mode !== 'extend') extend = null;
 
   const changed =
     overlay.mode !== state.overlay.mode ||
@@ -954,6 +1095,7 @@ function evaluate() {
     countdown?.until !== state.countdown?.until ||
     countdown?.label !== state.countdown?.label ||
     JSON.stringify(signin) !== JSON.stringify(state.signin) ||
+    JSON.stringify(extend) !== JSON.stringify(state.extend) ||
     JSON.stringify(session) !== JSON.stringify(state.session) ||
     JSON.stringify(playersState) !== JSON.stringify(state.players);
 
@@ -963,7 +1105,7 @@ function evaluate() {
   // way the in-game strip got walked across the screen (see windows.toolbarTarget).
   if (changed || !evaluatedOnce) {
     evaluatedOnce = true;
-    state = { ...state, overlay, signin, session, countdown, players: playersState };
+    state = { ...state, overlay, signin, extend, session, countdown, players: playersState };
     publish();
   }
 }
@@ -971,7 +1113,7 @@ let evaluatedOnce = false;
 
 // ---------- Too-many-players actions ----------
 
-/** "This is a mistake, all players are authorized": play goes on and the admin console gets an alert, with its screenshot, to review. */
+/** "System Mistake" (all players are authorized): play goes on and the admin console gets an alert, with its screenshot, to review. */
 export async function playersAuthorize() {
   const alert = state.players.alert;
   if (!alert) throw new Error('Nothing to authorize');

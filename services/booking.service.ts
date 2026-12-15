@@ -15,7 +15,7 @@ import {
 import { checkBookingLimits, identifyByFrom, personConditions } from "@/lib/booking-person";
 import { audit } from "@/lib/audit";
 import { buildTemplateVars } from "@/lib/template-vars";
-import { cancellationTextSetting, shouldSendCancellationText, type CancelVia } from "@/lib/booking-cancellation";
+import { cancellationTextSetting, NO_SHOW_CANCELLATION_TEXT, shouldSendCancellationText, type CancelVia } from "@/lib/booking-cancellation";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PUBLIC + ADMIN: CREATE BOOKING (unified + now supports admin bay selection)
@@ -491,6 +491,53 @@ async function sendCancellationText({
     await sendBookingText({ booking, phones, text, title: `Reservation cancelled — ${locationName}`, source: "booking.cancelled" });
   } catch (e) {
     console.error("[booking] cancellation text failed:", e);
+  }
+}
+
+/**
+ * "Your reservation was cancelled because no one checked in": sent when the
+ * bay kiosk cancels a reservation at the end of its unlock window. It goes to
+ * the phone on the reservation the same way the other reservation messages do
+ * (a member with the app and notifications on gets it there instead of as a
+ * text). Never throws: the cancellation stands either way.
+ */
+export async function sendNoShowCancellationText(bookingId: string, unlockMinutes: number): Promise<void> {
+  try {
+    const booking = await getPrisma().booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        id: true, locationId: true, bayNumber: true, start: true, end: true, firstName: true, lastName: true,
+        email: true, phone: true, managementToken: true, memberId: true,
+        Location: { select: { name: true, slug: true } },
+      },
+    });
+    if (!booking) return;
+    const phones = booking.phone
+      .split(",")
+      .map((s) => normalizePhone(s.trim()))
+      .filter((p): p is string => !!p);
+    if (phones.length === 0) {
+      console.warn(`[booking] no-show cancellation of ${bookingId}: no phone number to text`);
+      return;
+    }
+    const locationName = booking.Location.name ?? "";
+    const vars = buildTemplateVars({
+      bookingId: booking.id,
+      managementToken: booking.managementToken,
+      startISO: booking.start.toISOString(),
+      endISO: booking.end.toISOString(),
+      firstName: booking.firstName,
+      lastName: booking.lastName,
+      email: booking.email,
+      phone: booking.phone,
+      bayNumber: booking.bayNumber,
+      locationName,
+      locationSlug: booking.Location.slug,
+    });
+    const text = renderTemplate(NO_SHOW_CANCELLATION_TEXT, { ...vars, minutes: unlockMinutes }).trim();
+    await sendBookingText({ booking, phones, text, title: `Reservation cancelled — ${locationName}`, source: "booking.cancelled" });
+  } catch (e) {
+    console.error("[booking] no-show cancellation text failed:", e);
   }
 }
 

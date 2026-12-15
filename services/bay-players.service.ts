@@ -127,9 +127,10 @@ export type ViolationScreen = "SETUP" | "ROUND";
  * PROCEEDED: accepted the per-guest charge (kiosks up to 1.4.x).
  * EXITED: left the game instead (no charge, still reported).
  * AUTHORIZED: said the players are authorized and asked for a manual review
- * (kiosk 1.5+; the button reads "This is a mistake, all players are authorized"
- * from 1.5.6, "Additional players are authorized" before). `feeCents` is what
- * applies if the review finds they were not.
+ * (kiosk 1.5+; the button reads "System Mistake / All players are authorized"
+ * from 1.5.7, "This is a mistake, all players are authorized" in 1.5.6 and
+ * "Additional players are authorized" before). `feeCents` is what applies if
+ * the review finds they were not.
  */
 export type ViolationAction = "PROCEEDED" | "EXITED" | "AUTHORIZED";
 

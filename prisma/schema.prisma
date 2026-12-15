@@ -169,6 +169,7 @@ model Location {
   notifications           Notification[]
   bayAppRegistrations     BayAppRegistration[]
   guestViolations         GuestViolation[]
+  bayCheckReports         BayCheckReport[]
   members                 Member[]
   visits                  Visit[]
   visitors                Visitor[]
@@ -1915,6 +1916,53 @@ model GuestViolationImage {
 /// reservation); `endedAt` is set when they sign out, the kiosk closes the
 /// session for inactivity, GSPro exits, or someone else signs in on that kiosk.
 /// A session whose booking has ended counts as over even if `endedAt` is null.
+/// What a group reports about the bay when they sign in at the kiosk (kiosk 1.5.7+):
+/// is it clean, was anything left behind, does everything work. One per sign-in that answered.
+model BayCheckReport {
+  id                String    @id @default(cuid())
+  locationId        String
+  bayNumber         Int
+  deviceId          String
+  /// The kiosk sign-in that answered (BaySession.id)
+  sessionId         String?   @unique
+  /// The reservation of the group reporting
+  bookingId         String?
+  memberId          String?
+  /// "Sam R." as shown on the kiosk
+  reporterName      String    @default("")
+  /// The group that had the bay before, when there was one to tell (lib/bay-check)
+  previousBookingId String?
+  clean             Boolean
+  /// TRASH | CANS | NICOTINE_POUCHES | BROKEN_TEES | DIRT | OTHER
+  dirtyItems        String[]  @default([])
+  leftBehind        Boolean
+  /// CLUBS | CLOTHING | HEADPHONES | ELECTRONICS | OTHER
+  leftItems         String[]  @default([])
+  /// What they typed for "other". Shown to staff only, never texted.
+  leftOther         String?
+  workingOrder      Boolean
+  /// PROJECTOR | SIMULATOR | MONITOR | HITTING_MAT | SCREEN
+  brokenItems       String[]  @default([])
+  /// The text to the previous group asking them to pick up after themselves, when one is owed.
+  dirtyText         String?
+  /// When it may go out (9 AM when the report came in at night) and when it did.
+  dirtyTextDueAt    DateTime?
+  dirtyTextSentAt   DateTime?
+  /// The text telling the previous group they left something behind.
+  leftText          String?
+  leftTextDueAt     DateTime?
+  leftTextSentAt    DateTime?
+  createdAt         DateTime  @default(now())
+
+  location Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+
+  @@index([locationId, createdAt])
+  @@index([bookingId])
+  @@index([previousBookingId])
+  @@index([dirtyTextDueAt])
+  @@index([leftTextDueAt])
+}
+
 model BaySession {
   id              String    @id @default(cuid())
   locationId      String

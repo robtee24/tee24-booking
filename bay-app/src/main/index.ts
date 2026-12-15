@@ -151,6 +151,23 @@ function registerIpc() {
     }
     return r;
   });
+  // The three questions about the bay, after "Start playing"
+  handle('kiosk:bayCheckSubmit', (answers: Parameters<typeof poller.bayCheckSubmit>[0]) => {
+    const a = (answers ?? {}) as Partial<Parameters<typeof poller.bayCheckSubmit>[0]>;
+    const list = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x)).slice(0, 12) : []);
+    return poller.bayCheckSubmit({
+      clean: a.clean !== false,
+      dirtyItems: list(a.dirtyItems),
+      leftBehind: a.leftBehind === true,
+      leftItems: list(a.leftItems),
+      leftOther: String(a.leftOther ?? '').slice(0, 200),
+      workingOrder: a.workingOrder !== false,
+      brokenItems: list(a.brokenItems),
+    });
+  });
+  // Five minutes left on the reservation: more time
+  handle('kiosk:extendReservation', (minutes: number) => poller.extendReservation(Number(minutes)));
+  handle('kiosk:extendDismiss', () => poller.extendDismiss());
   handle('kiosk:sessionAddMember', (phone: string) => poller.sessionAddMember(String(phone ?? '')));
   handle('kiosk:sessionAddGuest', () => poller.sessionAddGuest());
   handle('kiosk:schedule', (dateISO?: string) => api.getSchedule(dateISO));

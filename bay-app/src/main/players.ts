@@ -16,7 +16,7 @@ import { RoundOwner } from './player-count';
  * player can
  *   - enter another member's phone number (raises the allowance),
  *   - add a guest for the guest fee (raises the allowance by one), or
- *   - press "This is a mistake, all players are authorized", which lets them
+ *   - press "System Mistake" (all players are authorized), which lets them
  *     play on and sends the alert, with the screenshot the count was read
  *     from, to the admin console for a manual review.
  *
@@ -50,7 +50,7 @@ export interface PlayersState {
   alert: PlayersAlert | null;
   /** Latest allowance learned at the kiosk, before the next status poll catches up */
   allowance: LocalAllowance | null;
-  /** "This is a mistake, all players are authorized" was just pressed: the modal says what happens next until dismissed */
+  /** "System Mistake" (all players are authorized) was just pressed: the modal says what happens next until dismissed */
   done: PlayersAlert | null;
 }
 
@@ -60,7 +60,7 @@ const DONE_VISIBLE_MS = 15_000;
 const NO_LIMIT = 99;
 
 let snoozedUntil = 0;
-/** bookingId → highest player count already answered with "This is a mistake, all players are authorized" */
+/** bookingId → highest player count already answered with "System Mistake" (all players are authorized) */
 const acknowledged = new Map<string, number>();
 /** bookingId → allowance learned at the kiosk before the next status poll */
 const localAllowed = new Map<string, number>();
@@ -111,7 +111,7 @@ export function evaluatePlayers(booking: Pick<Booking, 'id' | 'players'> | null,
 }
 
 /**
- * "This is a mistake, all players are authorized": they play on, and the admin
+ * "System Mistake" (all players are authorized): they play on, and the admin
  * console gets an alert to review, with the screenshot the players were counted
  * in. The same count is not asked about again on this booking.
  */

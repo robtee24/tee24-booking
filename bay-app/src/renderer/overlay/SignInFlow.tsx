@@ -4,6 +4,7 @@ import type { Booking, KioskState, SignInPrompt, SignInDuration, SignInReady, Se
 import { PhonePad, durationLabel, dollars } from '../shared/PhonePad';
 import { Qr } from '../shared/Qr';
 import { CheckIcon, LockIcon, PlayIcon } from '../shared/Icons';
+import { BayCheckFlow } from './BayCheckFlow';
 
 /** Public pages a player opens on their own phone (QR codes on the "no membership" screen). */
 const PUBLIC_SITE = 'https://reservations.tee24.golf';
@@ -22,10 +23,13 @@ type Refusal = { code: string; title: string; detail: string | null };
  *    stays open behind the lock.
  *
  * Once signed in (stage "summary") it shows how many people may play, with
- * buttons to add another member or pay for another guest.
+ * buttons to add another member or pay for another guest. "Start playing" is
+ * followed by three quick questions about the bay (stage "check") for the
+ * person whose reservation it is.
  */
 export function SignInFlow({ prompt, booking, deadline, now, tz, state }: { prompt: SignInPrompt; booking: Booking | null; deadline: string | null; now: number; tz?: string; state: KioskState }) {
   if (prompt.stage === 'summary' && prompt.result) return <Summary result={prompt.result} tz={tz} state={state} />;
+  if (prompt.stage === 'check' && prompt.result) return <BayCheckFlow bayNumber={state.settings.bayNumber ?? null} sessionId={prompt.result.session.id} />;
   return <PhoneStep key={`${prompt.reason}|${booking?.id ?? ''}`} reason={prompt.reason} booking={booking} deadline={deadline} now={now} tz={tz} state={state} />;
 }
 

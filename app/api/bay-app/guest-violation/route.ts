@@ -10,8 +10,9 @@ export const dynamic = 'force-dynamic';
  *     evidence?: { at, w, h, playerCount, rows: [{ text, x, y, w, h }], image: { mime, base64 } | null, error? } }
  *
  * The kiosk's too-many-players modal was answered: the player pressed
- * "This is a mistake, all players are authorized" (kiosk 1.5+, flagged for
- * manual review; "Additional players are authorized" before 1.5.6), ticked
+ * "System Mistake" (kiosk 1.5+, flagged for manual review; worded "This is a
+ * mistake, all players are authorized" in 1.5.6 and "Additional players are
+ * authorized" before), ticked
  * "I understand" and proceeded (kiosks up to 1.4.x), or chose to exit the game
  * (no charge). Either way the admin inbox gets a timestamped alert.
  *

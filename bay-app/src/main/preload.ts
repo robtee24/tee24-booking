@@ -32,6 +32,13 @@ const api = {
   sessionCancel: () => ipcRenderer.invoke('kiosk:sessionCancel'),
   /** "Start playing" on the summary after sign-in. `play` starts GSPro if it is not running. */
   sessionDone: (play?: boolean) => ipcRenderer.invoke('kiosk:sessionDone', !!play),
+  /** The three questions about the bay, asked after "Start playing". The modal closes at once; the answers are sent behind it. */
+  bayCheckSubmit: (answers: { clean: boolean; dirtyItems: string[]; leftBehind: boolean; leftItems: string[]; leftOther: string; workingOrder: boolean; brokenItems: string[] }) =>
+    ipcRenderer.invoke('kiosk:bayCheckSubmit', answers),
+  /** Five minutes left: add `minutes` to the reservation being played. */
+  extendReservation: (minutes: number) => ipcRenderer.invoke('kiosk:extendReservation', minutes),
+  /** "No thanks" on the offer of more time, or closing the note that says time was added. */
+  extendDismiss: () => ipcRenderer.invoke('kiosk:extendDismiss'),
   sessionAddMember: (phone: string) => ipcRenderer.invoke('kiosk:sessionAddMember', phone),
   sessionAddGuest: () => ipcRenderer.invoke('kiosk:sessionAddGuest'),
   openOverlay: (mode: 'help' | 'schedule' | 'export' | 'league' | 'signout' | 'none') => ipcRenderer.invoke('kiosk:overlay', mode),
@@ -45,7 +52,7 @@ const api = {
   sendExports: (input: { paths: string[]; delivery: 'APP' | 'EMAIL' | 'BOTH'; bookingId?: string | null; phone?: string | null; email?: string | null }) =>
     ipcRenderer.invoke('kiosk:sendExports', input),
   // Too-many-players modal
-  /** "Additional players are authorized": play on, flagged for a manual review. */
+  /** "System Mistake" (all players are authorized): play on, flagged for a manual review. */
   playersAuthorize: () => ipcRenderer.invoke('kiosk:playersAuthorize'),
   playersAddMember: (phone: string) => ipcRenderer.invoke('kiosk:playersAddMember', phone),
   /** One more guest for the guest fee, billed to the signed-in member. */

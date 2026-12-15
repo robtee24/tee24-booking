@@ -7,13 +7,14 @@ import { ExportFlow } from '../shared/ExportFlow';
 import { LeagueOverlay } from './LeagueOverlay';
 import { PlayersFlow } from './PlayersFlow';
 import { SignInFlow } from './SignInFlow';
+import { ExtendFlow } from './ExtendFlow';
 import { Logo } from '../shared/Logo';
 import { CloseIcon } from '../shared/Icons';
 
 /**
  * Transparent always-on-top overlay. Shows exactly one modal at a time, driven
  * by main's state machine: sign-in (Play, or a reservation starting) → upcoming →
- * help/schedule/export (user-initiated).
+ * more time (five minutes left) → help/schedule/export (user-initiated).
  */
 export function App() {
   const state = useKioskState();
@@ -27,6 +28,7 @@ export function App() {
     <div className="overlay">
       {mode === 'signin' && state.signin && <SignInFlow prompt={state.signin} booking={booking} deadline={deadline} now={now} tz={tz} state={state} />}
       {mode === 'upcoming' && booking && <Upcoming booking={booking} now={now} tz={tz} state={state} />}
+      {mode === 'extend' && state.extend && <ExtendFlow prompt={state.extend} now={now} tz={tz} bayNumber={state.settings.bayNumber ?? null} />}
       {mode === 'help' && (
         <Modal title="Help" eyebrow="Troubleshooting" wide onClose={() => kiosk.openOverlay('none')}>
           <TroubleshootFlow startAt="entry" />

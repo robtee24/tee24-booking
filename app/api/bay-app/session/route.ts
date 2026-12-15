@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { ipWindowAllowed } from '@/lib/otp-throttle';
-import { addGuest, addMember, BaySessionError, signIn, signOut, type SessionEndReason } from '@/services/bay-session.service';
+import { submitBayCheck } from '@/services/bay-check.service';
+import { addGuest, addMember, BaySessionError, extendReservation, signIn, signOut, type SessionEndReason } from '@/services/bay-session.service';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -24,6 +25,12 @@ const END_REASONS: SessionEndReason[] = ['SIGN_OUT', 'IDLE', 'GSPRO_EXIT', 'CANC
  *   { action: 'add-member', deviceId, phone }   -> { added, players }
  *   { action: 'add-guest', deviceId, count? }   -> { invoiceId, feeCents, count, charged, players }
  *        `count` guests (default 1) at the guest fee each, on one invoice.
+ *   { action: 'extend', deviceId, minutes }     -> { ok, addedMinutes, booking }          (kiosk 1.5.7+)
+ *        Adds time to the reservation being played. Refused with EXTENSION_UNAVAILABLE (and the
+ *        `options` that can still be added) when that much room is no longer there.
+ *   { action: 'bay-check', deviceId, answers: { clean, dirtyItems, leftBehind, leftItems, leftOther,
+ *        workingOrder, brokenItems } }          -> { ok, id, duplicate }                  (kiosk 1.5.7+)
+ *        The three questions asked after sign-in. See services/bay-check.service.ts.
  *
  * See services/bay-session.service.ts for the rules.
  */
@@ -52,6 +59,12 @@ export async function POST(req: Request) {
     if (action === 'add-guest') {
       const count = body.count === undefined || body.count === null || body.count === '' ? null : Number(body.count);
       return NextResponse.json(await addGuest({ deviceId, count }));
+    }
+    if (action === 'extend') {
+      return NextResponse.json(await extendReservation({ deviceId, minutes: Number(body.minutes) }));
+    }
+    if (action === 'bay-check') {
+      return NextResponse.json(await submitBayCheck({ deviceId, answers: body.answers }));
     }
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });
   } catch (e) {

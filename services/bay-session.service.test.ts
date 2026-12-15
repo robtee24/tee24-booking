@@ -10,6 +10,7 @@ const tables = {
   admin: [] as Row[],
   member: [] as Row[],
   visit: [] as Row[],
+  bayCheckReport: [] as Row[],
 };
 let registrations: Record<string, Row> = {};
 let bayDisabled = false;
@@ -118,6 +119,7 @@ const db = {
       tables.bookingCompanion.push({ id: `c${++seq}`, createdAt: NOW, ...create });
     }),
   },
+  bayCheckReport: { findFirst: vi.fn(async ({ where }: { where: Row }) => tables.bayCheckReport.find((r) => matches(r, where)) ?? null) },
   location: { findUnique: vi.fn(async ({ where }: { where: { id: string } }) => ({ name: where.id === "loc2" ? "Tee24 Clarksville" : "Tee24 Louisville", timezone: "America/Chicago" })) },
   visit: {
     findFirst: vi.fn(async ({ where }: { where: Row }) => [...tables.visit].filter((v) => matches(v, where)).sort(byStart({ enteredAt: "asc" }))[0] ?? null),
@@ -136,6 +138,8 @@ const db = {
 vi.mock("@/lib/db", () => ({ getPrisma: () => db }));
 vi.mock("@/lib/events", () => ({ emitMemberEvent: vi.fn() }));
 vi.mock("@/lib/admin-notify", () => ({ adminNotify: vi.fn() }));
+const auditLog = vi.fn();
+vi.mock("@/lib/audit", () => ({ audit: (entry: unknown) => auditLog(entry) }));
 
 /** Phone (last 10 digits) -> member, the way findMemberByPhone answers. */
 const phoneBook: Record<string, string> = {};
@@ -160,7 +164,7 @@ vi.mock("@/services/mobile-booking-access.service", () => ({
 const billing = { createInvoice: vi.fn(), chargeInvoiceWithDefaultCard: vi.fn() };
 vi.mock("@/services/billing.service", () => billing);
 
-import { addGuest, addMember, getLiveSession, sessionIsLive, signIn, signOut, SESSION_ACTIVE_GRACE_MS } from "./bay-session.service";
+import { addGuest, addMember, extendReservation, extensionOfferFor, getLiveSession, sessionAndExtensionForStatus, sessionIsLive, signIn, signOut, SESSION_ACTIVE_GRACE_MS } from "./bay-session.service";
 
 // ---------- Fixtures ----------
 
@@ -742,5 +746,178 @@ describe("a bay sign-in is a check-in, one per calendar day", () => {
     await signIn({ deviceId: "dev11", phone: "9315550777" }, later(10));
     expect(tables.visit).toHaveLength(1);
     expect(tables.visit[0]).toMatchObject({ memberId: null, bookingId: "cur", source: "BAY_APP" });
+  });
+});
+
+// ---------- More time (kiosk 1.5.7+) ----------
+
+describe("the offer of more time", () => {
+  // Anna plays 60 minutes from 20:00. `at(n)` is n minutes after 20:00.
+  const offerAt = async (minute: number) => sessionAndExtensionForStatus("dev11", { playing: true, now: at(minute) });
+
+  it("is not sent until the last minutes of the reservation", async () => {
+    await play(ANNA, 60);
+    expect((await offerAt(30)).extension).toBeNull();
+    expect((await offerAt(52)).extension).toBeNull();
+    const { session: s, extension } = await offerAt(53);
+    expect(s?.firstName).toBe("Anna");
+    expect(extension).toMatchObject({ end: at(60).toISOString(), promptAt: at(55).toISOString(), next: null });
+    expect(extension!.options[0]).toEqual({ minutes: 15, end: at(75).toISOString() });
+    expect(extension!.options).toHaveLength(12);
+    expect(extension!.options[11]).toEqual({ minutes: 180, end: at(240).toISOString() });
+  });
+
+  it("goes up to three hours even on a reservation that is already three hours long", async () => {
+    await play(ANNA, 180);
+    const { extension } = await offerAt(176);
+    expect(extension!.options.map((o) => o.minutes)).toContain(180);
+  });
+
+  it("stops at the next reservation on the bay, and says whose it is without their details", async () => {
+    await play(ANNA, 60);
+    reservation({ id: "next", firstName: "Sam", lastName: "Kim", phone: "+19315550150", start: at(100), end: at(160) });
+    const { extension } = await offerAt(56);
+    expect(extension!.options.map((o) => o.minutes)).toEqual([15, 30, 40]);
+    expect(extension!.next).toEqual({ id: "next", firstName: "Sam", lastInitial: "K", start: at(100).toISOString(), end: at(160).toISOString(), checkedInAt: null });
+  });
+
+  it("is not made when a reservation follows straight away", async () => {
+    await play(ANNA, 60);
+    reservation({ id: "next", firstName: "Sam", lastName: "Kim", phone: "+19315550150", start: at(60), end: at(120) });
+    expect((await offerAt(56)).extension).toBeNull();
+    reservation({ id: "soon", firstName: "Sam", lastName: "Kim", phone: "+19315550150", start: at(70), end: at(120) });
+    expect((await offerAt(57)).extension).toBeNull();
+  });
+
+  it("ignores a cancelled reservation after theirs", async () => {
+    await play(ANNA, 60);
+    reservation({ id: "gone", firstName: "Sam", lastName: "Kim", phone: "+19315550150", start: at(60), end: at(120), canceledAt: at(10) });
+    expect((await offerAt(56)).extension!.options).toHaveLength(12);
+  });
+
+  it("stops at their own next reservation on another bay", async () => {
+    await play(ANNA, 60);
+    reservation({ id: "own", firstName: "Anna", lastName: "Reyes", memberId: "m-anna", phone: `+1${ANNA}`, bayNumber: 12, start: at(90), end: at(150) });
+    expect((await offerAt(56)).extension!.options.map((o) => o.minutes)).toEqual([15, 30]);
+  });
+
+  it("is made on a reservation booked ahead as well as one made at the kiosk", async () => {
+    reservation({ id: "res", firstName: "Ben", lastName: "Ortiz", memberId: "m-ben", phone: `+1${BEN}`, start: at(0), end: at(120) });
+    await signIn({ deviceId: "dev11", phone: BEN }, NOW);
+    expect((await offerAt(60)).extension).toBeNull();
+    expect((await offerAt(116)).extension).toMatchObject({ bookingId: "res", promptAt: at(115).toISOString() });
+  });
+
+  it("is not made with nobody signed in, or once the reservation has ended", async () => {
+    expect(await extensionOfferFor(null, at(56))).toBeNull();
+    await play(ANNA, 60);
+    expect((await offerAt(61)).extension).toBeNull();
+  });
+});
+
+describe("extendReservation", () => {
+  it("moves the end of the reservation and records who did it", async () => {
+    const r = await play(ANNA, 60);
+    const out = await extendReservation({ deviceId: "dev11", minutes: 45 }, at(56));
+    expect(out).toMatchObject({ ok: true, addedMinutes: 45, booking: { id: r.booking!.id, end: at(105).toISOString() } });
+    expect((booking(r.booking!.id).end as Date).toISOString()).toBe(at(105).toISOString());
+    expect(auditLog).toHaveBeenCalledWith(expect.objectContaining({ action: "booking.extend", entityId: r.booking!.id, actorId: "m-anna", actorRole: "MEMBER" }));
+    // Still signed in, and playing on the same reservation.
+    expect((await getLiveSession("dev11", { now: at(100) }))?.booking?.id).toBe(r.booking!.id);
+  });
+
+  it("is not held to the three hour limit", async () => {
+    const r = await play(ANNA, 180);
+    await extendReservation({ deviceId: "dev11", minutes: 180 }, at(176));
+    expect((booking(r.booking!.id).end as Date).toISOString()).toBe(at(360).toISOString());
+  });
+
+  it("asks again before the new end, and can be extended again", async () => {
+    const r = await play(ANNA, 60);
+    await extendReservation({ deviceId: "dev11", minutes: 15 }, at(56));
+    expect((await sessionAndExtensionForStatus("dev11", { playing: true, now: at(60) })).extension).toBeNull();
+    const again = (await sessionAndExtensionForStatus("dev11", { playing: true, now: at(71) })).extension;
+    expect(again).toMatchObject({ bookingId: r.booking!.id, end: at(75).toISOString(), promptAt: at(70).toISOString() });
+    await extendReservation({ deviceId: "dev11", minutes: 30 }, at(72));
+    expect((booking(r.booking!.id).end as Date).toISOString()).toBe(at(105).toISOString());
+  });
+
+  it("never runs into the next reservation: only what was offered can be added", async () => {
+    const r = await play(ANNA, 60);
+    reservation({ id: "next", firstName: "Sam", lastName: "Kim", phone: "+19315550150", start: at(100), end: at(160) });
+    await expect(extendReservation({ deviceId: "dev11", minutes: 60 }, at(56))).rejects.toMatchObject({
+      status: 409,
+      code: "EXTENSION_UNAVAILABLE",
+      data: { options: [{ minutes: 15, end: at(75).toISOString() }, { minutes: 30, end: at(90).toISOString() }, { minutes: 40, end: at(100).toISOString() }], next: { id: "next" } },
+    });
+    expect((booking(r.booking!.id).end as Date).toISOString()).toBe(at(60).toISOString());
+    // Right up to it is fine.
+    await extendReservation({ deviceId: "dev11", minutes: 40 }, at(56));
+    expect((booking(r.booking!.id).end as Date).toISOString()).toBe(at(100).toISOString());
+  });
+
+  it("refuses when a reservation was made straight after theirs since the kiosk asked", async () => {
+    const r = await play(ANNA, 60);
+    reservation({ id: "next", firstName: "Sam", lastName: "Kim", phone: "+19315550150", start: at(60), end: at(120) });
+    await expect(extendReservation({ deviceId: "dev11", minutes: 15 }, at(57))).rejects.toMatchObject({ code: "EXTENSION_UNAVAILABLE", data: { options: [] } });
+    expect((booking(r.booking!.id).end as Date).toISOString()).toBe(at(60).toISOString());
+  });
+
+  it("refuses odd amounts, and anything that is not a number", async () => {
+    await play(ANNA, 60);
+    for (const minutes of [0, -15, 7, 195, Number.NaN]) {
+      await expect(extendReservation({ deviceId: "dev11", minutes }, at(56))).rejects.toMatchObject({ code: "EXTENSION_UNAVAILABLE" });
+    }
+  });
+
+  it("needs someone signed in on a reservation that is still running", async () => {
+    await expect(extendReservation({ deviceId: "dev11", minutes: 15 }, at(56))).rejects.toMatchObject({ code: "NOT_SIGNED_IN" });
+    await play(ANNA, 60);
+    // Still playing ten minutes after the end: the reservation is over, the bay is theirs until the next one.
+    await getLiveSession("dev11", { playing: true, now: at(69) });
+    await expect(extendReservation({ deviceId: "dev11", minutes: 15 }, at(70))).rejects.toMatchObject({ code: "RESERVATION_ENDED" });
+    await expect(extendReservation({ deviceId: "nope", minutes: 15 }, at(56))).rejects.toMatchObject({ code: "DEVICE_NOT_REGISTERED" });
+  });
+
+  it("takes an answer that arrives a moment after the end", async () => {
+    const r = await play(ANNA, 60);
+    // The kiosk polls every few seconds while GSPro is running.
+    await getLiveSession("dev11", { playing: true, now: at(59) });
+    await extendReservation({ deviceId: "dev11", minutes: 15 }, new Date(at(60).getTime() + 20_000));
+    expect((booking(r.booking!.id).end as Date).toISOString()).toBe(at(75).toISOString());
+  });
+
+  it("gives the bay back when they sign out before the added time is up", async () => {
+    const r = await play(ANNA, 60);
+    await extendReservation({ deviceId: "dev11", minutes: 60 }, at(56));
+    await signOut({ deviceId: "dev11", reason: "SIGN_OUT" }, at(80));
+    expect((booking(r.booking!.id).end as Date).toISOString()).toBe(at(80).toISOString());
+  });
+});
+
+// ---------- The questions about the bay (kiosk 1.5.7+) ----------
+
+describe("asking about the state of the bay", () => {
+  it("asks the member who reserves a free bay, and the holder of a reservation", async () => {
+    expect((await play(ANNA, 60)).bayCheck).toBe(true);
+    reservation({ id: "res", bayNumber: 12, firstName: "Ben", lastName: "Ortiz", memberId: "m-ben", phone: `+1${BEN}`, start: at(0), end: at(120) });
+    const r = await signIn({ deviceId: "dev12", phone: BEN }, NOW);
+    expect(r.step === "ready" && r.bayCheck).toBe(true);
+  });
+
+  it("asks once per reservation", async () => {
+    reservation({ id: "res", firstName: "Ben", lastName: "Ortiz", memberId: "m-ben", phone: `+1${BEN}`, start: at(0), end: at(120) });
+    tables.bayCheckReport.push({ id: "rep1", bookingId: "res" });
+    const r = await signIn({ deviceId: "dev11", phone: BEN }, NOW);
+    expect(r.step === "ready" && r.bayCheck).toBe(false);
+  });
+
+  it("does not ask staff, or a member added to someone else's bay", async () => {
+    reservation({ id: "res", firstName: "Ben", lastName: "Ortiz", memberId: "m-ben", phone: `+1${BEN}`, start: at(0), end: at(120) });
+    const staff = await signIn({ deviceId: "dev11", phone: STAFF }, NOW);
+    expect(staff.step === "ready" && staff.bayCheck).toBe(false);
+    tables.bookingCompanion.push({ id: "c1", bookingId: "res", memberId: "m-anna" });
+    const added = await signIn({ deviceId: "dev11", phone: ANNA }, later(1));
+    expect(added.step === "ready" && added.bayCheck).toBe(false);
   });
 });

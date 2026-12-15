@@ -142,11 +142,42 @@ export interface SignInReady {
   players: SessionPlayers | null;
   /** The bay was reserved by this sign-in */
   created: boolean;
+  /** Ask the three questions about the bay after "Start playing" (server on the Dec 2026 build or later; absent before) */
+  bayCheck?: boolean;
   serverNow: string;
   timezone: string;
 }
 
 export type SignInResult = SignInDuration | SignInReady;
+
+/**
+ * More time on the reservation being played (lib/bay-extension.ts on the
+ * server). Sent on the status poll from shortly before the question is due:
+ * the kiosk asks at `promptAt`, five minutes before `end`.
+ */
+export interface ExtensionOffer {
+  bookingId: string;
+  end: string;
+  promptAt: string;
+  /** 15 minute steps: up to three hours more, or up to the next reservation */
+  options: { minutes: number; end: string }[];
+  /** The reservation that limits it, when one does */
+  next: Booking | null;
+}
+
+/** The three questions asked after sign-in (lib/bay-check.ts on the server). */
+export interface BayCheckAnswers {
+  clean: boolean;
+  /** TRASH | CANS | NICOTINE_POUCHES | BROKEN_TEES | DIRT | OTHER */
+  dirtyItems: string[];
+  leftBehind: boolean;
+  /** CLUBS | CLOTHING | HEADPHONES | ELECTRONICS | OTHER */
+  leftItems: string[];
+  leftOther: string;
+  workingOrder: boolean;
+  /** PROJECTOR | SIMULATOR | MONITOR | HITTING_MAT | SCREEN */
+  brokenItems: string[];
+}
 
 export interface StatusResponse {
   serverNow: string;
@@ -171,6 +202,8 @@ export interface StatusResponse {
   };
   /** Who is signed in on this kiosk, if anyone. Absent on servers older than kiosk 1.5. */
   session?: SessionInfo | null;
+  /** Near the end of the signed-in session's reservation: the time that can be added to it. Null otherwise. */
+  extension?: ExtensionOffer | null;
   bay: {
     id: string | null;
     number: number;
@@ -266,6 +299,18 @@ export function sessionAddGuest(count = 1) {
   return request<{ invoiceId: string; feeCents: number; count?: number; charged: boolean; players: SessionPlayers | null }>('POST', '/api/bay-app/session', { action: 'add-guest', deviceId: s.deviceId, count }, null, 40_000);
 }
 
+/** Add time to the reservation being played. Refused with EXTENSION_UNAVAILABLE (and the options still open) when that much room has gone. */
+export function sessionExtend(minutes: number) {
+  const s = getSettings();
+  return request<{ ok: boolean; addedMinutes: number; booking: Booking; serverNow: string; timezone: string }>('POST', '/api/bay-app/session', { action: 'extend', deviceId: s.deviceId, minutes }, null, 12000);
+}
+
+/** The answers to the three questions about the bay. */
+export function sessionBayCheck(answers: BayCheckAnswers) {
+  const s = getSettings();
+  return request<{ ok: boolean; id: string; duplicate: boolean }>('POST', '/api/bay-app/session', { action: 'bay-check', deviceId: s.deviceId, answers }, null, 12000);
+}
+
 // ---------- Players / unauthorized guests ----------
 
 /** Used only where nobody is signed in (player count checked, sign-in at Play switched off). */
@@ -276,7 +321,7 @@ export function addCompanionMember(bookingId: string, phone: string) {
 
 /**
  * Too-many-players event → admin alert. `action` is what the player chose:
- * AUTHORIZED ("This is a mistake, all players are authorized": flagged for
+ * AUTHORIZED ("System Mistake" (all players are authorized): flagged for
  * manual review). `evidence` is the screenshot the players were counted in and
  * the rows of the player list that were counted (kiosk 1.5.6+).
  */

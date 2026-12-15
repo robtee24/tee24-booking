@@ -8,7 +8,8 @@
  *  - apply-freezes              : transition freeze schedules
  *  - score-churn                 : recompute ChurnRiskScore for all members
  *  - usage-tier                  : nightly cohort percentile snapshots
- *  - automation-tick             : run due automation steps, inactivity triggers, scheduled messages
+ *  - automation-tick             : run due automation steps, inactivity triggers, scheduled messages;
+ *                                  also the bay kiosk's texts to a previous group that were held for 9 AM
  *  - expire-documents            : flip expired signed docs
  *  - build-referral-batch        : build monthly referral payout batch
  *  - reconcile-access            : nightly Kisi access state reconciliation
@@ -47,6 +48,7 @@ import { runLeagueNotifications } from "@/services/league-notify.service";
 import { checkSwinglabHealth, runSwingRetention } from "@/services/mobile-swing.service";
 import { enforceVisitQuotas } from "@/services/visit-quota.service";
 import { chargeExtraVisits } from "@/services/extra-visit.service";
+import { sendDueBayCheckTexts } from "@/services/bay-check.service";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -94,7 +96,9 @@ async function run(req: NextRequest) {
       case "automation-tick": {
         // Due automation steps (+ hourly inactivity triggers) and scheduled bulk messages.
         const [tick, scheduled] = await Promise.all([runAutomationTick(), sendDueScheduledMessages()]);
-        return NextResponse.json({ ok: true, ...tick, scheduledMessagesSent: scheduled });
+        // Same tick: texts to the group that had a bay before, held overnight (services/bay-check.service.ts).
+        const bayCheckTexts = await sendDueBayCheckTexts().catch((e) => ({ error: e instanceof Error ? e.message : String(e) }));
+        return NextResponse.json({ ok: true, ...tick, scheduledMessagesSent: scheduled, bayCheckTexts });
       }
       case "expire-documents": {
         const n = await expireOldDocumentSignings();

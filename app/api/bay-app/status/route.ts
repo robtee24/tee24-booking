@@ -4,7 +4,7 @@ import { kioskHeartbeatDue, parseUpdateBlocked, recordKioskHeartbeat } from '@/l
 import { kioskSwitches } from '@/lib/kiosk-switches';
 import { remoteInfoForKiosk, normalizeNodeId } from '@/lib/remote/meshcentral';
 import { getPlayerAllowance } from '@/services/bay-players.service';
-import { sessionForStatus } from '@/services/bay-session.service';
+import { sessionAndExtensionForStatus, type ExtensionOffer, type SessionView } from '@/services/bay-session.service';
 import { GUEST_PLAY_FEE_CENTS } from '@/services/mobile-booking-access.service';
 
 export const runtime = 'nodejs';
@@ -24,6 +24,8 @@ export const dynamic = 'force-dynamic';
  *  - nextReservation (the next reservation on this bay within a day; the in-game strip counts down to it)
  *  - session         (who is signed in on this kiosk, kiosk 1.5+; `playing=1` keeps it alive
  *                     after its reservation has ended while GSPro is still running)
+ *  - extension       (kiosk 1.5.7+: in the last minutes of the signed-in session's reservation, the
+ *                     time that can be added to it; the kiosk asks "would you like to extend?")
  *  - serverNow       (so the kiosk never trusts the PC clock for countdowns)
  *
  * Also records a heartbeat (lastSeenAt / appVersion) on the registration so admins
@@ -116,10 +118,11 @@ export async function GET(req: Request) {
     // Who is signed in on this kiosk. Only looked up where sign-in or the locks are
     // switched on, so the poll costs nothing extra everywhere else. A failure here
     // never breaks the poll: the kiosk then sees nobody signed in.
-    let session: Awaited<ReturnType<typeof sessionForStatus>> = null;
+    let session: SessionView | null = null;
+    let extension: ExtensionOffer | null = null;
     if (location.bayAppEnabled || location.bayAppWalkInBooking) {
       try {
-        session = await sessionForStatus(deviceId, { playing: searchParams.get('playing') === '1', now });
+        ({ session, extension } = await sessionAndExtensionForStatus(deviceId, { playing: searchParams.get('playing') === '1', now }));
       } catch (e) {
         console.warn('[bay-app/status] session lookup failed', e);
       }
@@ -177,6 +180,9 @@ export async function GET(req: Request) {
       },
       // guestFeeCents: what "add a guest" costs at the kiosk, for the button on the too-many-players modal.
       session: session ? { ...session, players: sessionPlayers, guestFeeCents: GUEST_PLAY_FEE_CENTS } : null,
+      // Kiosk 1.5.7+: "You have 5 minutes left, would you like to extend?" Null outside the last minutes
+      // of the reservation being played, and when there is no room to add time.
+      extension,
       bay: bay
         ? {
             id: bay.id,

@@ -2,6 +2,8 @@ import { NextResponse } from 'next/server';
 import { getPrisma } from '@/lib/db';
 import type { CancelVia } from '@/lib/booking-cancellation';
 import { kioskSwitches } from '@/lib/kiosk-switches';
+import { keepAlive } from '@/lib/background';
+import { sendNoShowCancellationText } from '@/services/booking.service';
 
 export const runtime = 'nodejs';
 
@@ -18,6 +20,9 @@ export const runtime = 'nodejs';
  *   - the booking is not checked in, not already cancelled, and not over
  * Every other case returns { ok: true, cancelled: false, reason } so the kiosk
  * simply dismisses its prompt.
+ *
+ * The person who held the reservation is told it was cancelled because no one
+ * checked in. The kiosk does not wait for that message.
  */
 export async function POST(req: Request) {
   try {
@@ -89,6 +94,7 @@ export async function POST(req: Request) {
     }
 
     console.log(`[bay-app/cancel-timeout] cancelled booking ${bookingId} (device ${deviceId})`);
+    void keepAlive(sendNoShowCancellationText(bookingId, Math.round(unlockMs / 60_000)));
     return NextResponse.json({ ok: true, cancelled: true });
   } catch (e: unknown) {
     console.error('[bay-app/cancel-timeout]', e);

@@ -1,7 +1,7 @@
 // Type-only re-exports from the main process (erased at build time).
-export type { KioskState, OverlayMode, Maintenance, SignInPrompt } from '../../main/poller';
+export type { KioskState, OverlayMode, Maintenance, SignInPrompt, ExtendPrompt } from '../../main/poller';
 export type { IdraTool, OpenToolResult } from '../../main/tools';
-export type { StatusResponse, Booking, AdminLocation, AdminSession, SessionInfo, SessionPlayers, SignInResult, SignInReady, SignInDuration } from '../../main/api';
+export type { StatusResponse, Booking, AdminLocation, AdminSession, SessionInfo, SessionPlayers, SignInResult, SignInReady, SignInDuration, ExtensionOffer, BayCheckAnswers } from '../../main/api';
 export type { KioskBridge } from '../../main/preload';
 export type { KioskSettings } from '../../main/store';
 export type { UpdatePhase } from '../../main/updater';

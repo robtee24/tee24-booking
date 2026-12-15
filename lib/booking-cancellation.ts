@@ -15,9 +15,22 @@ export type CancelVia =
 export const DEFAULT_CANCELLATION_TEXT = "Your Tee24 Golf reservation has been cancelled for {{date}} at {{startTime}}.";
 
 /**
- * A cancellation is confirmed by text when a person cancelled it (the holder
- * from their link or the app, or staff on their behalf) and the reservation
- * had not already ended. The kiosk's own cancellations stay silent.
+ * The text sent when the bay kiosk cancels a reservation because nobody
+ * checked in. {{minutes}} is how long the bay was held (the location's unlock
+ * window).
+ */
+export const NO_SHOW_CANCELLATION_TEXT =
+  "Your Tee24 Golf reservation for {{date}} at {{startTime}} was cancelled because no one checked in within {{minutes}} minutes of the start time.";
+
+/**
+ * A cancellation is confirmed with the location's cancellation text when a
+ * person cancelled it (the holder from their link or the app, or staff on
+ * their behalf) and the reservation had not already ended.
+ *
+ * The kiosk's cancellations do not use that text. A reservation nobody checked
+ * in for gets its own (NO_SHOW_CANCELLATION_TEXT, sent by the kiosk's timeout
+ * route); a kiosk sign-in that was undone a moment after it was made says
+ * nothing.
  */
 export function shouldSendCancellationText(input: { via: CancelVia; end: Date; now: Date }): boolean {
   if (input.via === "KIOSK_TIMEOUT" || input.via === "KIOSK_SIGN_IN") return false;

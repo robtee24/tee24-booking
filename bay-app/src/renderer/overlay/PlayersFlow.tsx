@@ -14,9 +14,12 @@ import { addMemberError } from './SignInFlow';
  *     own guest allowance, to the bay;
  *   - "Add an additional guest": every player not covered becomes a paid guest,
  *     billed to the signed-in member at the guest fee each (2 extra = 2 fees);
- *   - "This is a mistake, all players are authorized": play goes on and the
+ *   - "System Mistake / All players are authorized": play goes on and the
  *     admin console is alerted, with the screenshot the players were counted
  *     in, so staff review it.
+ *
+ * The wording is kept light on purpose (1.5.7): the count is read off GSPro's
+ * screen and can be wrong, and the modal says so.
  *
  * The modal closes by itself once everyone in GSPro is covered.
  */
@@ -51,9 +54,9 @@ export function PlayersFlow({ alert, done, allowance, booking, session }: { aler
         <div style={{ width: 88, height: 88, borderRadius: '50%', background: 'rgba(245,158,11,0.18)', color: '#fcd34d', display: 'grid', placeItems: 'center', margin: '0 auto 20px' }}>
           <CheckIcon size={44} />
         </div>
-        <h1 style={{ fontSize: 34, fontWeight: 800 }}>Thanks. This has been sent for review</h1>
+        <h1 style={{ fontSize: 34, fontWeight: 800 }}>Thanks, you’re all set. Keep playing</h1>
         <p className="muted" style={{ marginTop: 10, fontSize: 20 }}>
-          Tee24 staff will check the {extra === 1 ? 'additional player' : `${extra} additional players`} on this bay. Any guest who is not authorized is charged {fee} to {who}’s account.
+          The Tee24 team will take a look using camera footage. If everyone is authorized, nothing else happens. An unauthorized guest is charged {fee} to {who}’s account.
         </p>
         <div className="modal-foot" style={{ justifyContent: 'center', marginTop: 28 }}>
           <button className="btn btn-primary btn-lg" onClick={() => kiosk.playersDismiss()}>Back to GSPro</button>
@@ -104,12 +107,13 @@ export function PlayersFlow({ alert, done, allowance, booking, session }: { aler
   return (
     <div className="modal modal-wide">
       <div className="modal-head" style={{ textAlign: 'center' }}>
-        <div className="eyebrow">Players on this bay</div>
-        <h1>There are more players than this bay is signed in for</h1>
+        <div className="eyebrow">Quick player check</div>
+        <h1>Is everyone on this bay signed in?</h1>
         <p>
-          GSPro has <b>{alert.playerCount}</b> players. {who}’s sign-in covers <b>{alert.allowedPlayers}</b>
+          We count <b>{alert.playerCount}</b> players in GSPro, and {who}’s sign-in covers <b>{alert.allowedPlayers}</b>
           {companions.length > 0 ? ` (with ${companions.map((c) => `${c.firstName} ${c.lastInitial}.`).join(', ')})` : ''}.
         </p>
+        <p className="players-new">This is a new system we are trying out, and there may be mistakes.</p>
       </div>
 
       <div className="modal-body players-body">
@@ -124,8 +128,8 @@ export function PlayersFlow({ alert, done, allowance, booking, session }: { aler
               <div className="players-stat-label">allowed on this bay</div>
             </div>
             <div className="players-stat">
-              <div className="players-stat-num bad">+{extra}</div>
-              <div className="players-stat-label">not covered</div>
+              <div className="players-stat-num extra">+{extra}</div>
+              <div className="players-stat-label">{extra === 1 ? 'extra player' : 'extra players'}</div>
             </div>
           </div>
         </div>
@@ -158,13 +162,14 @@ export function PlayersFlow({ alert, done, allowance, booking, session }: { aler
               </button>
             ))}
           {!confirmGuest && (
-            <button className="btn btn-lg" disabled={!!busy} onClick={authorize}>
-              {busy === 'authorize' ? <span className="spinner" /> : null} This is a mistake, all players are authorized
+            <button className="btn btn-lg btn-stack" disabled={!!busy} onClick={authorize}>
+              <strong>{busy === 'authorize' ? <span className="spinner" /> : null} System Mistake</strong>
+              <span>All players are authorized</span>
             </button>
           )}
         </div>
         <div className="fine-print">
-          Mistakes happen. If you received this message by mistake, please request a manual review and continue playing.
+          Clicking System Mistake will trigger a manual review by the Tee24 team using camera footage. Unauthorized guests will be charged {fee} to the account.
         </div>
       </div>
     </div>

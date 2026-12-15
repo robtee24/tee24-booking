@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cancellationActivity, cancellationTextSetting, DEFAULT_CANCELLATION_TEXT, shouldSendCancellationText } from "./booking-cancellation";
+import { cancellationActivity, cancellationTextSetting, DEFAULT_CANCELLATION_TEXT, NO_SHOW_CANCELLATION_TEXT, shouldSendCancellationText } from "./booking-cancellation";
 import { renderTemplate } from "./template";
 import { buildTemplateVars } from "./template-vars";
 
@@ -20,7 +20,7 @@ describe("shouldSendCancellationText", () => {
     expect(shouldSendCancellationText({ via: "ADMIN", end: later(-1), now: NOW })).toBe(false);
     expect(shouldSendCancellationText({ via: "MANAGE_LINK", end: NOW, now: NOW })).toBe(false);
   });
-  it("stays silent when the kiosk cancels", () => {
+  it("leaves the kiosk's cancellations to their own text (no check-in) or to none (a sign-in undone)", () => {
     expect(shouldSendCancellationText({ via: "KIOSK_TIMEOUT", end: later(60), now: NOW })).toBe(false);
     expect(shouldSendCancellationText({ via: "KIOSK_SIGN_IN", end: later(60), now: NOW })).toBe(false);
   });
@@ -44,6 +44,19 @@ describe("the default cancellation text", () => {
       locationName: "Tee24 Louisville", locationSlug: "louisville",
     });
     expect(renderTemplate(DEFAULT_CANCELLATION_TEXT, vars)).toBe("Your Tee24 Golf reservation has been cancelled for Dec 14, 2026 at 10:00 AM.");
+  });
+});
+
+describe("the no check-in cancellation text", () => {
+  it("says which reservation was cancelled and why", () => {
+    const vars = buildTemplateVars({
+      bookingId: "b1", managementToken: "t", startISO: "2026-12-14T15:00:00Z", endISO: "2026-12-14T18:00:00Z",
+      firstName: "Pat", lastName: "Lee", email: "pat@example.com", phone: "+15025551234", bayNumber: 10,
+      locationName: "Tee24 Louisville", locationSlug: "louisville",
+    });
+    expect(renderTemplate(NO_SHOW_CANCELLATION_TEXT, { ...vars, minutes: 10 })).toBe(
+      "Your Tee24 Golf reservation for Dec 14, 2026 at 10:00 AM was cancelled because no one checked in within 10 minutes of the start time.",
+    );
   });
 });
 
