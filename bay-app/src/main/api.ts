@@ -539,6 +539,12 @@ export function adminGetBaySettings(token: string) {
   return request<unknown>('GET', `/api/bay-app/bay-settings?deviceId=${encodeURIComponent(s.deviceId)}`, undefined, token);
 }
 
+/** "Enable This Bay" on the Out of Order screen: puts a disabled bay back in service (server from the Dec 2026 build on). */
+export function adminEnableBay(token: string) {
+  const s = getSettings();
+  return request<{ ok: boolean; bay: { id: string; number: number; disabled: boolean } }>('PATCH', '/api/bay-app/bay-settings', { deviceId: s.deviceId, disabled: false }, token);
+}
+
 export function adminPatchBaySettings(
   token: string,
   patch: { name?: string | null; launchMonitor?: string; setupNotes?: string | null },

@@ -4,7 +4,7 @@ export type { IdraTool, OpenToolResult } from '../../main/tools';
 export type { StatusResponse, Booking, AdminLocation, AdminSession, SessionInfo, SessionPlayers, SignInResult, SignInReady, SignInDuration, ExtensionOffer, BayCheckAnswers } from '../../main/api';
 export type { KioskBridge } from '../../main/preload';
 export type { KioskSettings } from '../../main/store';
-export type { UpdatePhase } from '../../main/updater';
+export type { UpdatePhase, AvailableUpdate } from '../../main/updater';
 export type { RemoteAgentStatus } from '../../main/remote';
 export type { PcSetupStatus, PcSetupResult, PcSetupUndoResult } from '../../main/pcsetup';
 export type { LauncherState } from '../../main/launcher';

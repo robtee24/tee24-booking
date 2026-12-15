@@ -11,6 +11,7 @@ import * as screenWatch from './screen';
 import * as players from './players';
 import type { IdraTool } from './tools';
 import { courseWipeDue, wipeCourses } from './maintenance';
+import { availableUpdate, type AvailableUpdate } from './updater';
 
 /**
  * Kiosk state machine.
@@ -35,6 +36,10 @@ import { courseWipeDue, wipeCourses } from './maintenance';
  *    changes nothing (they still play on until the next reservation).
  *  - help is user-initiated from the strip or the home screen; the schedule
  *    only from the home screen.
+ *  - bay.disabled (1.5.8): the home screen says "Out of Order" instead of
+ *    offering Play, until the bay is enabled again: from the admin console, or
+ *    by an admin signing in under "Enable This Bay" on that screen. None of
+ *    the reservation modals above are shown on a disabled bay.
  *
  * Sign-in (location switch `bayAppSignIn`): GSPro may only run with someone
  * signed in on this kiosk. Play starts GSPro straight away and the "signin"
@@ -106,6 +111,8 @@ export interface KioskState {
   closingUnsigned: boolean;
   /** The player tucked the in-game strip away against the screen edge (resets every session) */
   toolbarCollapsed: boolean;
+  /** A later kiosk version is out and not installed: the home screen offers it ("New Update Available"). */
+  update: AvailableUpdate | null;
 }
 
 const POLL_IDLE_MS = 15_000;
@@ -132,6 +139,7 @@ let state: KioskState = {
   signingOut: false,
   closingUnsigned: false,
   toolbarCollapsed: false,
+  update: null,
 };
 
 const acceptedUpcoming = new Set<string>();
@@ -190,6 +198,12 @@ const extensionKey = (o: { bookingId: string; end: string }) => `${o.bookingId}|
  */
 let provisional: { bookingId: string; phone: string } | null = null;
 let verifyingProvisional = false;
+/**
+ * When an admin enabled this bay on this kiosk ("Enable This Bay"). A status
+ * answer that was asked for before then still says the bay is disabled, and
+ * must not put "Out of Order" back for a poll.
+ */
+let bayEnabledHere = 0;
 
 function currentSession(): SessionInfo | null {
   if (pendingSignOut) return null;
@@ -423,7 +437,7 @@ function publish() {
   }
   // The strip opens expanded for every new group; collapsing it is one player's choice.
   if (!launcher.running || !launcher.gsproPid) toolbarCollapsed = false;
-  state = { ...state, registered: isRegistered(), settings: getSettings(), launcher, screen: screenWatch.getScreen(), maintenance, signingOut, closingUnsigned: signingOut && closingUnsigned, toolbarCollapsed };
+  state = { ...state, registered: isRegistered(), settings: getSettings(), launcher, screen: screenWatch.getScreen(), maintenance, signingOut, closingUnsigned: signingOut && closingUnsigned, toolbarCollapsed, update: availableUpdate() };
   windows.broadcast('kiosk:state', state);
   applyWindows();
 }
@@ -891,6 +905,10 @@ export async function pollNow() {
     rememberRemoteInfo(res.remote);
     // This answer is newer than what the kiosk remembered about its own sign-in / sign-out.
     if (sessionOverride && sessionOverride.at < pollStartedAt) sessionOverride = null;
+    if (bayEnabledHere) {
+      if (bayEnabledHere < pollStartedAt) bayEnabledHere = 0;
+      else res.bay.disabled = false;
+    }
     for (const id of unlockedHere) {
       const b = res.currentBooking?.id === id ? res.currentBooking : res.nextBooking?.id === id ? res.nextBooking : null;
       if (!b || b.checkedInAt) unlockedHere.delete(id);
@@ -907,11 +925,14 @@ export async function pollNow() {
     if (Object.keys(patch).length) updateSettings(patch);
 
     const cameOnline = !state.online || !!state.lastError;
+    // The home screen is a different screen on a disabled bay ("Out of Order").
+    const bayToggled = !!state.status && state.status.bay.disabled !== res.bay.disabled;
+    if (bayToggled) log.info(`[poller] this bay is now ${res.bay.disabled ? 'disabled: the home screen says Out of Order' : 'enabled'}`);
     state = { ...state, online: true, lastError: null, lastPollAt: new Date().toISOString(), serverOffsetMs: offset, status: res };
     evaluate();
     // evaluate() only publishes when the overlay/countdown changed; on a quiet bay
     // the first successful poll changes neither, which left "Offline" on screen.
-    if (cameOnline) publish();
+    if (cameOnline || bayToggled) publish();
   } catch (e) {
     const err = e as { status?: number; message?: string };
     if (err.status === 404) {
@@ -1186,6 +1207,16 @@ export function setUserMode(mode: UserMode) {
 
 export function forcePublish() {
   publish();
+}
+
+/** An admin just enabled this bay from its Out of Order screen: the home screen is back before the next poll says so. */
+export function bayEnabled() {
+  bayEnabledHere = Date.now();
+  if (state.status?.bay.disabled) state = { ...state, status: { ...state.status, bay: { ...state.status.bay, disabled: false } } };
+  log.info('[poller] this bay was enabled on this kiosk');
+  evaluate();
+  publish();
+  schedulePoll(250);
 }
 
 /**

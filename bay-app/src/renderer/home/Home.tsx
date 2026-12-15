@@ -5,8 +5,10 @@ import { PlayIcon, WrenchIcon, GearIcon, HelpIcon, CalendarIcon } from '../share
 import { Logo } from '../shared/Logo';
 import { AppBanner } from './AppBanner';
 import { TodaySchedule } from './TodaySchedule';
+import { OutOfOrder, EnableBay } from './OutOfOrder';
+import { UpdateNotice, type UpdateOffer } from './UpdateNotice';
 
-export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; onSetupHelp: () => void; onSettings: () => void }) {
+export function Home({ state, update, onSetupHelp, onSettings }: { state: KioskState; update: UpdateOffer; onSetupHelp: () => void; onSettings: () => void }) {
   const [launching, setLaunching] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const now = useServerNow(state.serverOffsetMs);
@@ -51,6 +53,8 @@ export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; on
   const busy = launching || starting || signingOut;
   // Signed in with GSPro closed: they unlocked a reservation from this screen, or closed GSPro themselves.
   const session = !running && !signingOut ? state.session : null;
+  // Marked disabled in the admin console: this screen says Out of Order until the bay is enabled again.
+  const outOfOrder = !!state.status?.bay.disabled;
 
   return (
     <div className="home">
@@ -81,6 +85,9 @@ export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; on
       </div>
 
       <div className="home-center">
+        {outOfOrder ? (
+          <OutOfOrder />
+        ) : (
         <div style={{ width: 'min(980px, 100%)' }}>
           <AppBanner />
           <div className="home-actions">
@@ -119,11 +126,17 @@ export function Home({ state, onSetupHelp, onSettings }: { state: KioskState; on
           )}
           <TodaySchedule now={now} bayNumber={s.bayNumber} refreshKey={`${running}|${state.status?.currentBooking?.id ?? ''}|${state.session?.id ?? ''}`} />
         </div>
+        )}
       </div>
+
+      {outOfOrder && <EnableBay bayLabel={bayLabel} />}
 
       <div className="home-bottom">
         <span>{state.online ? <span className="badge badge-ok"><span className="dot" /> Connected</span> : <span className="badge badge-bad"><span className="dot" /> Offline</span>}</span>
-        <span>Tee24 Bay Kiosk v{state.version}</span>
+        <span className="home-bottom-right">
+          <span>Tee24 Bay Kiosk v{state.version}</span>
+          <UpdateNotice offer={update} version={state.version} />
+        </span>
       </div>
 
     </div>

@@ -60,6 +60,8 @@ const api = {
   playersSnooze: () => ipcRenderer.invoke('kiosk:playersSnooze'),
   playersDismiss: () => ipcRenderer.invoke('kiosk:playersDismiss'),
   cancelRestart: () => ipcRenderer.invoke('kiosk:cancelRestart'),
+  /** "New Update Available" on the home screen: download and install the latest kiosk now. No admin sign-in. */
+  updateNow: () => ipcRenderer.invoke('kiosk:updateNow'),
   // League
   leagues: (force?: boolean) => ipcRenderer.invoke('kiosk:leagues', !!force),
   leagueLookup: (leagueId: string, phone: string, weekId?: string | null) => ipcRenderer.invoke('kiosk:leagueLookup', leagueId, phone, weekId ?? null),
@@ -71,6 +73,8 @@ const api = {
   adminSignIn: (phone: string) => ipcRenderer.invoke('admin:signIn', phone),
   adminSession: () => ipcRenderer.invoke('admin:session'),
   adminSignOut: () => ipcRenderer.invoke('admin:signOut'),
+  /** "Enable This Bay" on the Out of Order screen: an admin's phone number puts the bay back in service. The sign-in is not kept. */
+  enableBay: (phone: string) => ipcRenderer.invoke('admin:enableBay', phone),
   adminRegister: (locationId: string, bayNumber: number, force?: boolean) =>
     ipcRenderer.invoke('admin:register', locationId, bayNumber, !!force),
   adminUnregister: () => ipcRenderer.invoke('admin:unregister'),

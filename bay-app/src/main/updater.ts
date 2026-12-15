@@ -4,6 +4,7 @@ import log from 'electron-log';
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { isNewerVersion, versionFromLatestYml } from './update-check';
 
 export type UpdatePhase =
   | { phase: 'checking' }
@@ -48,6 +49,14 @@ type Result = 'updated' | 'current' | 'ready' | 'skipped' | 'refused';
  * the version it has; it is written down (and reported to the server on the
  * status poll, see blockedUpdateVersion) and Windows is asked again no more
  * than once an hour.
+ *
+ * "New Update Available" on the home screen (kiosk 1.5.8). Between those
+ * checks the kiosk reads the latest release's `latest.yml` every few minutes
+ * (peek(), a few hundred bytes, nothing downloaded). When that names a later
+ * version, or an update is downloaded and waiting, availableUpdate() says so
+ * and the home screen shows a button anyone can press: it runs the same check
+ * as "Check for updates now" in Settings, without an admin signing in. The
+ * automatic checks are unchanged.
  */
 
 const RETRY_WHEN_OFFLINE_MS = 2 * 60 * 1000;
@@ -55,9 +64,16 @@ const PERIODIC_MS = 6 * 60 * 60 * 1000;
 /** How long a refused installer is left alone before Windows is asked about it again. */
 const RETRY_REFUSED_MS = 60 * 60 * 1000;
 
+/** The release the bays are offered: the same file, on the same release, that electron-updater reads (electron-builder.yml `publish`). */
+const LATEST_YML_URL = 'https://github.com/robtee24/tee24-booking/releases/latest/download/latest.yml';
+const PEEK_FIRST_MS = 60 * 1000;
+const PEEK_MS = 10 * 60 * 1000;
+
 let inFlight: Promise<Result> | null = null;
 let pending: UpdateInfo | null = null;
 let lastCheckOk = 0;
+/** The latest release's version, as last seen by a check or a peek. Null until one has answered. */
+let seen: string | null = null;
 
 function configure() {
   autoUpdater.logger = log;
@@ -198,6 +214,65 @@ async function install(onPhase: Listener, info: UpdateInfo): Promise<boolean> {
   return true;
 }
 
+// ---------- "New Update Available" ----------
+
+export type AvailableUpdate = {
+  version: string;
+  /** Downloaded, and Windows would not start its installer the last time it was asked. */
+  refused: boolean;
+};
+
+/** A later version than this kiosk is out and not installed yet, or null. Shown on the home screen. */
+export function availableUpdate(): AvailableUpdate | null {
+  if (!app.isPackaged || installing) return null;
+  const version = pending?.version ?? seen;
+  if (!version || !isNewerVersion(version, app.getVersion())) return null;
+  return { version, refused: getRefused()?.version === version };
+}
+
+let availableListener: (() => void) | null = null;
+let availableTold = 'null';
+
+/** Called whenever availableUpdate() has a different answer (the poller republishes the kiosk state). */
+export function onAvailableUpdateChange(fn: (() => void) | null) {
+  availableListener = fn;
+}
+
+function tellAvailable() {
+  const now = JSON.stringify(availableUpdate());
+  if (now === availableTold) return;
+  availableTold = now;
+  try {
+    availableListener?.();
+  } catch (e) {
+    log.warn('[updater] update listener failed', e);
+  }
+}
+
+/**
+ * Read the latest release's version. Downloads nothing and installs nothing;
+ * a failure (offline, GitHub slow) leaves what was known as it was.
+ */
+async function peek(): Promise<void> {
+  if (!app.isPackaged || inFlight || installing) return;
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 15_000);
+  try {
+    const res = await fetch(LATEST_YML_URL, { signal: ctrl.signal, cache: 'no-store', headers: { 'User-Agent': `Tee24BayKiosk/${app.getVersion()}` } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const version = versionFromLatestYml(await res.text());
+    if (!version) throw new Error('no version in latest.yml');
+    if (inFlight || installing) return; // a real check started meanwhile and knows better
+    if (version !== seen) log.info(`[updater] latest release is ${version} (this kiosk is ${app.getVersion()})`);
+    seen = version;
+    tellAvailable();
+  } catch (e) {
+    log.info(`[updater] could not read the latest release: ${e instanceof Error ? e.message : e}`);
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 type CheckOptions = {
   timeoutMs: number;
   installNow: () => boolean;
@@ -242,6 +317,7 @@ function check(onPhase: Listener, { timeoutMs, installNow, retryRefused = false 
     // Already downloaded earlier; nothing to fetch, just (maybe) install.
     const p = installOrHold(pending).finally(() => {
       if (inFlight === p) inFlight = null;
+      tellAvailable();
     });
     inFlight = p;
     return p;
@@ -256,6 +332,7 @@ function check(onPhase: Listener, { timeoutMs, installNow, retryRefused = false 
       clearTimeout(watchdog);
       autoUpdater.removeAllListeners();
       inFlight = null;
+      tellAvailable();
       resolve(r);
     };
 
@@ -267,8 +344,9 @@ function check(onPhase: Listener, { timeoutMs, installNow, retryRefused = false 
     }, timeoutMs);
 
     autoUpdater.on('checking-for-update', () => onPhase({ phase: 'checking' }));
-    autoUpdater.on('update-not-available', () => {
+    autoUpdater.on('update-not-available', (info: UpdateInfo) => {
       lastCheckOk = Date.now();
+      seen = info?.version ?? app.getVersion();
       clearRefused(); // whatever was refused is no longer what the bays are offered
       onPhase({ phase: 'none', version: app.getVersion() });
       finish('current');
@@ -276,6 +354,7 @@ function check(onPhase: Listener, { timeoutMs, installNow, retryRefused = false 
     autoUpdater.on('update-available', (info: UpdateInfo) => {
       log.info(`[updater] update available ${info.version}`);
       lastCheckOk = Date.now();
+      seen = info.version;
       const r = getRefused();
       if (r && r.version !== info.version) clearRefused(); // a newer release replaced the refused one
       // Downloading: stop the watchdog, give the download as long as it needs.
@@ -312,7 +391,10 @@ export function runStartupUpdate(onPhase: Listener, { timeoutMs = 45_000 } = {})
   return check(onPhase, { timeoutMs, installNow: () => true });
 }
 
-/** Manual check from the Settings screen (an admin is standing there, so install at once). */
+/**
+ * Manual check: "Check for updates now" in Settings, and "New Update Available"
+ * on the home screen. Someone is standing there and GSPro is closed, so install at once.
+ */
 export function checkForUpdatesNow(onPhase: Listener) {
   return check(onPhase, { timeoutMs: 30_000, installNow: () => true, retryRefused: true });
 }
@@ -325,6 +407,12 @@ export function checkForUpdatesNow(onPhase: Listener) {
 export function startBackgroundUpdates(onPhase: Listener, bayIsFree: () => boolean, startupResult: Result) {
   if (!app.isPackaged) return () => {};
   let timer: NodeJS.Timeout | null = null;
+  // What the home screen's "New Update Available" goes by between the checks below.
+  let peekTimer: NodeJS.Timeout | null = setTimeout(function again() {
+    void peek().finally(() => {
+      if (peekTimer) peekTimer = setTimeout(again, PEEK_MS);
+    });
+  }, PEEK_FIRST_MS);
 
   const schedule = (ms: number) => {
     if (timer) clearTimeout(timer);
@@ -344,10 +432,13 @@ export function startBackgroundUpdates(onPhase: Listener, bayIsFree: () => boole
   };
 
   schedule(after(startupResult));
+  tellAvailable(); // the start-up check may have left an update it could not install
 
   return () => {
     if (timer) clearTimeout(timer);
     timer = null;
+    if (peekTimer) clearTimeout(peekTimer);
+    peekTimer = null;
   };
 }
 

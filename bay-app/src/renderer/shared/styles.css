@@ -450,6 +450,90 @@ a {
   font-size: 14px;
 }
 
+.home-bottom-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+/* "New Update Available", bottom right: a later kiosk version is out and anyone can start it */
+.update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 18px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(34, 197, 94, 0.55);
+  background: rgba(34, 197, 94, 0.14);
+  color: #86efac;
+  font-size: 16px;
+  font-weight: 700;
+  transition: transform 0.08s ease, background 0.15s ease;
+}
+.update-pill:hover:not(:disabled) {
+  background: rgba(34, 197, 94, 0.24);
+}
+.update-pill:active:not(:disabled) {
+  transform: scale(0.98);
+}
+.update-pill:disabled {
+  opacity: 0.7;
+}
+.update-pill .spinner {
+  width: 16px;
+  height: 16px;
+}
+/* Why the last attempt did not update the kiosk, just above the button */
+.update-note {
+  position: absolute;
+  right: 56px;
+  bottom: 96px;
+  max-width: 440px;
+  padding: 14px 18px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 16px;
+  line-height: 1.4;
+  box-shadow: var(--shadow);
+}
+
+/* A bay marked disabled in the admin console */
+.ooo {
+  max-width: 900px;
+  text-align: center;
+}
+.ooo-icon {
+  width: 124px;
+  height: 124px;
+  margin: 0 auto 30px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+.ooo h1 {
+  font-size: 88px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.05;
+}
+.ooo p {
+  margin: 22px auto 0;
+  max-width: 720px;
+  font-size: 28px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+.ooo-enable {
+  display: flex;
+  justify-content: center;
+  padding-bottom: 28px;
+}
+
 /* Today's schedule, under the Play / Setup Help tiles */
 .home-sched {
   margin-top: 28px;
@@ -521,6 +605,9 @@ a {
   place-items: center;
   background: rgba(3, 7, 18, 0.72);
   backdrop-filter: blur(6px);
+  /* Opened from the footer too, whose small grey text it must not inherit */
+  color: var(--text);
+  font-size: 18px;
 }
 .dur-grid {
   display: grid;

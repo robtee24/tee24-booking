@@ -15,7 +15,7 @@ import * as pcsetup from './pcsetup';
 import * as windows from './windows';
 import * as autostart from './autostart';
 import * as screenWatch from './screen';
-import { runStartupUpdate, checkForUpdatesNow, startBackgroundUpdates, onBayIdle } from './updater';
+import { runStartupUpdate, checkForUpdatesNow, startBackgroundUpdates, onBayIdle, onAvailableUpdateChange } from './updater';
 
 log.initialize();
 log.transports.file.level = 'info';
@@ -127,6 +127,8 @@ function progress(msg: string) {
 function registerIpc() {
   handle('kiosk:getState', () => poller.getState());
   handle('kiosk:play', () => {
+    // The Out of Order screen has no Play button; this is for anything else that asks.
+    if (poller.getState().status?.bay.disabled) throw new Error('This bay is out of order.');
     poller.setHomeForced(false);
     const st = launchPlay();
     // Where sign-in is switched on, this is also what puts the sign-in modal
@@ -181,6 +183,15 @@ function registerIpc() {
   handle('kiosk:playersSnooze', () => poller.playersSnooze());
   handle('kiosk:playersDismiss', () => poller.playersDismiss());
   handle('kiosk:cancelRestart', () => poller.cancelRestart());
+  // "New Update Available" on the home screen: the same check as Settings → Check for updates now,
+  // without an admin signing in. Home is only on screen while GSPro is closed.
+  handle('kiosk:updateNow', async () => {
+    if (getLauncherState().running) throw new Error('Close GSPro before updating the kiosk.');
+    log.info('[updater] update requested from the home screen');
+    const result = await checkForUpdatesNow((p) => windows.broadcast('kiosk:update', p));
+    poller.forcePublish();
+    return { result };
+  });
   // League
   handle('kiosk:leagues', (force?: boolean) => league.getLeagues(!!force));
   handle('kiosk:leagueLookup', (leagueId: string, phone: string, weekId?: string | null) => api.leagueLookup(leagueId, phone, weekId ?? null));
@@ -212,6 +223,20 @@ function registerIpc() {
   handle('admin:signOut', () => {
     adminToken = null;
     adminSession = null;
+    return { ok: true };
+  });
+  // "Enable This Bay" on the Out of Order screen. The admin signs in for this one
+  // action: the sign-in is not kept, so Settings stays closed to whoever comes next.
+  handle('admin:enableBay', async (phone: string) => {
+    const r = await api.adminSignIn(String(phone ?? ''));
+    try {
+      await api.adminEnableBay(r.token);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 403) throw new Error('Your admin account does not cover this location.');
+      throw e;
+    }
+    log.info(`[bay] enabled from the Out of Order screen by ${r.admin.name ?? r.admin.id}`);
+    poller.bayEnabled();
     return { ok: true };
   });
   handle('admin:register', async (locationId: string, bayNumber: number, force: boolean) => {
@@ -392,6 +417,8 @@ app.whenReady().then(async () => {
     const s = poller.getState();
     return !s.launcher.running && s.overlay.mode === 'none';
   };
+  // "New Update Available" appears on (and leaves) the home screen as soon as the updater knows.
+  onAvailableUpdateChange(() => poller.forcePublish());
   startBackgroundUpdates(broadcastUpdate, bayIsFree, result);
   poller.setIdleCloseHook(() => onBayIdle(broadcastUpdate, bayIsFree));
 
