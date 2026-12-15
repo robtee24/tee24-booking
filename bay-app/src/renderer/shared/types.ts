@@ -11,7 +11,7 @@ export type { LauncherState } from '../../main/launcher';
 export type { FoundCsv, ExportResult } from '../../main/exports';
 export type { GsproScreen, ScreenKind } from '../../main/screen';
 export type { PlayersAlert, PlayersState, LocalAllowance } from '../../main/players';
-export type { PlayerAllowance, BookingPlayers, LeagueInfo, LeagueSettings, LeagueLookup, LeagueCheckResult, LeagueSubmitResult, LeagueWeekInfo } from '../../main/api';
+export type { PlayerAllowance, BookingPlayers, LeagueInfo, LeagueSettings, LeagueLookup, LeagueCheckResult, LeagueSubmitResult, LeagueWeekInfo, LeaguePlay, LeaguePayoutBreakdown, LeagueMulliganRule } from '../../main/api';
 
 export type TroubleshootStep = {
   question?: string;

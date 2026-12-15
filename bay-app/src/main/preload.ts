@@ -67,7 +67,7 @@ const api = {
   leagueLookup: (leagueId: string, phone: string, weekId?: string | null) => ipcRenderer.invoke('kiosk:leagueLookup', leagueId, phone, weekId ?? null),
   leagueCheck: (leagueId: string, weekId?: string | null) => ipcRenderer.invoke('kiosk:leagueCheck', leagueId, weekId ?? null),
   leagueJoin: (leagueId: string, phone: string, displayName?: string | null) => ipcRenderer.invoke('kiosk:leagueJoin', leagueId, phone, displayName ?? null),
-  leagueSubmit: (input: { leagueId: string; weekId: string | null; entries: { phone: string; name: string }[] }) => ipcRenderer.invoke('kiosk:leagueSubmit', input),
+  leagueSubmit: (input: { leagueId: string; weekId: string | null; entries: { phone: string; name: string; play?: 'MONEY' | 'FREE' }[] }) => ipcRenderer.invoke('kiosk:leagueSubmit', input),
 
   // Admin (phone-number sign-in)
   adminSignIn: (phone: string) => ipcRenderer.invoke('admin:signIn', phone),

@@ -297,7 +297,18 @@ export function isPlaceholderCourse(name: string | null | undefined): boolean {
 const COURSE_FILLER = new Set(["the", "golf", "links", "club", "course", "country", "cc", "gc", "gl", "resort", "and", "at", "of", "gsp", "gspro"]);
 
 function courseWords(s: string): string[] {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").split(" ").filter(Boolean);
+  // "Hell's" and "Hells" are the same word.
+  return s.toLowerCase().replace(/['’`]/g, "").replace(/[^a-z0-9]+/g, " ").split(" ").filter(Boolean);
+}
+
+/**
+ * The names a scheduled course may show under. "DPC Sodgrass (TPC Sawgrass)"
+ * is listed in GSPro under either name, so both count.
+ */
+export function courseAliases(name: string): string[] {
+  const m = /^(.*?)\(([^)]*)\)(.*)$/.exec(name);
+  if (!m) return [name.trim()].filter(Boolean);
+  return [`${m[1]} ${m[3]}`.trim(), m[2]!.trim()].filter(Boolean);
 }
 
 /** Levenshtein distance ≤ 1 (OCR drops or swaps the odd letter). */
@@ -327,18 +338,25 @@ function nearlyEqual(a: string, b: string): boolean {
 /**
  * Does the screen show the expected course? Every significant word of the
  * scheduled name must appear on screen (long words may be one letter off), or
- * the words run together ("PebbleBeach").
+ * the words run together ("PebbleBeach"). Single letters ("A.L. Gustin") are
+ * not required, and a name with an alias in brackets matches on either name.
  */
 export function courseOnCard(expected: string, lines: OcrLine[] | string[]): boolean {
   const text = (lines as (OcrLine | string)[]).map((l) => (typeof l === "string" ? l : l.text)).join(" ");
-  const all = courseWords(expected);
-  const want = all.filter((w) => !COURSE_FILLER.has(w));
-  const need = want.length ? want : all;
-  if (!need.length) return false;
   const seen = courseWords(text);
   const squashed = seen.join("");
-  if (squashed.includes(need.join(""))) return true;
-  return need.every((w) => seen.some((s) => s === w || (w.length >= 5 && nearlyEqual(s, w))));
+  return courseAliases(expected).some((name) => {
+    const all = courseWords(name);
+    const want = all.filter((w) => !COURSE_FILLER.has(w));
+    const full = want.length ? want : all;
+    if (!full.length) return false;
+    const long = full.filter((w) => w.length > 1);
+    const need = long.length ? long : full;
+    if (squashed.includes(full.join("")) || squashed.includes(need.join(""))) return true;
+    // One letter off is allowed for long words, but never the first letter:
+    // "Gustin" and "Austin" are two different courses in the same season.
+    return need.every((w) => seen.some((s) => s === w || (w.length >= 5 && s[0] === w[0] && nearlyEqual(s, w))));
+  });
 }
 
 /* ───────────── Settings policy ───────────── */
@@ -353,8 +371,13 @@ export type SettingsCheck = { ok: boolean; hard: string[]; soft: string[] };
 export function checkSettings(s: ParsedSettings, required: { mulligans: boolean; gimmeDistanceFt: number; greenSpeed?: string | null }): SettingsCheck {
   const hard: string[] = [];
   const soft: string[] = [];
-  if (s.mulligans == null) soft.push("Mulligan setting not visible on this screen.");
-  else if (s.mulligans !== required.mulligans) hard.push(required.mulligans ? "Mulligans must be ON." : "Mulligans must be turned OFF.");
+  // `mulligans: true` means the league allows them (for a misread only), so the
+  // card passes whether the setting shows on, off or not at all. `false` means
+  // the round must be played with mulligans off.
+  if (!required.mulligans) {
+    if (s.mulligans == null) soft.push("Mulligan setting not visible on this screen.");
+    else if (s.mulligans) hard.push("Mulligans must be turned OFF.");
+  }
   if (s.gimmeFt == null) soft.push("Gimme distance not visible on this screen.");
   else if (s.gimmeFt !== required.gimmeDistanceFt) hard.push(`Gimmes must be set to ${required.gimmeDistanceFt} ft (card shows ${s.gimmeOff ? "off" : `${s.gimmeFt} ft`}).`);
   if (required.greenSpeed) {

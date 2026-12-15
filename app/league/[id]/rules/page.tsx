@@ -16,7 +16,12 @@ export default async function RulesPage({ params }: { params: Promise<{ id: stri
   }
   return (
     <Shell title="League rules" subtitle={hub.league.name} back={{ href: `/league/${id}`, label: "League" }}>
-      <RulesBody s={hub.league.settings} championshipAt={hub.league.championshipAt} leagueName={hub.league.name} />
+      <RulesBody
+        s={hub.league.settings}
+        championshipAt={hub.league.championshipAt}
+        leagueName={hub.league.name}
+        extras={{ breakdown: hub.league.payoutBreakdown, mulligan: hub.league.mulliganRule, weekTees: hub.weeks.some((w) => !!w.teeName), freePlayNote: hub.league.freePlayNote }}
+      />
     </Shell>
   );
 }

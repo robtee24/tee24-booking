@@ -68,7 +68,7 @@ export async function check(leagueId: string, weekId: string | null): Promise<Ch
   return r;
 }
 
-export async function submit(input: { leagueId: string; weekId: string | null; entries: { phone: string; name: string }[] }): Promise<api.LeagueSubmitResult> {
+export async function submit(input: { leagueId: string; weekId: string | null; entries: { phone: string; name: string; play?: api.LeaguePlay }[] }): Promise<api.LeagueSubmitResult> {
   const cap = await captureScorecard();
   if (!cap.ok) {
     return {
@@ -78,7 +78,7 @@ export async function submit(input: { leagueId: string; weekId: string | null; e
       rejectReasons: [`We couldn't read the screen (${cap.error}). Please see the front desk.`],
       warnings: [],
       cardNames: [],
-      results: input.entries.map((e) => ({ ...e, status: 'FAILED' as const, message: 'Screen capture failed' })),
+      results: input.entries.map((e) => ({ phone: e.phone, name: e.name, status: 'FAILED' as const, message: 'Screen capture failed' })),
     };
   }
   const r = await api.leagueSubmit({
@@ -90,6 +90,6 @@ export async function submit(input: { leagueId: string; weekId: string | null; e
     entries: input.entries,
   });
   invalidate();
-  log.info(`[league] submit week ${r.weekNumber}: ${r.results.map((x) => `${x.name}=${x.status}`).join(', ')}${r.rejected ? ` REJECTED ${r.rejectReasons.join(' | ')}` : ''}`);
+  log.info(`[league] submit week ${r.weekNumber}: ${r.results.map((x) => `${x.name}=${x.status}${x.entry ? `/${x.entry}` : ''}`).join(', ')}${r.rejected ? ` REJECTED ${r.rejectReasons.join(' | ')}` : ''}`);
   return r;
 }

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { kiosk, isErr, formatPhoneInput } from './bridge';
-import type { LeagueInfo, LeagueLookup, LeagueCheckResult, LeagueSubmitResult, LeagueWeekInfo } from './types';
+import type { LeagueInfo, LeagueLookup, LeagueCheckResult, LeagueSubmitResult, LeagueWeekInfo, LeaguePlay } from './types';
 import { CheckIcon, CloseIcon, DeleteIcon, PhoneIcon } from './Icons';
 
 /**
@@ -13,7 +13,9 @@ import { CheckIcon, CloseIcon, DeleteIcon, PhoneIcon } from './Icons';
  *  - <LeagueTutorial>      step-by-step tutorial (server-provided steps)
  *  - <LeagueRulesSummary>  three leagues / points / money / championship
  *  - <LeagueJoin>          join by phone (not currently shown; submitting joins new players)
- *  - <LeagueSubmitFlow>    week → players → read the card (pre-check: settings + course) → confirm → charge + save → results
+ *  - <LeagueSubmitFlow>    week → players (each picks: play for money or play for free) → read the card
+ *                          (pre-check: settings + course) → confirm → charge the money players + save → results
+ *  - <LeaguePayoutBreakdown> tap to see how winnings are distributed
  */
 
 export function useLeagues(force = false) {
@@ -53,9 +55,19 @@ function teeRules(raw: unknown): TeeRule[] {
 
 /* ───────────────────────── Settings ───────────────────────── */
 
-export function LeagueSettings({ league, compact }: { league: LeagueInfo; compact?: boolean }) {
+/** "Yellow tees · 5,753 yds" for a week, "Tees to be announced" when the league sets a tee per week and this one has none, else null. */
+export function weekTee(league: LeagueInfo, w: LeagueWeekInfo | null | undefined): string | null {
+  if (!w) return null;
+  if (w.teeLabel) return w.teeLabel;
+  const perWeek = (league.weeks ?? []).some((x) => !!x.teeLabel);
+  return perWeek && !w.courseTba ? 'Tees to be announced' : null;
+}
+
+export function LeagueSettings({ league, compact, week }: { league: LeagueInfo; compact?: boolean; week?: LeagueWeekInfo | null }) {
   const s = league.settings;
   const tees = teeRules(s.teeRules);
+  const mull = league.mulliganRule;
+  const tee = weekTee(league, week ?? league.week);
   return (
     <div className={`league-settings ${compact ? 'compact' : ''}`}>
       <div className="league-setting">
@@ -65,8 +77,8 @@ export function LeagueSettings({ league, compact }: { league: LeagueInfo; compac
       </div>
       <div className="league-setting">
         <div className="league-setting-k">Mulligans</div>
-        <div className={`league-setting-v ${s.mulligans ? '' : 'warn'}`}>{s.mulligans ? 'ON' : 'OFF'}</div>
-        {!compact && <div className="league-setting-note">Card is rejected if ON</div>}
+        <div className={`league-setting-v ${s.mulligans ? '' : 'warn'} ${mull?.allowed ? 'league-setting-v-text' : ''}`}>{mull?.value ?? (s.mulligans ? 'ON' : 'OFF')}</div>
+        {!compact && <div className="league-setting-note">{mull?.note ?? (s.mulligans ? 'Allowed' : 'Card is rejected if ON')}</div>}
       </div>
       <div className="league-setting">
         <div className="league-setting-k">Greens</div>
@@ -83,6 +95,55 @@ export function LeagueSettings({ league, compact }: { league: LeagueInfo; compac
               </span>
             ))}
           </div>
+        </div>
+      )}
+      {tees.length === 0 && tee && !compact && (
+        <div className="league-setting league-setting-wide">
+          <div className="league-setting-k">Tee · same for everyone</div>
+          <div className="league-tees">
+            <span className="league-tee"><b>{tee}</b></span>
+          </div>
+        </div>
+      )}
+      {mull?.allowed && !compact && (
+        <div className="league-setting league-setting-wide">
+          <div className="league-setting-k">Mulligans</div>
+          <div className="league-setting-note" style={{ marginTop: 4, fontSize: 14, lineHeight: 1.45 }}>{mull.full}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ───────────────────────── How winnings are paid ───────────────────────── */
+
+/** Tap to open: where every dollar of the buy-ins goes. Text and numbers come from the server. */
+export function LeaguePayoutBreakdown({ league, startOpen }: { league: LeagueInfo; startOpen?: boolean }) {
+  const [open, setOpen] = useState(!!startOpen);
+  const b = league.payoutBreakdown;
+  if (!b) return null;
+  return (
+    <div className="league-breakdown">
+      <button type="button" className="btn league-breakdown-toggle" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        {open ? 'Hide how winnings are distributed' : 'See how winnings are distributed'}
+      </button>
+      {open && (
+        <div className="league-breakdown-body">
+          <div className="league-breakdown-title">{b.title}</div>
+          <div className="muted league-note">{b.intro}</div>
+          <div className="league-breakdown-rows">
+            {b.rows.map((r) => (
+              <div key={r.label} className="league-breakdown-row">
+                <div className="league-breakdown-k">{r.label}</div>
+                <div className="league-breakdown-v">{r.value}</div>
+                <div className="league-breakdown-d">{r.detail}</div>
+              </div>
+            ))}
+          </div>
+          <div className="league-breakdown-example">{b.example}</div>
+          <ul className="league-rules" style={{ marginTop: 8 }}>
+            {b.notes.map((n, i) => <li key={i}>{n}</li>)}
+          </ul>
         </div>
       )}
     </div>
@@ -133,13 +194,17 @@ export function LeagueRulesSummary({ league }: { league: LeagueInfo }) {
         <div className="muted league-note">Earned in both individual leagues each week. Tap any player in the Tee24 app for their scorecards, stats and winnings.</div>
       </div>
       <div className="card league-rule-card">
-        <div className="card-title">Money · 100% paid out</div>
+        <div className="card-title">Money · all of it goes to the winners</div>
         <ul className="league-rules">
+          {league.freePlay && <li><b>Play for money or for free.</b> Each time you submit, choose the {money(league.weeklyFeeCents)} buy-in or play for free (no charge, no winnings). Only players who bought in can win money, and the winners are decided among them.</li>}
+          <li><b>All money collected is paid out to the winners.</b> Tee24 keeps none of it.</li>
           <li><b>1st</b> — {s.firstPlacePct}% of the week&apos;s pot (up to {money(s.firstPlaceCapCents)}), split across the straight winner, handicapped winner and both players on the winning team.</li>
           <li><b>2nd</b> — {s.secondPlacePct}% (up to {money(s.secondPlaceCapCents)}), split the same way.</li>
           <li><b>The rest</b> rolls into the League Championship pot{champ ? ` — ${champ}` : ''}. Top {s.championshipTopPct}% by points qualify.</li>
           <li>Under {s.minorAge}s play free, earn points, and aren&apos;t eligible for money.</li>
+          {league.mulliganRule?.allowed && <li><b>Mulligans: misread only.</b> {league.mulliganRule.full}</li>}
         </ul>
+        <LeaguePayoutBreakdown league={league} />
       </div>
     </div>
   );
@@ -193,9 +258,13 @@ export function LeagueJoin({ league, onDone }: { league: LeagueInfo; onDone?: ()
         <p className="muted">
           {joined.isMinor
             ? `Under ${league.settings.minorAge}: you play free and earn points, but aren't eligible for money.`
-            : joined.hasCard
-              ? `${money(league.weeklyFeeCents)} is charged to your card ending ${joined.card?.last4 ?? ''} each week you submit a score.`
-              : `Add a card in the Tee24 app (Settings → Membership → Payment method) before you submit — the ${money(league.weeklyFeeCents)} weekly entry is charged when your score is submitted, and a score can't be accepted without it.`}
+            : league.freePlay
+              ? joined.hasCard
+                ? `Each week you submit a score, choose: play for money (${money(league.weeklyFeeCents)} buy-in, charged to your card ending ${joined.card?.last4 ?? ''}) or play for free (no charge, no winnings).`
+                : `You can play for free without a card. To play for money (${money(league.weeklyFeeCents)} buy-in), add a card in the Tee24 app (Settings → Membership → Payment method) first.`
+              : joined.hasCard
+                ? `${money(league.weeklyFeeCents)} is charged to your card ending ${joined.card?.last4 ?? ''} each week you submit a score.`
+                : `Add a card in the Tee24 app (Settings → Membership → Payment method) before you submit — the ${money(league.weeklyFeeCents)} weekly entry is charged when your score is submitted, and a score can't be accepted without it.`}
         </p>
         <p className="muted">Play this week&apos;s round, then tap <b>League</b> on the side toolbar when your scorecard is up.</p>
         {onDone && <button className="btn btn-primary btn-lg" style={{ marginTop: 20 }} onClick={onDone}>Done</button>}
@@ -233,7 +302,7 @@ export function LeagueJoin({ league, onDone }: { league: LeagueInfo; onDone?: ()
             <div>
               <div className="card-title" style={{ marginBottom: 2 }}>{lookup.member.firstName} {lookup.member.lastName}</div>
               <div className="muted" style={{ fontSize: 15 }}>
-                {lookup.inLeague ? 'Already in the league' : lookup.isMinor ? `Under ${league.settings.minorAge} · plays free, no money` : lookup.hasCard ? `Card on file ····${lookup.card?.last4 ?? ''}` : 'No card on file — add one in the Tee24 app before you submit'}
+                {lookup.inLeague ? 'Already in the league' : lookup.isMinor ? `Under ${league.settings.minorAge} · plays free, no money` : lookup.hasCard ? `Card on file ····${lookup.card?.last4 ?? ''}` : league.freePlay ? 'No card on file — you can play for free, or add a card in the Tee24 app to play for money' : 'No card on file — add one in the Tee24 app before you submit'}
               </div>
             </div>
             {lookup.inLeague && <span className="badge badge-ok">Member</span>}
@@ -244,7 +313,7 @@ export function LeagueJoin({ league, onDone }: { league: LeagueInfo; onDone?: ()
           </div>
           <div className="row" style={{ marginTop: 14, justifyContent: 'flex-end' }}>
             <button className="btn btn-primary btn-lg" disabled={busy} onClick={join}>
-              {busy ? <span className="spinner" /> : lookup.inLeague ? 'Update name' : `Join · ${lookup.isMinor ? 'free' : `${money(league.weeklyFeeCents)}/week`}`}
+              {busy ? <span className="spinner" /> : lookup.inLeague ? 'Update name' : `Join · ${lookup.isMinor ? 'free' : league.freePlay ? `free or ${money(league.weeklyFeeCents)}/week` : `${money(league.weeklyFeeCents)}/week`}`}
             </button>
           </div>
         </div>
@@ -256,8 +325,9 @@ export function LeagueJoin({ league, onDone }: { league: LeagueInfo; onDone?: ()
 
 /* ───────────────────────── Submit (overlay) ───────────────────────── */
 
-type Entry = { phone: string; name: string; lookup: LeagueLookup | null; error: string | null; busy: boolean };
-const blank = (): Entry => ({ phone: '', name: '', lookup: null, error: null, busy: false });
+/** `play` is the player's own pick for this score: nothing is assumed, each adult taps money or free. */
+type Entry = { phone: string; name: string; lookup: LeagueLookup | null; error: string | null; busy: boolean; play: LeaguePlay | null };
+const blank = (): Entry => ({ phone: '', name: '', lookup: null, error: null, busy: false, play: null });
 const digitsOf = (s: string) => s.replace(/\D/g, '');
 
 type Stage = 'players' | 'checking' | 'confirm' | 'submitting' | 'result';
@@ -281,6 +351,13 @@ function selectableWeeks(league: LeagueInfo): LeagueWeekInfo[] {
 
 export function weekOptionLabel(w: LeagueWeekInfo): string {
   return `Week ${w.weekNumber} - ${w.courseTba || !w.courseName ? 'Course TBA' : w.courseName}`;
+}
+
+/** Why a week can't be picked, for the week list. */
+function weekOptionNote(w: LeagueWeekInfo): string {
+  if (w.courseTba) return ' (coming soon)';
+  if (w.teeTba) return ' (tees coming soon)';
+  return `${w.teeName ? ` · ${w.teeName} tees` : ''} · due ${w.deadlineLabel}`;
 }
 
 export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: LeagueInfo; onClose: () => void; onOpenRules?: () => void }) {
@@ -326,9 +403,16 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
     return m;
   }, {});
   const isDuplicate = (e: Entry) => (phoneCounts[digitsOf(e.phone)] ?? 0) > 1;
-  const blocked = (e: Entry) => !!e.error || isDuplicate(e) || !!(e.lookup && (e.lookup.alreadySubmitted || !e.lookup.canPay));
+  const freePlay = !!league.freePlay;
+  /** Adults pick money or free when the league has a buy-in; under-18s always play free. */
+  const needsChoice = (e: Entry) => freePlay && !!e.lookup && !e.lookup.isMinor && league.weeklyFeeCents > 0;
+  /** What this entry will be submitted as (null = an adult who hasn't picked yet). */
+  const playOf = (e: Entry): LeaguePlay | null => (needsChoice(e) ? e.play : e.lookup?.isMinor ? 'FREE' : 'MONEY');
+  // No card: can still play for free. Without the free option (older server) a card is required, as before.
+  const blocked = (e: Entry) => !!e.error || isDuplicate(e) || !!(e.lookup && (e.lookup.alreadySubmitted || (!freePlay && !e.lookup.canPay)));
+  const choiceMissing = (e: Entry) => needsChoice(e) && (e.play == null || (e.play === 'MONEY' && !e.lookup!.hasCard));
 
-  const ready = entries.filter((e) => digitsOf(e.phone).length === 10 && e.name.trim() && e.lookup && !blocked(e));
+  const ready = entries.filter((e) => digitsOf(e.phone).length === 10 && e.name.trim() && e.lookup && !blocked(e) && !choiceMissing(e));
   const allResolved = entries.every((e) => e.lookup && !e.busy);
   const canContinue = ready.length > 0 && ready.length === entries.length && allResolved && weekOk;
 
@@ -347,7 +431,7 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
   async function submit() {
     setErr(null);
     setStage('submitting');
-    const r = await kiosk.leagueSubmit({ leagueId: league.id, weekId: week?.id ?? null, entries: ready.map((e) => ({ phone: digitsOf(e.phone), name: e.name.trim() })) });
+    const r = await kiosk.leagueSubmit({ leagueId: league.id, weekId: week?.id ?? null, entries: ready.map((e) => ({ phone: digitsOf(e.phone), name: e.name.trim(), ...(freePlay ? { play: playOf(e) ?? 'MONEY' } : {}) })) });
     if (isErr(r)) {
       setStage('confirm');
       return setErr(r.error);
@@ -392,7 +476,11 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
                 </div>
                 <div className="muted" style={{ fontSize: 15 }}>{r.message}{r.joined ? ' · joined the league' : ''}</div>
                 {r.status === 'FAILED' && r.code === 'PAYMENT_REQUIRED' && (
-                  <div className="league-fix">Add a card in the Tee24 app → Settings → Membership → Payment method, then submit again from this scorecard before {week.deadlineLabel}. Nothing was charged.</div>
+                  <div className="league-fix">
+                    {freePlay
+                      ? `Nothing was charged and this score wasn't saved. Submit again from this scorecard before ${week.deadlineLabel} and choose Play for free, or add a card in the Tee24 app → Settings → Membership → Payment method to play for money.`
+                      : `Add a card in the Tee24 app → Settings → Membership → Payment method, then submit again from this scorecard before ${week.deadlineLabel}. Nothing was charged.`}
+                  </div>
                 )}
                 {r.status === 'FAILED' && r.code === 'NAME_NOT_ON_CARD' && result.cardNames.length > 0 && (
                   <div className="league-fix">Names on the card: {result.cardNames.join(', ')}</div>
@@ -408,7 +496,7 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
         )}
         {!result.rejected && accepted.length > 0 && (
           <p className="muted" style={{ marginTop: 14 }}>
-            Scores show as “Submitted” until {week.deadlineLabel}, then the week is revealed, points are awarded and the pot is paid out. Next week&apos;s teams are drawn right after. Follow along in the Tee24 app.
+            Scores show as “Submitted” until {week.deadlineLabel}, then the week is revealed, points are awarded and the pot is paid out to the winners among the players who bought in. Next week&apos;s teams are drawn right after. Follow along in the Tee24 app.
           </p>
         )}
         {!result.rejected && failed.length > 0 && accepted.length > 0 && (
@@ -428,7 +516,7 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
         <p className="muted">
           {stage === 'checking'
             ? 'This window hides for a moment while the kiosk takes a picture of GSPro.'
-            : 'Charging entries and saving scores. This takes a few seconds.'}
+            : 'Charging the buy-ins and saving scores. This takes a few seconds.'}
         </p>
       </div>
     );
@@ -436,8 +524,12 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
 
   /* ── Confirm ── */
   if (stage === 'confirm' && check) {
-    const paying = ready.filter((e) => !(e.lookup?.isMinor ?? false));
-    const free = ready.length - paying.length;
+    const minors = ready.filter((e) => e.lookup?.isMinor ?? false);
+    const paying = ready.filter((e) => !(e.lookup?.isMinor ?? false) && playOf(e) === 'MONEY');
+    const freePlayers = ready.filter((e) => !(e.lookup?.isMinor ?? false) && playOf(e) === 'FREE');
+    const mull = league.mulliganRule;
+    const mullAllowed = mull?.allowed ?? league.settings.mulligans;
+    const tee = weekTee(league, week);
     const missing = ready.filter((e) => check.isScorecard && !nameOnCard(e.name, check.cardNames));
     const hardBlock = !check.isScorecard || check.hard.length > 0;
     return (
@@ -453,7 +545,8 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
             </div>
             <div className="league-check-settings">
               {check.course?.expected && <SettingPill label="Course" value={check.course.found ? check.course.expected : `Not ${check.course.expected}`} bad={!check.course.found} />}
-              <SettingPill label="Mulligans" value={check.settings.mulligans == null ? '?' : check.settings.mulligans ? 'ON' : 'OFF'} bad={check.settings.mulligans === true} unknown={check.settings.mulligans == null} />
+              {tee && <SettingPill label="Tee" value={week.teeName ?? 'TBA'} unknown={!week.teeName} />}
+              <SettingPill label="Mulligans" value={check.settings.mulligans == null ? (mullAllowed ? 'Misread only' : '?') : check.settings.mulligans ? 'ON' : 'OFF'} bad={!mullAllowed && check.settings.mulligans === true} unknown={!mullAllowed && check.settings.mulligans == null} />
               <SettingPill label="Gimmes" value={check.settings.gimmeFt == null ? '?' : `${check.settings.gimmeFt}'`} bad={check.settings.gimmeFt != null && check.settings.gimmeFt !== league.settings.gimmeDistanceFt} unknown={check.settings.gimmeFt == null} />
               {check.settings.greens && <SettingPill label="Greens" value={check.settings.greens} />}
             </div>
@@ -479,15 +572,32 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
         <div className="card league-confirm">
           <div className="card-title">Before you submit</div>
           <ul className="league-rules">
-            <li>
-              <b>{money(league.weeklyFeeCents)} per player, per week</b> — charged right now to each member&apos;s card on file
-              {paying.length > 0 && <> ({paying.map((e) => `${e.lookup!.member.firstName} ····${e.lookup!.card?.last4 ?? ''}`).join(', ')})</>}
-              {free > 0 && <>; {free} under {league.settings.minorAge} play free</>}.
-            </li>
-            <li><b>100% of entries are paid back out</b> — {league.settings.firstPlacePct}% to 1st (up to {money(league.settings.firstPlaceCapCents)}), {league.settings.secondPlacePct}% to 2nd (up to {money(league.settings.secondPlaceCapCents)}), the rest builds the League Championship pot.</li>
-            <li><b>One score per player per week.</b> Scores stay hidden until {week.deadlineLabel}. No make-up rounds.</li>
-            <li><b>Mulligans OFF, gimmes {league.settings.gimmeDistanceFt}&apos;.</b> If the card shows otherwise it is rejected and no one is charged.</li>
+            {paying.length > 0 && (
+              <li>
+                <b>Playing for money · {money(league.weeklyFeeCents)} buy-in each</b> — charged right now to the card on file: {paying.map((e) => `${e.lookup!.member.firstName} ····${e.lookup!.card?.last4 ?? ''}`).join(', ')}.
+              </li>
+            )}
+            {freePlayers.length > 0 && (
+              <li>
+                <b>Playing for free</b> — {freePlayers.map((e) => e.lookup!.member.firstName).join(', ')}: no charge, on the leaderboard and earning points, but <b>not eligible for winnings</b> this week.
+              </li>
+            )}
+            {minors.length > 0 && (
+              <li>
+                <b>Under {league.settings.minorAge}</b> — {minors.map((e) => e.lookup!.member.firstName).join(', ')}: {minors.length === 1 ? 'plays' : 'play'} free, {minors.length === 1 ? 'earns' : 'earn'} points, not eligible for money.
+              </li>
+            )}
+            {!freePlay && paying.length === 0 && minors.length === 0 && <li><b>{money(league.weeklyFeeCents)} per player, per week</b> — charged right now to each member&apos;s card on file.</li>}
+            <li><b>All money collected is paid out to the winners</b> — {league.settings.firstPlacePct}% to 1st (up to {money(league.settings.firstPlaceCapCents)}), {league.settings.secondPlacePct}% to 2nd (up to {money(league.settings.secondPlaceCapCents)}), the rest builds the League Championship pot.{freePlay ? ' Winners are decided among the players who bought in.' : ''}</li>
+            <li><b>One score per player per week.</b> Scores stay hidden until {week.deadlineLabel}. Nothing can be submitted after that, and there are no make-up rounds.</li>
+            {tee && <li><b>{week.teeLabel ? `Tee: ${week.teeLabel}.` : 'Tees to be announced.'}</b> Everyone plays the same tee.</li>}
+            {mullAllowed ? (
+              <li><b>Mulligans: misread only.</b> {mull?.full ?? 'A mulligan may be taken only when the simulator misreads your shot.'} <b>Gimmes {league.settings.gimmeDistanceFt}&apos;</b>: a card showing anything else is rejected and no one is charged.</li>
+            ) : (
+              <li><b>Mulligans OFF, gimmes {league.settings.gimmeDistanceFt}&apos;.</b> If the card shows otherwise it is rejected and no one is charged.</li>
+            )}
           </ul>
+          <LeaguePayoutBreakdown league={league} />
           <div className="row" style={{ marginTop: 12, gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
             {onOpenRules && <button className="btn btn-ghost" style={{ fontSize: 15 }} onClick={onOpenRules}>Read the full rules</button>}
             <span className="muted league-url">{league.rulesUrl.replace(/^https?:\/\//, '')}</span>
@@ -500,7 +610,7 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
           <div className="row">
             <button className="btn btn-lg" onClick={readCard}>Read the card again</button>
             <button className="btn btn-primary btn-lg" onClick={submit} disabled={hardBlock}>
-              Confirm &amp; submit {ready.length} score{ready.length === 1 ? '' : 's'}{paying.length > 0 ? ` · ${money(league.weeklyFeeCents * paying.length)}` : ''}
+              Confirm &amp; submit {ready.length} score{ready.length === 1 ? '' : 's'}{paying.length > 0 ? ` · ${money(league.weeklyFeeCents * paying.length)}` : ' · no charge'}
             </button>
           </div>
         </div>
@@ -516,25 +626,60 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
         <select className="input input-xl" value={week.id} onChange={(ev) => chooseWeek(ev.target.value)}>
           {weeks.map((w) => (
             <option key={w.id} value={w.id} disabled={!(w.submittable ?? w.isOpen)}>
-              {weekOptionLabel(w)}{w.courseTba ? ' (coming soon)' : ` · due ${w.deadlineLabel}`}{w.isCurrent ? ' · this week' : ''}
+              {weekOptionLabel(w)}{weekOptionNote(w)}{w.isCurrent ? ' · this week' : ''}
             </option>
           ))}
         </select>
-        <div className="hint">Any week can be played ahead of time. Pick the week for the course you just played — the kiosk checks that the course on the scorecard matches.</div>
+        <div className="hint">Any week can be played ahead of time, but never after its deadline. Pick the week for the course you just played — the kiosk checks that the course on the scorecard matches.</div>
       </div>
       <div className="league-week-banner">
         <div>
           <div className="eyebrow">{weekOptionLabel(week)}</div>
+          {(week.courseDesigner || weekTee(league, week)) && (
+            <div style={{ fontSize: 16, fontWeight: 700, margin: '2px 0' }}>
+              {[week.courseDesigner ? `Course by ${week.courseDesigner}` : null, weekTee(league, week)].filter(Boolean).join(' · ')}
+            </div>
+          )}
           <div className="muted" style={{ fontSize: 15 }}>Deadline {week.deadlineLabel} · pot <b>{money(week.potCents)}</b> · {week.submittedCount} submitted</div>
         </div>
         <LeagueSettings league={league} compact />
       </div>
-      {!weekOk && <div className="error">{week.courseTba ? `The course for week ${week.weekNumber} hasn't been announced yet.` : `Week ${week.weekNumber} isn't taking scores any more.`}</div>}
+      {!weekOk && (
+        <div className="error">
+          {week.courseTba
+            ? `The course for week ${week.weekNumber} hasn't been announced yet.`
+            : week.teeTba
+              ? `The tees for week ${week.weekNumber} haven't been announced yet, so it can't be played ahead.`
+              : `Week ${week.weekNumber} isn't taking scores any more.`}
+        </div>
+      )}
 
-      <div className="hint league-warning">Finish all 18 holes and leave the GSPro scorecard on screen. <b>Mulligans must be OFF</b> — a card showing mulligans on is rejected and nobody is charged.</div>
+      {league.mulliganRule?.allowed ?? league.settings.mulligans ? (
+        <div className="hint league-warning">Finish all 18 holes and leave the GSPro scorecard on screen. <b>Mulligans are for a misread only.</b> Anyone who uses a mulligan on any other shot loses all of their winnings, including winnings already paid.</div>
+      ) : (
+        <div className="hint league-warning">Finish all 18 holes and leave the GSPro scorecard on screen. <b>Mulligans must be OFF</b> — a card showing mulligans on is rejected and nobody is charged.</div>
+      )}
+
+      {freePlay && league.weeklyFeeCents > 0 && (
+        <div className="card league-play-card">
+          <div className="card-title" style={{ marginBottom: 6 }}>Play for money or play for free</div>
+          <div className="league-play-explain">
+            <div>
+              <b>Play for money</b> · {money(league.weeklyFeeCents)} weekly buy-in, charged to your card when you submit. <b>All money collected is paid out to the winners.</b>
+            </div>
+            <div>
+              <b>Play for free</b> · no charge. You are on the leaderboard and earn points, but you are not eligible for winnings. The winners are decided among the players who bought in.
+            </div>
+          </div>
+          <LeaguePayoutBreakdown league={league} />
+        </div>
+      )}
 
       <div className="card-title" style={{ marginBottom: 0 }}>Who&apos;s on this scorecard?</div>
-      <div className="muted" style={{ fontSize: 15, marginTop: -6 }}>Phone number + name exactly as GSPro shows it. Up to 5 players. Each player is charged {money(league.weeklyFeeCents)} to their card on file.</div>
+      <div className="muted" style={{ fontSize: 15, marginTop: -6 }}>
+        Phone number + name exactly as GSPro shows it. Up to 5 players.{' '}
+        {freePlay ? 'Each player then picks: play for money or play for free.' : `Each player is charged ${money(league.weeklyFeeCents)} to their card on file.`}
+      </div>
 
       {entries.map((e, i) => {
         const digits = digitsOf(e.phone);
@@ -551,7 +696,7 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
                   placeholder="(555) 555-5555"
                   value={e.phone}
                   autoFocus={i === 0}
-                  onChange={(ev) => update(i, { phone: formatPhoneInput(ev.target.value), lookup: null, error: null })}
+                  onChange={(ev) => update(i, { phone: formatPhoneInput(ev.target.value), lookup: null, error: null, play: null })}
                   onBlur={() => digits.length === 10 && !e.lookup && void lookup(i)}
                   onKeyDown={(ev) => ev.key === 'Enter' && void lookup(i)}
                 />
@@ -573,7 +718,41 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
                 <button className="btn btn-ghost" aria-label="Remove" onClick={() => setEntries((es) => es.filter((_, j) => j !== i))}><DeleteIcon size={20} /></button>
               )}
             </div>
-            {!e.busy && e.lookup && !e.lookup.canPay && (
+            {!e.busy && !dup && e.lookup && !e.lookup.alreadySubmitted && needsChoice(e) && (
+              <div className="league-play" role="radiogroup" aria-label={`How is ${e.lookup.member.firstName} playing?`}>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={e.play === 'MONEY'}
+                  className={`league-play-opt ${e.play === 'MONEY' ? 'selected' : ''}`}
+                  disabled={!e.lookup.hasCard}
+                  onClick={() => update(i, { play: 'MONEY' })}
+                >
+                  <span className="league-play-title">Play for money</span>
+                  <span className="league-play-sub">
+                    {e.lookup.hasCard ? `${money(league.weeklyFeeCents)} weekly buy-in · card ····${e.lookup.card?.last4 ?? ''}` : `${money(league.weeklyFeeCents)} weekly buy-in · needs a card on file`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={e.play === 'FREE'}
+                  className={`league-play-opt ${e.play === 'FREE' ? 'selected' : ''}`}
+                  onClick={() => update(i, { play: 'FREE' })}
+                >
+                  <span className="league-play-title">Play for free</span>
+                  <span className="league-play-sub">No charge · not eligible for winnings</span>
+                </button>
+              </div>
+            )}
+            {!e.busy && !dup && e.lookup && !e.lookup.alreadySubmitted && needsChoice(e) && e.play == null && (
+              <div className="league-entry-note">
+                {e.lookup.hasCard
+                  ? `Choose how ${e.lookup.member.firstName} is playing this week.`
+                  : `${e.lookup.member.firstName} has no card on file, so can only play for free today. To play for money, add a card in the Tee24 app (Settings → Membership → Payment method) and tap Find again.`}
+              </div>
+            )}
+            {!e.busy && e.lookup && !freePlay && !e.lookup.canPay && (
               <div className="league-entry-note">
                 No card on file — {e.lookup.member.firstName} must add a card in the Tee24 app (Settings → Membership → Payment method) before this score can be accepted. Remove them for now, or add the card and tap Find again.
               </div>
@@ -604,7 +783,7 @@ function LookupBadges({ lk, league }: { lk: LeagueLookup; league: LeagueInfo }) 
   const name = `${lk.member.firstName} ${lk.member.lastInitial}.`;
   if (lk.alreadySubmitted) return <span className="badge badge-bad">{name} · already submitted</span>;
   if (lk.isMinor) return <span className="badge badge-warn">{name} · under {league.settings.minorAge} · free{!lk.inLeague ? ' · new' : ''}</span>;
-  if (!lk.hasCard) return <span className="badge badge-bad">{name} · no card</span>;
+  if (!lk.hasCard) return league.freePlay ? <span className="badge badge-warn">{name} · no card · free only{!lk.inLeague ? ' · new' : ''}</span> : <span className="badge badge-bad">{name} · no card</span>;
   return <span className="badge badge-ok">{name} · ····{lk.card?.last4 ?? ''}{!lk.inLeague ? ' · new' : ''}</span>;
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { checkSettings, courseOnCard, isPlaceholderCourse, parseScorecard, type OcrLine } from "./ocr";
+import { checkSettings, courseAliases, courseOnCard, isPlaceholderCourse, parseScorecard, type OcrLine } from "./ocr";
 import { bestNameMatch } from "./names";
 
 /** Build OCR lines for a GSPro-style card: header row, par row, player rows, settings footer. */
@@ -122,5 +122,56 @@ describe("course check", () => {
     expect(courseOnCard("Pebble Beach", ["Bootleggers"])).toBe(false);
     expect(courseOnCard("Pebble Beach", ["Spyglass Hill", "Beach Road"])).toBe(false);
     expect(courseOnCard("Pebble Beach", [])).toBe(false);
+  });
+});
+
+describe("checkSettings when mulligans are allowed (misread only)", () => {
+  const required = { mulligans: true, gimmeDistanceFt: 10 };
+  it("accepts the card whether mulligans show on, off or not at all", () => {
+    for (const mulligans of [true, false, null]) {
+      const c = checkSettings({ mulligans, gimmeFt: 10, gimmeOff: false, greens: null, raw: [] }, required);
+      expect(c.ok).toBe(true);
+      expect(c.hard).toEqual([]);
+      expect(c.soft.some((x) => /mulligan/i.test(x))).toBe(false);
+    }
+  });
+  it("still rejects wrong gimmes", () => {
+    expect(checkSettings({ mulligans: true, gimmeFt: 6, gimmeOff: false, greens: null, raw: [] }, required).ok).toBe(false);
+  });
+});
+
+describe("courseOnCard: the 2026-27 season's courses", () => {
+  it("a name with a second name in brackets matches on either", () => {
+    expect(courseAliases("DPC Sodgrass (TPC Sawgrass)")).toEqual(["DPC Sodgrass", "TPC Sawgrass"]);
+    expect(courseAliases("Oakmont CC")).toEqual(["Oakmont CC"]);
+    expect(courseOnCard("DPC Sodgrass (TPC Sawgrass)", ["DPC Sodgrass - Blue"])).toBe(true);
+    expect(courseOnCard("DPC Sodgrass (TPC Sawgrass)", ["TPC Sawgrass Stadium"])).toBe(true);
+    expect(courseOnCard("DPC Pebble (Pebble Beach)", ["DPC Pebble"])).toBe(true);
+    expect(courseOnCard("DPC Pebble (Pebble Beach)", ["Pebble Beach Golf Links"])).toBe(true);
+    expect(courseOnCard("DPC Pebble (Pebble Beach)", ["DPC Sodgrass"])).toBe(false);
+  });
+  it("initials and apostrophes don't have to be read exactly", () => {
+    expect(courseOnCard("A.L. Gustin Golf Course", ["A.L. Gustin Golf Course"])).toBe(true);
+    expect(courseOnCard("A.L. Gustin Golf Course", ["AL Gustin GC"])).toBe(true);
+    expect(courseOnCard("A.L. Gustin Golf Course", ["Gustin Golf Course"])).toBe(true);
+    expect(courseOnCard("Hell's Point", ["Hell's Point"])).toBe(true);
+    expect(courseOnCard("Hell's Point", ["Hells Point Golf Club"])).toBe(true);
+    expect(courseOnCard("Hell's Point", ["Hell’s Point"])).toBe(true);
+    expect(courseOnCard("Hell's Point", ["Point Hardy"])).toBe(false);
+  });
+  it("matches every scheduled course to itself and to no other week's course", () => {
+    const season = [
+      "A.L. Gustin Golf Course", "Oakmont CC", "Arizona National Golf Club", "Torrey South", "Abacus Golf Club", "DPC Sodgrass (TPC Sawgrass)", "Cabot Cliffs", "Austin Golf Club", "The Glades GC",
+      "March Golf Club", "Northern Bear Golf Club", "Hell's Point", "Salobre Old Course", "Medalist Golf Club", "Norwegian Lights", "DPC Pebble (Pebble Beach)", "Adare Manor Golf Club",
+    ];
+    for (const expected of season) {
+      for (const shown of season) {
+        // What GSPro would show for that week: the first name, without the bracketed one.
+        const card = [courseAliases(shown)[0]!, "HOLE 1 2 3 4 5 6 7 8 9 OUT"];
+        expect(courseOnCard(expected, card), `${expected} vs card "${card[0]}"`).toBe(expected === shown);
+      }
+    }
+    expect(courseOnCard("Torrey South", ["Torrey Pines South Course"])).toBe(true);
+    expect(courseOnCard("Torrey South", ["Torrey Pines North"])).toBe(false);
   });
 });

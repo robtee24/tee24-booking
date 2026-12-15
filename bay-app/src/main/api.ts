@@ -384,7 +384,31 @@ export interface LeagueInfo {
   week: LeagueWeekInfo | null;
   /** Every week of the season; players may submit for any week before its deadline (play ahead). */
   weeks?: LeagueWeekInfo[];
+  /** Players choose per score: play for money (the weekly buy-in) or play for free (no charge, no winnings). */
+  freePlay?: boolean;
+  /** "How winnings are paid", in the league's own numbers. */
+  payoutBreakdown?: LeaguePayoutBreakdown;
+  /** How mulligans are treated this season. */
+  mulliganRule?: LeagueMulliganRule;
 }
+
+export interface LeaguePayoutBreakdown {
+  title: string;
+  intro: string;
+  rows: { label: string; value: string; detail: string }[];
+  example: string;
+  notes: string[];
+}
+
+export interface LeagueMulliganRule {
+  allowed: boolean;
+  value: string;
+  note: string;
+  full: string;
+}
+
+/** A player's choice for one score. */
+export type LeaguePlay = 'MONEY' | 'FREE';
 
 export interface LeagueWeekInfo {
   id: string;
@@ -402,6 +426,14 @@ export interface LeagueWeekInfo {
   submittable?: boolean;
   /** The week that runs this calendar week. */
   isCurrent?: boolean;
+  /** Who built the course in GSPro (several courses share a name). */
+  courseDesigner?: string | null;
+  teeName?: string | null;
+  teeYards?: number | null;
+  /** "Yellow tees · 5,753 yds", or null when the tee isn't set. */
+  teeLabel?: string | null;
+  /** Tee not announced yet: a later week like this can't be played ahead. */
+  teeTba?: boolean;
 }
 
 export interface LeagueLookup {
@@ -493,7 +525,7 @@ export function leagueSubmit(body: {
   imageBase64: string;
   imageMime: string;
   ocr: OcrPayload;
-  entries: { phone: string; name: string }[];
+  entries: { phone: string; name: string; play?: LeaguePlay }[];
 }) {
   const s = getSettings();
   // Up to 5 Square charges + OCR parsing: allow a generous timeout.

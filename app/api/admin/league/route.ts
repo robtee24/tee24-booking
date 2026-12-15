@@ -8,7 +8,7 @@ import { requireAdminApi } from "@/lib/api-auth";
 import { canAccessLocation } from "@/lib/access";
 import { getPrisma } from "@/lib/db";
 import {
-  adminLeagueDetail, adminSetScore, awardChampionship, computeWeek, createLeague, joinLeague, LeagueError, listLeagues,
+  adminLeagueDetail, adminSetScore, awardChampionship, computeWeek, createLeague, forfeitWinnings, joinLeague, LeagueError, listLeagues,
   leagueScopeForLocations, markPayoutPaid, regenerateTeams, reviewScore, updateLeague, updatePlayer, updateWeek, waiveEntry,
 } from "@/services/league.service";
 
@@ -105,7 +105,7 @@ export async function POST(req: NextRequest) {
         const week = await getPrisma().leagueWeek.findUnique({ where: { id: String(body.weekId ?? "") }, select: { leagueId: true } });
         if (!week) throw new LeagueError("Week not found", 404, "WEEK_NOT_FOUND");
         await assertLeague(admin, week.leagueId);
-        return NextResponse.json({ ok: true, week: await updateWeek(String(body.weekId), { courseName: body.courseName, opensAt: date(body.opensAt) ?? undefined, deadlineAt: date(body.deadlineAt) ?? undefined, isChampionship: body.isChampionship }, admin.id) });
+        return NextResponse.json({ ok: true, week: await updateWeek(String(body.weekId), { courseName: body.courseName, courseDesigner: body.courseDesigner, teeName: body.teeName, teeYards: body.teeYards === undefined ? undefined : body.teeYards === null || body.teeYards === "" ? null : Number(body.teeYards), opensAt: date(body.opensAt) ?? undefined, deadlineAt: date(body.deadlineAt) ?? undefined, isChampionship: body.isChampionship }, admin.id) });
       }
       case "search-members": {
         const id = String(body.leagueId ?? "");
@@ -147,7 +147,7 @@ export async function POST(req: NextRequest) {
       case "set-score": {
         const id = String(body.leagueId ?? "");
         await assertLeague(admin, id);
-        const r = await adminSetScore({ leagueId: id, weekId: String(body.weekId ?? ""), playerId: String(body.playerId ?? ""), holes: body.holes, allowLate: body.allowLate !== false, actorId: admin.id });
+        const r = await adminSetScore({ leagueId: id, weekId: String(body.weekId ?? ""), playerId: String(body.playerId ?? ""), holes: body.holes, allowLate: body.allowLate !== false, play: body.play === "FREE" ? "FREE" : "MONEY", actorId: admin.id });
         return NextResponse.json({ ok: true, score: r.score, entry: r.entry });
       }
       case "review-score": {
@@ -179,6 +179,12 @@ export async function POST(req: NextRequest) {
         if (!p) throw new LeagueError("Payout not found", 404, "PAYOUT_NOT_FOUND");
         await assertLeague(admin, p.leagueId);
         return NextResponse.json({ ok: true, payout: await markPayoutPaid(String(body.payoutId), body.paid !== false, admin.id) });
+      }
+      case "forfeit-winnings": {
+        const p = await getPrisma().leaguePlayer.findUnique({ where: { id: String(body.playerId ?? "") }, select: { leagueId: true } });
+        if (!p) throw new LeagueError("Player not found", 404, "PLAYER_NOT_FOUND");
+        await assertLeague(admin, p.leagueId);
+        return NextResponse.json(await forfeitWinnings(String(body.playerId), { reason: typeof body.reason === "string" ? body.reason : null, actorId: admin.id }));
       }
       case "award-championship": {
         const id = String(body.leagueId ?? "");

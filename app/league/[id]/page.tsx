@@ -2,7 +2,8 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { leagueHub, LeagueError, type WeekView } from "@/services/league.service";
 import { Card, Divider, L, Pill, RankBadge, Row, SectionTitle, Shell, Stat, money } from "@/components/league/ui";
-import { GameSettings } from "@/components/league/rules";
+import { GameSettings, PayoutBreakdownDetails } from "@/components/league/rules";
+import { courseWithDesigner } from "@/lib/league/course";
 
 export const dynamic = "force-dynamic";
 
@@ -19,6 +20,7 @@ export default async function LeaguePage({ params, searchParams }: { params: Pro
   const tab = sp.tab === "weeks" || sp.tab === "settings" ? sp.tab : "standings";
   const cur = hub.weeks.find((w) => w.id === hub.currentWeek) ?? null;
   const selectedWeek = hub.weeks.find((w) => w.id === sp.week) ?? hub.weeks.filter((w) => w.status !== "UPCOMING").at(-1) ?? hub.weeks[0] ?? null;
+  const weekTees = hub.weeks.some((w) => !!w.teeName);
   const tabs: { key: string; label: string }[] = [
     { key: "standings", label: "Leaderboard" },
     { key: "weeks", label: "Weeks & Teams" },
@@ -31,8 +33,8 @@ export default async function LeaguePage({ params, searchParams }: { params: Pro
           <div className="flex items-start justify-between gap-3">
             <div>
               <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: L.text3 }}>{cur.status === "OPEN" ? "This week" : "Next up"}</div>
-              <div className="mt-0.5 text-xl font-semibold">Week {cur.weekNumber}{cur.courseName ? ` · ${cur.courseName}` : ""}</div>
-              <div className="text-sm" style={{ color: L.text2 }}>Deadline {cur.deadlineLabel}</div>
+              <div className="mt-0.5 text-xl font-semibold">Week {cur.weekNumber}{cur.courseName ? ` · ${courseWithDesigner(cur)}` : ""}</div>
+              <div className="text-sm" style={{ color: L.text2 }}>{cur.courseName ? `${cur.teeLabel ?? (weekTees ? "Tees to be announced" : "")}${cur.teeLabel || weekTees ? " · " : ""}` : ""}Deadline {cur.deadlineLabel}</div>
             </div>
             <Pill tone={cur.status === "OPEN" ? "green" : "neutral"}>{cur.status === "OPEN" ? "Open" : "Upcoming"}</Pill>
           </div>
@@ -53,19 +55,24 @@ export default async function LeaguePage({ params, searchParams }: { params: Pro
       </div>
 
       {tab === "standings" ? <Standings hub={hub} id={id} /> : null}
-      {tab === "weeks" ? <Weeks hub={hub} id={id} selected={selectedWeek} /> : null}
+      {tab === "weeks" ? <Weeks hub={hub} id={id} selected={selectedWeek} weekTees={weekTees} /> : null}
       {tab === "settings" ? (
         <>
           <SectionTitle right={<Link href={`/league/${id}/rules`} className="text-xs font-semibold" style={{ color: L.green }}>Full rules →</Link>}>League Settings</SectionTitle>
-          <GameSettings s={hub.league.settings} />
-          <SectionTitle>Entry & payouts</SectionTitle>
+          <GameSettings s={hub.league.settings} mulligan={hub.league.mulliganRule} weekTees={weekTees} />
+          <SectionTitle>Buy-in & payouts</SectionTitle>
           <Card>
+            <p className="mb-3 text-sm leading-6" style={{ color: L.text2 }}>
+              Each week you play for money ({money(hub.league.weeklyFeeCents)} buy-in) or for free. <b style={{ color: L.text }}>All money collected is paid out to the winners</b>, and only players who bought in that week can win it.
+            </p>
             <div className="grid grid-cols-2 gap-2">
-              <Stat label="Weekly entry" value={money(hub.league.weeklyFeeCents)} sub={`Under ${hub.league.settings.minorAge} free`} />
+              <Stat label="Play for money" value={money(hub.league.weeklyFeeCents)} sub="per week, can win" />
+              <Stat label="Play for free" value="$0" sub="points only, no winnings" />
               <Stat label="Championship" value={hub.league.championshipAt ? new Date(hub.league.championshipAt).toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "TBD"} sub={`Top ${hub.league.championshipTopPct}% qualify`} />
               <Stat label="1st place" value={`${hub.league.settings.firstPlacePct}%`} sub={`up to ${money(hub.league.settings.firstPlaceCapCents)}`} />
               <Stat label="2nd place" value={`${hub.league.settings.secondPlacePct}%`} sub={`up to ${money(hub.league.settings.secondPlaceCapCents)}`} />
             </div>
+            <PayoutBreakdownDetails b={hub.league.payoutBreakdown} />
           </Card>
         </>
       ) : null}
@@ -107,7 +114,8 @@ function Standings({ hub, id }: { hub: Awaited<ReturnType<typeof leagueHub>>; id
   );
 }
 
-function Weeks({ hub, id, selected }: { hub: Awaited<ReturnType<typeof leagueHub>>; id: string; selected: WeekView | null }) {
+function Weeks({ hub, id, selected, weekTees }: { hub: Awaited<ReturnType<typeof leagueHub>>; id: string; selected: WeekView | null; weekTees: boolean }) {
+  const tz = hub.league.location.timezone;
   return (
     <>
       <div className="mt-4 flex gap-2 overflow-x-auto pb-1">
@@ -122,8 +130,8 @@ function Weeks({ hub, id, selected }: { hub: Awaited<ReturnType<typeof leagueHub
           <Card className="mt-3">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <div className="text-lg font-semibold">Week {selected.weekNumber}{selected.courseName ? ` · ${selected.courseName}` : ""}</div>
-                <div className="text-xs" style={{ color: L.text2 }}>Deadline {selected.deadlineLabel}</div>
+                <div className="text-lg font-semibold">Week {selected.weekNumber}{selected.courseName ? ` · ${courseWithDesigner(selected)}` : ""}</div>
+                <div className="text-xs" style={{ color: L.text2 }}>{selected.courseName ? `${selected.teeLabel ?? (weekTees ? "Tees to be announced" : "")}${selected.teeLabel || weekTees ? " · " : ""}` : ""}Deadline {selected.deadlineLabel}</div>
               </div>
               <Pill tone={selected.status === "FINAL" ? "neutral" : selected.status === "OPEN" ? "green" : "amber"}>{selected.status === "FINAL" ? "Final" : selected.status === "OPEN" ? "Open" : selected.status === "CLOSED" ? "Closing…" : "Upcoming"}</Pill>
             </div>
@@ -203,8 +211,33 @@ function Weeks({ hub, id, selected }: { hub: Awaited<ReturnType<typeof leagueHub
           ) : null}
         </>
       ) : null}
+
+      <SectionTitle>Season schedule</SectionTitle>
+      <Card>
+        <p className="mb-2 text-xs leading-5" style={{ color: L.text3 }}>Any week can be played ahead of time, up to its own Sunday 11:59 PM deadline. Scores can&apos;t be added after a week closes.</p>
+        {hub.weeks.map((w, i) => (
+          <div key={w.id}>
+            {i > 0 ? <Divider /> : null}
+            <Row href={`/league/${id}?tab=weeks&week=${w.id}`}>
+              <div className="w-14 text-xs font-semibold" style={{ color: L.text3 }}>{w.isChampionship ? "Champ." : `Week ${w.weekNumber}`}</div>
+              <div className="min-w-0 flex-1 text-sm">
+                <div className="truncate font-medium">{courseWithDesigner(w) ?? <span style={{ color: L.text3 }}>Course TBA</span>}</div>
+                <div className="text-xs" style={{ color: L.text3 }}>
+                  {w.courseName ? `${w.teeLabel ?? (weekTees ? "Tees to be announced" : "")}${w.teeLabel || weekTees ? " · " : ""}` : ""}
+                  {day(w.opensAt, tz)} – {day(w.deadlineAt, tz)}
+                </div>
+              </div>
+              <Pill tone={w.status === "OPEN" ? "green" : w.status === "CLOSED" ? "amber" : "neutral"}>{w.status === "FINAL" ? "Final" : w.status === "OPEN" ? "Open" : w.status === "CLOSED" ? "Closing" : "Upcoming"}</Pill>
+            </Row>
+          </div>
+        ))}
+      </Card>
     </>
   );
+}
+
+function day(iso: string, timeZone: string) {
+  return new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone });
 }
 
 function label(kind: string) {

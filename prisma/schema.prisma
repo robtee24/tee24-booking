@@ -2626,6 +2626,11 @@ model LeagueWeek {
   leagueId            String
   weekNumber          Int
   courseName          String?
+  /// Who built the GSPro course (several versions of a course can exist)
+  courseDesigner      String?
+  /// The one tee everybody plays that week ("Yellow"); null = not announced yet
+  teeName             String?
+  teeYards            Int?
   /// Scores may be submitted from here…
   opensAt             DateTime
   /// …until here (Sunday 11:59 PM local). Hard deadline, no make-ups.
@@ -2700,7 +2705,8 @@ model LeagueEntry {
   weekId        String
   playerId      String
   feeCents      Int
-  /// PAID | WAIVED | PENDING | FAILED | REFUNDED
+  /// PAID (played for money) | FREE (chose to play for free: no charge, no winnings)
+  /// | WAIVED (under 18 or comped) | PENDING | FAILED | REFUNDED
   status        String    @default("PENDING")
   /// APP | KIOSK | ADMIN
   source        String    @default("APP")
@@ -2859,6 +2865,12 @@ model LeaguePayout {
   kind        String
   note        String?
   paidAt      DateTime?
+  /// Winnings taken back (mulligan on a shot that was not a misread). The
+  /// amount went to the championship pot and no longer counts as winnings.
+  forfeitedAt       DateTime?
+  forfeitReason     String?
+  /// Invoice that charged back winnings that had already been paid out
+  clawbackInvoiceId String?
   createdAt   DateTime  @default(now())
 
   league League       @relation(fields: [leagueId], references: [id], onDelete: Cascade)

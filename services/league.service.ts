@@ -3,8 +3,10 @@
  *
  * Three leagues run off one weekly score: individual straight (gross),
  * individual handicapped (net) and 2-player weekly teams (best-ball match
- * play). One points leaderboard. $10/week entry charged to the member's card
- * on file at submission (minors play free, flagged, not eligible for money).
+ * play). One points leaderboard. Each week a player either plays for money
+ * ($10 buy-in charged to the card on file at submission) or plays for free
+ * (no charge, not eligible for winnings); minors always play free. Money is
+ * won only among the players who bought in that week.
  * Scores stay hidden until the Sunday 11:59 PM deadline; the deadline job then
  * reveals the week, computes handicaps / ranks / points / matches / payouts,
  * and draws next week's teams.
@@ -17,7 +19,9 @@ import { createInvoice, chargeInvoiceWithDefaultCard, writeOffInvoice } from "@/
 import { findMemberByPhone } from "@/services/mobile-auth.service";
 import { handicapForWeek, strokesBack, weekLows, type HandicapSettings } from "@/lib/league/handicap";
 import { pointsForRank, rankByScore, type PointsSettings } from "@/lib/league/points";
-import { weeklyPayouts, type PayoutKind } from "@/lib/league/payouts";
+import { moneyPlaces, payoutBreakdown, teamMoneyPlaces, weeklyPayouts, type PayoutKind, type TeamResult } from "@/lib/league/payouts";
+import { courseLine, teeLabel } from "@/lib/league/course";
+import { kioskVersionAtLeast } from "@/lib/kiosk-switches";
 import { bestBall, drawTeams, pairKey, playMatch, type HoleCard } from "@/lib/league/teams";
 import { ageAt, buildWeeks, fmtDeadline } from "@/lib/league/schedule";
 import { bestNameMatch, normName } from "@/lib/league/names";
@@ -203,13 +207,20 @@ export async function updateLeague(leagueId: string, patch: UpdateLeagueInput, a
   return after;
 }
 
-export async function updateWeek(weekId: string, patch: { courseName?: string | null; opensAt?: Date; deadlineAt?: Date; isChampionship?: boolean }, actorId?: string) {
+export async function updateWeek(weekId: string, patch: { courseName?: string | null; courseDesigner?: string | null; teeName?: string | null; teeYards?: number | null; opensAt?: Date; deadlineAt?: Date; isChampionship?: boolean }, actorId?: string) {
   const prisma = getPrisma();
   const week = await prisma.leagueWeek.findUnique({ where: { id: weekId }, include: { league: { select: { organizationId: true } } } });
   if (!week) throw new LeagueError("Week not found", 404, "WEEK_NOT_FOUND");
   if (week.finalizedAt && (patch.deadlineAt || patch.opensAt)) throw new LeagueError("This week is already finalized", 409, "WEEK_FINALIZED");
   const data: Prisma.LeagueWeekUpdateInput = {};
   if (patch.courseName !== undefined) data.courseName = patch.courseName?.trim() || null;
+  if (patch.courseDesigner !== undefined) data.courseDesigner = patch.courseDesigner?.trim().slice(0, 80) || null;
+  if (patch.teeName !== undefined) data.teeName = patch.teeName?.trim().slice(0, 40) || null;
+  if (patch.teeYards !== undefined) {
+    const y = patch.teeYards == null ? null : Math.round(Number(patch.teeYards));
+    if (y != null && (!Number.isFinite(y) || y < 1000 || y > 9000)) throw new LeagueError("Yardage must be between 1,000 and 9,000");
+    data.teeYards = y;
+  }
   if (patch.opensAt) data.opensAt = patch.opensAt;
   if (patch.deadlineAt) data.deadlineAt = patch.deadlineAt;
   if (patch.isChampionship !== undefined) data.isChampionship = patch.isChampionship;
@@ -290,15 +301,26 @@ async function defaultCard(memberId: string) {
 
 export const ADD_CARD_HINT = "Add a card in the Tee24 app (Settings → Membership → Payment method), then resubmit before Sunday 11:59 PM.";
 
+/** How a player enters a week: for money (buy-in charged, can win) or for free (no charge, no winnings). */
+export type PlayChoice = "MONEY" | "FREE";
+
+/** Entry statuses that put a player in the money for the week. */
+export const MONEY_ENTRY_STATUSES = ["PAID", "WAIVED"] as const;
+
 /**
- * Charge the weekly entry. This runs BEFORE a score is saved: a submission
- * only counts once the fee is paid. Minors (or fee = 0) are WAIVED. No card
- * on file or a declined card throws PAYMENT_REQUIRED and nothing is saved —
- * there is no cash option; the player adds a card in the app and resubmits.
+ * Record how the player enters the week. This runs BEFORE a score is saved.
+ *
+ *  - Play for free: a FREE entry, nothing charged, not eligible for winnings.
+ *  - Play for money: the buy-in is charged to the card on file and the
+ *    submission only counts once it is paid. No card on file or a declined
+ *    card throws PAYMENT_REQUIRED and nothing is saved — there is no cash
+ *    option; the player adds a card in the app and resubmits, or plays free.
+ *  - Minors (or a $0 fee) are WAIVED either way.
  */
-export async function chargeEntry(input: { league: LeagueRow; week: { id: string; weekNumber: number }; player: { id: string; memberId: string; isMinor: boolean }; source: "APP" | "KIOSK" | "ADMIN"; actorId?: string }) {
+export async function chargeEntry(input: { league: LeagueRow; week: { id: string; weekNumber: number }; player: { id: string; memberId: string; isMinor: boolean }; source: "APP" | "KIOSK" | "ADMIN"; play?: PlayChoice; actorId?: string }) {
   const prisma = getPrisma();
   const existing = await prisma.leagueEntry.findUnique({ where: { weekId_playerId: { weekId: input.week.id, playerId: input.player.id } } });
+  // Already bought in (e.g. resubmitting after a rejected card): the buy-in stands.
   if (existing && (existing.status === "PAID" || existing.status === "WAIVED")) return existing;
 
   const fee = input.league.weeklyFeeCents;
@@ -310,6 +332,15 @@ export async function chargeEntry(input: { league: LeagueRow; week: { id: string
     });
   }
 
+  if (input.play === "FREE") {
+    // Nothing is charged and no invoice is created.
+    return prisma.leagueEntry.upsert({
+      where: { weekId_playerId: { weekId: input.week.id, playerId: input.player.id } },
+      create: { leagueId: input.league.id, weekId: input.week.id, playerId: input.player.id, feeCents: 0, status: "FREE", source: input.source },
+      update: { status: "FREE", feeCents: 0, source: input.source, invoiceId: null, chargeId: null, paidAt: null, failureReason: null },
+    });
+  }
+
   const card = await defaultCard(input.player.memberId);
   if (!card) {
     await prisma.leagueEntry.upsert({
@@ -317,7 +348,7 @@ export async function chargeEntry(input: { league: LeagueRow; week: { id: string
       create: { leagueId: input.league.id, weekId: input.week.id, playerId: input.player.id, feeCents: fee, status: "FAILED", source: input.source, failureReason: "No card on file" },
       update: { status: "FAILED", feeCents: fee, failureReason: "No card on file" },
     });
-    throw new LeagueError(`No card on file for the $${(fee / 100).toFixed(0)} weekly entry. ${ADD_CARD_HINT}`, 402, "PAYMENT_REQUIRED", { reason: "NO_CARD" });
+    throw new LeagueError(`No card on file for the $${(fee / 100).toFixed(0)} buy-in. ${ADD_CARD_HINT}`, 402, "PAYMENT_REQUIRED", { reason: "NO_CARD" });
   }
 
   const inv = await createInvoice(
@@ -357,7 +388,7 @@ export async function chargeEntry(input: { league: LeagueRow; week: { id: string
       link: `/admin/league/${input.league.id}?week=${input.week.id}`,
       data: { entryId: pending.id, invoiceId: inv.id },
     });
-    throw new LeagueError(`Your card ending ${card.last4 ?? "····"} was declined for the $${(fee / 100).toFixed(0)} weekly entry. ${ADD_CARD_HINT}`, 402, "PAYMENT_REQUIRED", { reason: "DECLINED", detail: reason.slice(0, 200) });
+    throw new LeagueError(`Your card ending ${card.last4 ?? "····"} was declined for the $${(fee / 100).toFixed(0)} buy-in. ${ADD_CARD_HINT}`, 402, "PAYMENT_REQUIRED", { reason: "DECLINED", detail: reason.slice(0, 200) });
   }
 }
 
@@ -386,6 +417,8 @@ type SubmitCore = {
   player: { id: string; memberId: string; isMinor: boolean };
   holes: number[];
   source: "APP" | "KIOSK" | "ADMIN";
+  /** Play for money (default) or for free. */
+  play?: PlayChoice;
   submittedByMemberId?: string | null;
   image?: { mimeType: string; buffer: Buffer } | null;
   ocrText?: string[] | null;
@@ -413,9 +446,10 @@ function assertNotSubmitted(existing: { status: string } | null, weekNumber: num
 
 /**
  * Save a score. Order matters: the week must be open, the player must not
- * have a score yet, the entry fee must be paid (card charged / waived), and
- * only then is the score written. Admin entries bypass the charge failure
- * (the entry is recorded FAILED and staff sort it out).
+ * have a score yet, the entry must be settled (buy-in charged, waived, or the
+ * player chose to play for free), and only then is the score written. Admin
+ * entries bypass the charge failure (the entry is recorded FAILED and staff
+ * sort it out).
  */
 async function saveScore(core: SubmitCore) {
   const prisma = getPrisma();
@@ -425,7 +459,7 @@ async function saveScore(core: SubmitCore) {
 
   let entry;
   try {
-    entry = await chargeEntry({ league: core.league, week: core.week, player: core.player, source: core.source, actorId: core.actorId });
+    entry = await chargeEntry({ league: core.league, week: core.week, player: core.player, source: core.source, play: core.play, actorId: core.actorId });
   } catch (err) {
     if (core.source !== "ADMIN") throw err;
     entry = (await prisma.leagueEntry.findUnique({ where: { weekId_playerId: { weekId: core.week.id, playerId: core.player.id } } }))!;
@@ -480,14 +514,14 @@ function parseDataUrl(dataUrl: string): { mimeType: string; buffer: Buffer } {
 }
 
 /** Admin: enter / overwrite a score. */
-export async function adminSetScore(input: { leagueId: string; weekId: string; playerId: string; holes: unknown; allowLate?: boolean; actorId: string }) {
+export async function adminSetScore(input: { leagueId: string; weekId: string; playerId: string; holes: unknown; allowLate?: boolean; play?: PlayChoice; actorId: string }) {
   const prisma = getPrisma();
   const league = await loadLeague(input.leagueId);
   const [week, player] = await Promise.all([prisma.leagueWeek.findFirst({ where: { id: input.weekId, leagueId: league.id } }), prisma.leaguePlayer.findFirst({ where: { id: input.playerId, leagueId: league.id } })]);
   if (!week) throw new LeagueError("Week not found", 404, "WEEK_NOT_FOUND");
   if (!player) throw new LeagueError("Player not found", 404, "PLAYER_NOT_FOUND");
   const holes = cleanHoles(input.holes);
-  return saveScore({ league, week, player, holes, source: "ADMIN", actorId: input.actorId, allowLate: input.allowLate ?? true });
+  return saveScore({ league, week, player, holes, source: "ADMIN", play: input.play, actorId: input.actorId, allowLate: input.allowLate ?? true });
 }
 
 export async function reviewScore(scoreId: string, input: { status: "ACCEPTED" | "REJECTED"; rejectReason?: string | null; holes?: unknown }, actorId: string) {
@@ -540,25 +574,86 @@ export function leaguePreseasonDefaults() {
     championshipAt: new Date("2027-03-06T12:00:00-05:00").toISOString(),
     settings,
     tutorialSteps: kioskTutorialSteps(settings),
+    payoutBreakdown: payoutBreakdown(settings),
+    mulliganRule: mulliganRule(settings),
     rulesUrl: `${(process.env.LEAGUE_SITE_URL || "https://league.tee24.golf").replace(/\/$/, "")}/rules`,
   };
 }
 
-/** Step-by-step kiosk tutorial, rendered on the kiosk and in the app. */
-export function kioskTutorialSteps(league: { gimmeDistanceFt: number; mulligans: boolean; greenSpeed: string; weeklyFeeCents: number }) {
+/**
+ * The mulligan rule in words. `mulligans: true` = allowed, for a misread only
+ * (the simulator read the shot wrong); `false` = the round is played with
+ * mulligans off and a card showing them on is rejected.
+ */
+export function mulliganRule(league: { mulligans: boolean }): { allowed: boolean; value: string; note: string; full: string } {
+  if (!league.mulligans) return { allowed: false, value: "OFF", note: "Card is rejected if mulligans show on", full: "Mulligans must be off. A scorecard showing mulligans on is rejected." };
+  return {
+    allowed: true,
+    value: "Misread only",
+    note: "Any other mulligan forfeits your winnings",
+    full: "A mulligan may be taken for one thing only: a misread, when the simulator reads your shot wrong. Anyone who uses a mulligan on any other shot loses all of their winnings: winnings not yet paid are cancelled, winnings already paid are charged back to the card on file, and the money is added to the championship pot.",
+  };
+}
+
+/**
+ * Step-by-step kiosk tutorial, rendered on the kiosk and in the app.
+ * `legacyKiosk`: a bay kiosk older than 1.5.9, which has no "play for free"
+ * button, so its text must not tell players to pick one.
+ */
+export function kioskTutorialSteps(league: { gimmeDistanceFt: number; mulligans: boolean; greenSpeed: string; weeklyFeeCents: number }, opts: { legacyKiosk?: boolean; bayNote?: string | null } = {}) {
+  const fee = `$${(league.weeklyFeeCents / 100).toFixed(0)}`;
   return [
-    { title: "Set up the round", body: `Before you tee off, set Gimmes to ${league.gimmeDistanceFt} ft, Mulligans ${league.mulligans ? "ON" : "OFF"} and Greens to ${league.greenSpeed}. Open League Settings on this screen to double-check. A card showing mulligans on is rejected.` },
-    { title: "Play all 18 on the week's course", body: "Every week has its own course, and you can play any week ahead of time — just finish before that week's Sunday deadline. Everyone on the bay can play in the same round. Each player's name on the GSPro scorecard is what we match to your membership." },
+    {
+      title: "Set up the round",
+      body: league.mulligans
+        ? `Before you tee off, set Gimmes to ${league.gimmeDistanceFt} ft and Greens to ${league.greenSpeed}, and play the tee listed for the week's course. Mulligans are for a misread only (the simulator read your shot wrong). A mulligan on any other shot forfeits all of your winnings.`
+        : `Before you tee off, set Gimmes to ${league.gimmeDistanceFt} ft, Mulligans OFF and Greens to ${league.greenSpeed}. Open League Settings on this screen to double-check. A card showing mulligans on is rejected.`,
+    },
+    { title: "Play all 18 on the week's course", body: "Every week has its own course and tee, and you can play any week ahead of time — just finish before that week's Sunday deadline. Scores can't be turned in after a week closes. Everyone on the bay can play in the same round. Each player's name on the GSPro scorecard is what we match to your membership." },
     { title: "Finish and open the scorecard", body: "After the 18th hole leave the GSPro scorecard on screen. Don't start a new round yet." },
-    { title: "Tap League → Submit score", body: "Pick the week and course you played (e.g. Week 1 - Pebble Beach), then enter your phone number and the name exactly as it shows on the scorecard. Add up to 5 players from the same card. The kiosk checks that the course on the card matches the week you picked." },
-    { title: "Confirm", body: `Each player is charged $${(league.weeklyFeeCents / 100).toFixed(0)} to the card on file (under 18 play free). 100% of the money collected is paid out — weekly prizes plus the season championship pot.` },
+    { title: "Tap League → Submit score", body: "Pick the week for the course you played, then enter your phone number and the name exactly as it shows on the scorecard. Add up to 5 players from the same card. The kiosk checks that the course on the card matches the week you picked." },
+    opts.legacyKiosk
+      ? { title: "Confirm", body: `Each player is charged ${fee} to the card on file (under 18 play free). All money collected is paid out to the winners — weekly prizes plus the season championship pot. To play for free instead (no charge, no winnings), ask staff to enter your score.` }
+      : { title: "Play for money or for free", body: `Each player picks one: play for money (${fee} buy-in, charged to the card on file) or play for free (no charge, but no winnings that week). All money collected is paid out to the winners — weekly prizes plus the season championship pot — and winners are decided among the players who bought in.${opts.bayNote ? ` ${opts.bayNote}` : ""}` },
     { title: "We read the card", body: "The kiosk takes a screenshot of GSPro, reads every score and settings line, and saves one score per player. You'll see each player's gross so you can confirm it read correctly." },
     { title: "Scores reveal Sunday 11:59 PM", body: "Until then everyone shows as Submitted. Teams for next week are drawn right after the reveal. No make-up rounds — the deadline is hard." },
   ];
 }
 
-/** League(s) the kiosk can see (organization-wide) with the week that is open right now. */
-export async function kioskLeagueInfo(locationId: string, now = new Date()) {
+/** The first bay kiosk version with the "Play for money / Play for free" buttons. */
+export const FREE_PLAY_KIOSK_VERSION = "1.5.9";
+
+/**
+ * What to tell members (app, league site) while some bays are still on a kiosk
+ * with no "Play for free" button: any bay kiosk that has checked in during the
+ * last 30 days and is older than 1.5.9. Null once every bay has been updated,
+ * so the sentence disappears on its own.
+ */
+export async function freePlayBayNote(now = new Date()): Promise<string | null> {
+  const since = new Date(now.getTime() - 30 * 24 * 3600 * 1000);
+  const bays = await getPrisma().bayAppRegistration.findMany({ where: { lastSeenAt: { gte: since } }, select: { appVersion: true } });
+  if (!bays.some((b) => !kioskVersionAtLeast(b.appVersion, FREE_PLAY_KIOSK_VERSION))) return null;
+  return "Some bays haven't been updated yet and don't show the two buttons. A score submitted on one of those bays plays for money; to play for free there, ask staff to enter your score.";
+}
+
+/**
+ * Can this week be submitted for right now? Any week may be played ahead until
+ * its own deadline, as long as its course is announced. In a league that sets
+ * a tee per week, a week further ahead also needs its tee announced (the week
+ * that is running is never blocked for that).
+ */
+function weekSubmittable(w: { courseName: string | null; teeName: string | null; opensAt: Date; deadlineAt: Date; finalizedAt: Date | null }, usesWeekTees: boolean, now: Date): { ok: boolean; teeTba: boolean } {
+  const isCurrent = w.opensAt <= now && w.deadlineAt >= now;
+  const teeTba = usesWeekTees && !w.teeName?.trim();
+  return { ok: !w.finalizedAt && w.deadlineAt >= now && !isPlaceholderCourse(w.courseName) && (!teeTba || isCurrent), teeTba };
+}
+
+/**
+ * League(s) the kiosk can see (organization-wide) with the week that is open right now.
+ * `legacyKiosk`: a kiosk older than 1.5.9. It only knows `courseName`, so the
+ * week's tee is folded into that text for it.
+ */
+export async function kioskLeagueInfo(locationId: string, now = new Date(), opts: { legacyKiosk?: boolean } = {}) {
   const prisma = getPrisma();
   const leagues = await prisma.league.findMany({
     where: { status: { in: ["OPEN", "ACTIVE"] }, ...(await leagueScopeForLocations([locationId])) },
@@ -566,12 +661,21 @@ export async function kioskLeagueInfo(locationId: string, now = new Date()) {
   });
   return leagues.map((l) => {
     const current = currentWeekOf(l.weeks, now);
+    const usesWeekTees = l.weeks.some((w) => !!w.teeName?.trim());
     const view = (w: (typeof l.weeks)[number]) => {
       const courseTba = isPlaceholderCourse(w.courseName);
+      const sub = weekSubmittable(w, usesWeekTees, now);
       return {
         id: w.id,
         weekNumber: w.weekNumber,
-        courseName: courseTba ? null : w.courseName,
+        courseName: courseTba ? null : opts.legacyKiosk ? courseLine(w, { teeTba: sub.teeTba }) : w.courseName,
+        courseDesigner: courseTba ? null : w.courseDesigner,
+        teeName: w.teeName,
+        teeYards: w.teeYards,
+        /** "Yellow tees · 5,753 yds" */
+        teeLabel: teeLabel(w),
+        /** The league sets a tee per week and this week's is not announced yet. */
+        teeTba: sub.teeTba,
         opensAt: w.opensAt.toISOString(),
         deadlineAt: w.deadlineAt.toISOString(),
         deadlineLabel: fmtDeadline(w.deadlineAt, l.location.timezone),
@@ -579,7 +683,7 @@ export async function kioskLeagueInfo(locationId: string, now = new Date()) {
         potCents: w.potCents,
         submittedCount: w._count.scores,
         courseTba,
-        submittable: !w.finalizedAt && w.deadlineAt >= now && !courseTba,
+        submittable: sub.ok,
         isCurrent: w.opensAt <= now && w.deadlineAt >= now,
       };
     };
@@ -594,7 +698,11 @@ export async function kioskLeagueInfo(locationId: string, now = new Date()) {
       playerCount: l._count.players,
       settings: { gimmeDistanceFt: l.gimmeDistanceFt, mulligans: l.mulligans, greenSpeed: l.greenSpeed, teeRules: l.teeRules, minorAge: l.minorAge, openingWeeks: l.openingWeeks, handicapCap: l.handicapCap, throwOutEvery: l.throwOutEvery, pointsTop5: l.pointsTop5, pointsTop10: l.pointsTop10, pointsTop15: l.pointsTop15, pointsTeamWin: l.pointsTeamWin, pointsTeamTie: l.pointsTeamTie, firstPlacePct: l.firstPlacePct, firstPlaceCapCents: l.firstPlaceCapCents, secondPlacePct: l.secondPlacePct, secondPlaceCapCents: l.secondPlaceCapCents, championshipTopPct: l.championshipTopPct },
       rulesUrl: leagueRulesUrl(l),
-      tutorialSteps: kioskTutorialSteps(l),
+      tutorialSteps: kioskTutorialSteps(l, opts),
+      /** Players may choose to play a week for free (no charge, no winnings). */
+      freePlay: true,
+      payoutBreakdown: payoutBreakdown(l),
+      mulliganRule: mulliganRule(l),
       championshipAt: l.championshipAt?.toISOString() ?? null,
       championshipPotCents: l.championshipPotCents,
       week: week ? view(week) : null,
@@ -639,7 +747,7 @@ export async function kioskLookup(leagueId: string, phoneDigits: string, weekId?
     hasCard: !!card,
     card: card ? { last4: card.last4, brand: card.brand } : null,
     feeCents: isMinor ? 0 : league.weeklyFeeCents,
-    /** Can this player pay (or is waived) for the weekly entry right now? */
+    /** Can this player play for money right now (card on file), or is the fee waived (minor / $0)? Playing for free needs no card. */
     canPay: isMinor || league.weeklyFeeCents <= 0 || !!card,
     alreadySubmitted: !!existing && existing.status !== "REJECTED",
     weekNumber: week?.weekNumber ?? null,
@@ -659,12 +767,15 @@ export type KioskCheckResult = {
 };
 
 /** Hard-failure reasons for the chosen week: closed, course not announced, or a different course on screen. */
-function courseProblems(week: { weekNumber: number; courseName: string | null; deadlineAt: Date; finalizedAt: Date | null }, lines: OcrLine[] | string[], now = new Date()) {
+function courseProblems(week: { weekNumber: number; courseName: string | null; teeName: string | null; opensAt: Date; deadlineAt: Date; finalizedAt: Date | null }, lines: OcrLine[] | string[], usesWeekTees: boolean, now = new Date()) {
   const hard: string[] = [];
   if (week.finalizedAt || week.deadlineAt < now) hard.push(`The deadline for week ${week.weekNumber} has passed. There are no make-up rounds.`);
   if (isPlaceholderCourse(week.courseName)) {
     hard.push(`The course for week ${week.weekNumber} hasn't been announced yet, so it can't be submitted.`);
     return { hard, found: false };
+  }
+  if (!weekSubmittable(week, usesWeekTees, now).ok && !week.finalizedAt && week.deadlineAt >= now) {
+    hard.push(`The tees for week ${week.weekNumber} haven't been announced yet, so it can't be played ahead.`);
   }
   const found = courseOnCard(week.courseName!, lines);
   if (!found) hard.push(`This scorecard isn't for ${week.courseName}. ${courseLabel(week)} must be played on ${week.courseName} — pick the week that matches the course you played.`);
@@ -684,7 +795,7 @@ export async function kioskCheck(locationId: string, leagueId: string, lines: Oc
   if (!week) throw new LeagueError("No league week is taking scores right now", 409, "NO_OPEN_WEEK");
   const parsed = parseScorecard(lines ?? []);
   const check = checkSettings(parsed.settings, { mulligans: league.mulligans, gimmeDistanceFt: league.gimmeDistanceFt, greenSpeed: null });
-  const course = courseProblems(week, lines ?? []);
+  const course = courseProblems(week, lines ?? [], weeks.some((w) => !!w.teeName?.trim()));
   const isScorecard = parsed.isScorecard && parsed.players.length > 0;
   const hard = [...course.hard, ...check.hard];
   return {
@@ -712,7 +823,8 @@ export type KioskSubmitInput = {
   imageBase64: string;
   imageMime?: string | null;
   ocr: { w: number; h: number; lines: OcrLine[] };
-  entries: { phone: string; name: string }[];
+  /** `play` is sent by kiosk 1.5.9 and later; older kiosks only offer the buy-in, so a missing value means MONEY. */
+  entries: { phone: string; name: string; play?: PlayChoice | null }[];
 };
 
 export type KioskSubmitResult = {
@@ -741,8 +853,9 @@ export type KioskSubmitResult = {
 
 /**
  * Kiosk scorecard submission: parse the screenshot, verify settings, match
- * each entered name to a row on the card, charge the entry, then save.
- * A player whose card can't be charged is rejected (nothing saved for them);
+ * each entered name to a row on the card, settle the entry (charge the buy-in,
+ * or nothing for a player who chose to play for free), then save.
+ * A player whose buy-in can't be charged is rejected (nothing saved for them);
  * the other players on the card are unaffected.
  */
 export async function kioskSubmit(locationId: string, input: KioskSubmitInput): Promise<KioskSubmitResult> {
@@ -760,7 +873,7 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
   const warnings = [...parsed.warnings];
   const rejectReasons: string[] = [];
   if (!parsed.isScorecard || parsed.players.length === 0) rejectReasons.push("We couldn't read a scorecard on the screen. Open the scorecard in GSPro (after the 18th hole) and try again.");
-  rejectReasons.push(...courseProblems(week, input.ocr?.lines ?? []).hard);
+  rejectReasons.push(...courseProblems(week, input.ocr?.lines ?? [], weeks.some((w) => !!w.teeName?.trim())).hard);
   const check = checkSettings(parsed.settings, { mulligans: league.mulligans, gimmeDistanceFt: league.gimmeDistanceFt, greenSpeed: null });
   rejectReasons.push(...check.hard);
   warnings.push(...check.soft);
@@ -802,9 +915,10 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
         continue;
       }
       const row = match.match;
-      if (!lookup.canPay) {
+      const play: PlayChoice = e.play === "FREE" ? "FREE" : "MONEY";
+      if (play === "MONEY" && !lookup.canPay) {
         // Fail fast before touching the roster: no card, nothing to charge.
-        results.push({ phone: e.phone, name: row.name, status: "FAILED", code: "PAYMENT_REQUIRED", message: `No card on file for the $${(league.weeklyFeeCents / 100).toFixed(0)} weekly entry. ${ADD_CARD_HINT}` });
+        results.push({ phone: e.phone, name: row.name, status: "FAILED", code: "PAYMENT_REQUIRED", message: `No card on file for the $${(league.weeklyFeeCents / 100).toFixed(0)} buy-in. ${ADD_CARD_HINT}${e.play ? " Or submit again and choose Play for free." : ""}` });
         continue;
       }
       usedRows.add(row);
@@ -828,6 +942,7 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
         player: { id: playerId!, memberId: lookup.member.id, isMinor },
         holes: cleanHoles(row.holes),
         source: "KIOSK",
+        play,
         submittedByMemberId: lookup.member.id,
         image,
         ocrText: parsed.text,
@@ -838,7 +953,14 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
         phone: e.phone,
         name: row.name,
         status: "ACCEPTED",
-        message: entry.status === "PAID" ? `Submitted · $${(entry.feeCents / 100).toFixed(0)} charged to card ending ${lookup.card?.last4 ?? "····"}` : "Submitted · no charge (under 18)",
+        message:
+          entry.status === "PAID"
+            ? `Submitted · playing for money · $${(entry.feeCents / 100).toFixed(0)} charged to card ending ${lookup.card?.last4 ?? "····"}`
+            : entry.status === "FREE"
+              ? "Submitted · playing for free · no charge, not eligible for winnings"
+              : isMinor
+                ? "Submitted · no charge (under 18)"
+                : "Submitted · no charge",
         gross: score.gross,
         front9: score.front9,
         back9: score.back9,
@@ -983,7 +1105,7 @@ export async function computeWeek(weekId: string, opts: { recompute?: boolean; a
     };
     const teamPoints = new Map<string, number>();
     const teamWinners: string[] = [];
-    const teamMargins: { teamId: string; margin: number; bestBallTotal: number; players: string[] }[] = [];
+    const teamMargins: TeamResult[] = [];
     const bestBallTotal = (cards: HoleCard[]) => {
       const bb = bestBall(cards);
       return bb.every((h) => h != null) ? sum(bb as number[]) : Number.POSITIVE_INFINITY;
@@ -1012,14 +1134,6 @@ export async function computeWeek(weekId: string, opts: { recompute?: boolean; a
         }
       }
     }
-    // "Team of the week" for money: the match winner with the largest hole
-    // margin; a tie on margin is broken by the lower best-ball total, and a
-    // tie on both shares the slot.
-    teamMargins.sort((a, b) => b.margin - a.margin || a.bestBallTotal - b.bestBallTotal);
-    const sameSlot = (a: (typeof teamMargins)[number], b: (typeof teamMargins)[number]) => a.margin === b.margin && a.bestBallTotal === b.bestBallTotal;
-    const firstTeams = teamMargins.length ? teamMargins.filter((t) => sameSlot(t, teamMargins[0]!)) : [];
-    const runnerUp = teamMargins.find((t) => !sameSlot(t, teamMargins[0]!)) ?? null;
-    const secondTeams = runnerUp ? teamMargins.filter((t) => sameSlot(t, runnerUp)) : [];
 
     // 5. Results rows.
     await tx.leagueWeekResult.deleteMany({ where: { weekId: week.id } });
@@ -1038,31 +1152,53 @@ export async function computeWeek(weekId: string, opts: { recompute?: boolean; a
 
     // 6. Money. Reverse this week's previous payouts / pot move when recomputing.
     const prevPayouts = await tx.leaguePayout.findMany({ where: { weekId: week.id } });
+    // Players whose winnings for this week were forfeited stay forfeited after a recompute.
+    const prevForfeits = new Map<string, { forfeitedAt: Date; forfeitReason: string | null; clawbackInvoiceId: string | null; cents: number }>();
+    for (const p of prevPayouts) {
+      if (!p.forfeitedAt || p.kind === "ADJUSTMENT") continue;
+      const cur = prevForfeits.get(p.playerId);
+      prevForfeits.set(p.playerId, { forfeitedAt: p.forfeitedAt, forfeitReason: p.forfeitReason, clawbackInvoiceId: p.clawbackInvoiceId ?? cur?.clawbackInvoiceId ?? null, cents: (cur?.cents ?? 0) + p.amountCents });
+    }
+    const prevForfeitCents = [...prevForfeits.values()].reduce((a, f) => a + f.cents, 0);
     if (prevPayouts.length || week.toChampionshipCents) {
       await tx.leaguePayout.deleteMany({ where: { weekId: week.id, kind: { not: "ADJUSTMENT" } } });
-      await tx.league.update({ where: { id: league.id }, data: { championshipPotCents: { decrement: week.toChampionshipCents } } });
+      await tx.league.update({ where: { id: league.id }, data: { championshipPotCents: { decrement: week.toChampionshipCents + prevForfeitCents } } });
     }
     const potAgg = await tx.leagueEntry.aggregate({ where: { weekId: week.id, status: "PAID" }, _sum: { feeCents: true } });
     const potCents = potAgg._sum.feeCents ?? 0;
-    const paidEntries = new Set((await tx.leagueEntry.findMany({ where: { weekId: week.id, status: { in: ["PAID", "WAIVED"] } }, select: { playerId: true } })).map((e) => e.playerId));
+    // In the money this week: bought in (or comped by staff), an adult, and not flagged. A FREE entry is not.
+    const moneyEntries = new Set((await tx.leagueEntry.findMany({ where: { weekId: week.id, status: { in: [...MONEY_ENTRY_STATUSES] } }, select: { playerId: true } })).map((e) => e.playerId));
     const eligible = (pid: string) => {
       const p = players.find((x) => x.id === pid);
-      return !!p && p.winningsEligible && !p.isMinor && paidEntries.has(pid);
+      return !!p && p.winningsEligible && !p.isMinor && moneyEntries.has(pid);
     };
-    const idsAtRank = (ranks: Map<(typeof thisWeek)[number], number>, rank: number) => [...ranks.entries()].filter(([, r]) => r === rank).map(([s]) => s.playerId);
+    // Winners are decided among the players in the money only. Points and the
+    // ranks shown on the leaderboard (above) still count everybody.
+    const grossMoney = moneyPlaces(thisWeek, (s) => s.gross, eligible);
+    const netMoney = moneyPlaces(netRows, (s) => s.gross - (hcMap.get(s.playerId) as number), eligible);
+    const teamMoney = teamMoneyPlaces(teamMargins, eligible);
     const pay = weeklyPayouts({
       potCents,
       settings: { firstPlacePct: league.firstPlacePct, firstPlaceCapCents: league.firstPlaceCapCents, secondPlacePct: league.secondPlacePct, secondPlaceCapCents: league.secondPlaceCapCents },
-      first: { gross: idsAtRank(grossRanks, 1), net: idsAtRank(netRanks, 1), team: firstTeams.flatMap((t) => t.players) },
-      second: { gross: idsAtRank(grossRanks, 2), net: idsAtRank(netRanks, 2), team: secondTeams.flatMap((t) => t.players) },
+      first: { gross: grossMoney.first, net: netMoney.first, team: teamMoney.first },
+      second: { gross: grossMoney.second, net: netMoney.second, team: teamMoney.second },
       eligible,
     });
+    let reForfeitCents = 0;
     if (pay.lines.length) {
-      await tx.leaguePayout.createMany({ data: pay.lines.map((l) => ({ leagueId: league.id, weekId: week.id, playerId: l.playerId, amountCents: l.amountCents, kind: l.kind as PayoutKind, note: payoutNote(l.kind as PayoutKind, week.weekNumber) })) });
-      for (const l of pay.lines) await tx.leagueWeekResult.updateMany({ where: { weekId: week.id, playerId: l.playerId }, data: { payoutCents: { increment: l.amountCents } } });
+      await tx.leaguePayout.createMany({
+        data: pay.lines.map((l) => {
+          const f = prevForfeits.get(l.playerId);
+          return { leagueId: league.id, weekId: week.id, playerId: l.playerId, amountCents: l.amountCents, kind: l.kind as PayoutKind, note: payoutNote(l.kind as PayoutKind, week.weekNumber), ...(f ? { forfeitedAt: f.forfeitedAt, forfeitReason: f.forfeitReason, clawbackInvoiceId: f.clawbackInvoiceId } : {}) };
+        }),
+      });
+      for (const l of pay.lines) {
+        if (prevForfeits.has(l.playerId)) reForfeitCents += l.amountCents;
+        else await tx.leagueWeekResult.updateMany({ where: { weekId: week.id, playerId: l.playerId }, data: { payoutCents: { increment: l.amountCents } } });
+      }
     }
-    await tx.league.update({ where: { id: league.id }, data: { championshipPotCents: { increment: pay.toChampionshipCents }, status: league.status === "OPEN" ? "ACTIVE" : undefined } });
-    await tx.leagueWeek.update({ where: { id: week.id }, data: { potCents, paidOutCents: pay.paidOutCents, toChampionshipCents: pay.toChampionshipCents, revealedAt: week.revealedAt ?? new Date(), finalizedAt: new Date() } });
+    await tx.league.update({ where: { id: league.id }, data: { championshipPotCents: { increment: pay.toChampionshipCents + reForfeitCents }, status: league.status === "OPEN" ? "ACTIVE" : undefined } });
+    await tx.leagueWeek.update({ where: { id: week.id }, data: { potCents, paidOutCents: pay.paidOutCents - reForfeitCents, toChampionshipCents: pay.toChampionshipCents, revealedAt: week.revealedAt ?? new Date(), finalizedAt: new Date() } });
 
     // 7. Next week: handicaps in force + teams.
     const next = allWeeks.find((w) => w.weekNumber === week.weekNumber + 1);
@@ -1161,9 +1297,138 @@ export async function awardChampionship(leagueId: string, awards: { playerId: st
 
 export async function markPayoutPaid(payoutId: string, paid: boolean, actorId: string) {
   const prisma = getPrisma();
+  const before = await prisma.leaguePayout.findUnique({ where: { id: payoutId }, select: { forfeitedAt: true } });
+  if (!before) throw new LeagueError("Payout not found", 404, "PAYOUT_NOT_FOUND");
+  if (before.forfeitedAt) throw new LeagueError("These winnings were forfeited", 409, "PAYOUT_FORFEITED");
   const p = await prisma.leaguePayout.update({ where: { id: payoutId }, data: { paidAt: paid ? new Date() : null } });
   void audit({ actorId, action: "league.payout-paid", entityType: "LeaguePayout", entityId: payoutId, metadata: { paid } });
   return p;
+}
+
+export const DEFAULT_FORFEIT_REASON = "Mulligan on a shot that was not a misread";
+
+export type ForfeitResult = {
+  ok: true;
+  name: string;
+  /** Winnings that had not been paid out yet: cancelled. */
+  cancelledCents: number;
+  /** Winnings already paid out that were charged back to the card. */
+  chargedCents: number;
+  /** Winnings already paid out that could NOT be charged back; they are left as they were so this can be run again. */
+  notChargedCents: number;
+  charge: { status: "NONE" } | { status: "CHARGED"; last4: string | null; invoiceId: string } | { status: "FAILED"; reason: string };
+  /** Added to the championship pot by this run. */
+  toChampionshipCents: number;
+  championshipPotCents: number;
+};
+
+/**
+ * Admin: take back all of a player's winnings (league rule: a mulligan on a
+ * shot that was not a misread).
+ *
+ *  - Winnings not yet paid out are cancelled.
+ *  - Winnings already marked paid are charged to the member's card on file.
+ *    If that charge fails (no card, declined) those winnings are left exactly
+ *    as they were and nothing is owed on the member's account; fix the card
+ *    and run this again.
+ *  - Everything forfeited is added to the championship pot.
+ *
+ * Future weeks are not affected: use the player's "winnings eligible" flag for that.
+ */
+export async function forfeitWinnings(playerId: string, input: { reason?: string | null; actorId: string }): Promise<ForfeitResult> {
+  const prisma = getPrisma();
+  const player = await prisma.leaguePlayer.findUnique({ where: { id: playerId }, include: { member: { select: { firstName: true, lastName: true } } } });
+  if (!player) throw new LeagueError("Player not found", 404, "PLAYER_NOT_FOUND");
+  const league = await loadLeague(player.leagueId);
+  const name = playerName(player);
+  const reason = input.reason?.trim().slice(0, 300) || DEFAULT_FORFEIT_REASON;
+  const rows = await prisma.leaguePayout.findMany({ where: { playerId, forfeitedAt: null, amountCents: { gt: 0 }, kind: { not: "ADJUSTMENT" } } });
+  if (rows.length === 0) throw new LeagueError(`${name} has no winnings to forfeit`, 409, "NO_WINNINGS");
+  const unpaid = rows.filter((r) => !r.paidAt);
+  const paid = rows.filter((r) => !!r.paidAt);
+  const total = (list: typeof rows) => list.reduce((a, r) => a + r.amountCents, 0);
+  const at = new Date();
+
+  /** Mark rows forfeited, take them off the weekly results and move the money to the championship pot. */
+  const forfeit = (list: typeof rows) =>
+    prisma.$transaction(async (tx) => {
+      const claimed = await tx.leaguePayout.updateMany({ where: { id: { in: list.map((r) => r.id) }, forfeitedAt: null }, data: { forfeitedAt: at, forfeitReason: reason } });
+      if (claimed.count !== list.length) throw new LeagueError("These winnings were just changed by someone else. Reload and try again.", 409, "CONFLICT");
+      for (const r of list) if (r.weekId) await tx.leagueWeekResult.updateMany({ where: { weekId: r.weekId, playerId }, data: { payoutCents: { decrement: r.amountCents } } });
+      await tx.league.update({ where: { id: league.id }, data: { championshipPotCents: { increment: total(list) } } });
+    });
+  const restore = (list: typeof rows) =>
+    prisma.$transaction(async (tx) => {
+      await tx.leaguePayout.updateMany({ where: { id: { in: list.map((r) => r.id) } }, data: { forfeitedAt: null, forfeitReason: null, clawbackInvoiceId: null } });
+      for (const r of list) if (r.weekId) await tx.leagueWeekResult.updateMany({ where: { weekId: r.weekId, playerId }, data: { payoutCents: { increment: r.amountCents } } });
+      await tx.league.update({ where: { id: league.id }, data: { championshipPotCents: { decrement: total(list) } } });
+    });
+
+  if (unpaid.length) await forfeit(unpaid);
+
+  let charge: ForfeitResult["charge"] = { status: "NONE" };
+  let chargedCents = 0;
+  if (paid.length) {
+    const cents = total(paid);
+    const card = await defaultCard(player.memberId);
+    if (!card) {
+      charge = { status: "FAILED", reason: "No card on file" };
+    } else {
+      // Claim the rows first so a second click can never charge the same winnings twice;
+      // put them back if the card is declined.
+      await forfeit(paid);
+      let invoiceId: string | null = null;
+      try {
+        const inv = await createInvoice(
+          {
+            organizationId: league.organizationId,
+            locationId: league.locationId,
+            memberId: player.memberId,
+            description: `${league.name} — winnings forfeited`,
+            dueDate: new Date(),
+            lines: [{ description: `League winnings returned · ${reason}`, unitCents: cents }],
+            adminNotes: "League winnings forfeited (paid out earlier, charged back)",
+          },
+          input.actorId,
+        );
+        invoiceId = inv.id;
+        await chargeInvoiceWithDefaultCard(inv.id, input.actorId);
+        charge = { status: "CHARGED", last4: card.last4, invoiceId: inv.id };
+        chargedCents = cents;
+      } catch (err) {
+        const why = err instanceof Error ? err.message : String(err);
+        // Don't leave an open invoice on the member's account for a charge that didn't go through.
+        if (invoiceId) await writeOffInvoice(invoiceId, { reason: "League winnings charge-back declined", actorId: input.actorId }).catch(() => {});
+        await restore(paid);
+        charge = { status: "FAILED", reason: why.slice(0, 300) };
+      }
+      // The card was charged: from here nothing may undo the forfeit. Linking the invoice is bookkeeping only.
+      if (charge.status === "CHARGED" && invoiceId) {
+        await prisma.leaguePayout.updateMany({ where: { id: { in: paid.map((r) => r.id) } }, data: { clawbackInvoiceId: invoiceId } }).catch((e) => console.error("[league] forfeit: could not link invoice", invoiceId, e));
+      }
+    }
+  }
+
+  const cancelledCents = total(unpaid);
+  const after = await prisma.league.findUnique({ where: { id: league.id }, select: { championshipPotCents: true } });
+  void audit({
+    organizationId: league.organizationId,
+    actorId: input.actorId,
+    action: "league.winnings-forfeit",
+    entityType: "LeaguePlayer",
+    entityId: playerId,
+    metadata: { reason, cancelledCents, chargedCents, charge: charge.status, payoutIds: [...unpaid, ...(chargedCents ? paid : [])].map((r) => r.id) },
+  });
+  return {
+    ok: true,
+    name,
+    cancelledCents,
+    chargedCents,
+    notChargedCents: charge.status === "FAILED" ? total(paid) : 0,
+    charge,
+    toChampionshipCents: cancelledCents + chargedCents,
+    championshipPotCents: after?.championshipPotCents ?? league.championshipPotCents,
+  };
 }
 
 /* ───────────────────────────── read models ───────────────────────────── */
@@ -1176,7 +1441,8 @@ export async function leagueStandings(leagueId: string): Promise<StandingRow[]> 
   const [players, results, payouts, latestHc] = await Promise.all([
     prisma.leaguePlayer.findMany({ where: { leagueId, active: true }, include: { member: { select: { firstName: true, lastName: true } }, _count: { select: { scores: { where: { status: "ACCEPTED", week: { finalizedAt: { not: null } } } } } } } }),
     prisma.leagueWeekResult.findMany({ where: { week: { leagueId, finalizedAt: { not: null } } } }),
-    prisma.leaguePayout.findMany({ where: { leagueId } }),
+    // Forfeited winnings are no longer winnings.
+    prisma.leaguePayout.findMany({ where: { leagueId, forfeitedAt: null } }),
     prisma.leagueHandicap.findMany({ where: { week: { leagueId }, player: { active: true } }, include: { week: { select: { weekNumber: true } } }, orderBy: { week: { weekNumber: "desc" } } }),
   ]);
   const hcByPlayer = new Map<string, number>();
@@ -1218,6 +1484,13 @@ export type WeekView = {
   id: string;
   weekNumber: number;
   courseName: string | null;
+  /** Who built the GSPro course. */
+  courseDesigner: string | null;
+  /** The one tee everybody plays that week; null = not announced. */
+  teeName: string | null;
+  teeYards: number | null;
+  /** "Yellow tees · 5,753 yds" */
+  teeLabel: string | null;
   opensAt: string;
   deadlineAt: string;
   deadlineLabel: string;
@@ -1243,7 +1516,7 @@ export async function leagueWeeks(leagueId: string, now = new Date()): Promise<W
       teams: { include: { player1: { include: { member: { select: { firstName: true, lastName: true } } } }, player2: { include: { member: { select: { firstName: true, lastName: true } } } }, homeMatches: true, awayMatches: true }, orderBy: { teamNumber: "asc" } },
       scores: { where: { status: "ACCEPTED" }, include: { player: { include: { member: { select: { firstName: true, lastName: true } } } } } },
       results: true,
-      payouts: { include: { player: { include: { member: { select: { firstName: true, lastName: true } } } } } },
+      payouts: { where: { forfeitedAt: null }, include: { player: { include: { member: { select: { firstName: true, lastName: true } } } } } },
     },
   });
   return weeks.map((w) => {
@@ -1253,6 +1526,10 @@ export async function leagueWeeks(leagueId: string, now = new Date()): Promise<W
       id: w.id,
       weekNumber: w.weekNumber,
       courseName: w.courseName,
+      courseDesigner: w.courseDesigner,
+      teeName: w.teeName,
+      teeYards: w.teeYards,
+      teeLabel: teeLabel(w),
       opensAt: w.opensAt.toISOString(),
       deadlineAt: w.deadlineAt.toISOString(),
       deadlineLabel: fmtDeadline(w.deadlineAt, league.location.timezone),
@@ -1300,7 +1577,7 @@ export async function playerProfile(leagueId: string, playerId: string, viewerMe
       member: { select: { id: true, firstName: true, lastName: true } },
       scores: { where: { status: { not: "REJECTED" } }, include: { week: true }, orderBy: { week: { weekNumber: "asc" } } },
       results: { include: { week: { select: { weekNumber: true } } } },
-      payouts: { include: { week: { select: { weekNumber: true } } }, orderBy: { createdAt: "asc" } },
+      payouts: { where: { forfeitedAt: null }, include: { week: { select: { weekNumber: true } } }, orderBy: { createdAt: "asc" } },
       handicaps: { include: { week: { select: { weekNumber: true } } }, orderBy: { week: { weekNumber: "asc" } } },
       teamsAs1: { include: { week: { select: { weekNumber: true } }, player2: { include: { member: { select: { firstName: true, lastName: true } } } }, homeMatches: true } },
       teamsAs2: { include: { week: { select: { weekNumber: true } }, player1: { include: { member: { select: { firstName: true, lastName: true } } } }, awayMatches: true } },
@@ -1381,6 +1658,7 @@ export async function playerProfile(leagueId: string, playerId: string, viewerMe
         weekId: s.weekId,
         weekNumber: s.week.weekNumber,
         courseName: s.week.courseName,
+        teeLabel: teeLabel(s.week),
         hidden,
         status: s.status,
         submittedAt: s.submittedAt.toISOString(),
@@ -1414,6 +1692,7 @@ export async function memberLeagueOverview(memberId: string, now = new Date()) {
     orderBy: [{ status: "asc" }, { createdAt: "desc" }],
   });
   const homeId = member.homeLocationId ?? member.locationId;
+  const bayNote = leagues.length ? await freePlayBayNote(now) : null;
   const out = [];
   for (const l of leagues) {
     const me = l.players[0] ?? null;
@@ -1435,14 +1714,17 @@ export async function memberLeagueOverview(memberId: string, now = new Date()) {
       championshipTopPct: l.championshipTopPct,
       settings: { gimmeDistanceFt: l.gimmeDistanceFt, mulligans: l.mulligans, greenSpeed: l.greenSpeed, teeRules: l.teeRules, openingWeeks: l.openingWeeks, handicapCap: l.handicapCap, throwOutEvery: l.throwOutEvery, pointsTop5: l.pointsTop5, pointsTop10: l.pointsTop10, pointsTop15: l.pointsTop15, pointsTeamWin: l.pointsTeamWin, pointsTeamTie: l.pointsTeamTie, firstPlacePct: l.firstPlacePct, firstPlaceCapCents: l.firstPlaceCapCents, secondPlacePct: l.secondPlacePct, secondPlaceCapCents: l.secondPlaceCapCents, minorAge: l.minorAge, weeklyFeeCents: l.weeklyFeeCents, championshipTopPct: l.championshipTopPct },
       rulesUrl: leagueRulesUrl(l),
-      tutorialSteps: kioskTutorialSteps(l),
+      tutorialSteps: kioskTutorialSteps(l, { bayNote }),
+      payoutBreakdown: payoutBreakdown(l),
+      mulliganRule: mulliganRule(l),
+      freePlayNote: bayNote,
       me: me && me.active ? { playerId: me.id, name: me.displayName || `${member.firstName} ${member.lastName}`, isMinor: me.isMinor, winningsEligible: me.winningsEligible, handicap: myHc?.handicap ?? null, standing: myRow } : null,
       wouldBeMinor: isMinorFor(member.dob, l.minorAge),
       hasCard: member.paymentMethods.length > 0,
       card: member.paymentMethods[0] ?? null,
-      currentWeek: cur ? { id: cur.id, weekNumber: cur.weekNumber, courseName: cur.courseName, deadlineAt: cur.deadlineAt.toISOString(), deadlineLabel: fmtDeadline(cur.deadlineAt, l.location.timezone), isOpen: cur.opensAt <= now && cur.deadlineAt >= now, potCents: cur.potCents, submittedCount: cur._count.scores, mySubmitted: !!me?.scores.find((s) => s.weekId === cur.id && s.status !== "REJECTED") } : null,
+      currentWeek: cur ? { id: cur.id, weekNumber: cur.weekNumber, courseName: cur.courseName, courseDesigner: cur.courseDesigner, teeName: cur.teeName, teeYards: cur.teeYards, teeLabel: teeLabel(cur), deadlineAt: cur.deadlineAt.toISOString(), deadlineLabel: fmtDeadline(cur.deadlineAt, l.location.timezone), isOpen: cur.opensAt <= now && cur.deadlineAt >= now, potCents: cur.potCents, submittedCount: cur._count.scores, mySubmitted: !!me?.scores.find((s) => s.weekId === cur.id && s.status !== "REJECTED") } : null,
       leaders: standings.slice(0, 5),
-      weeks: l.weeks.map((w) => ({ id: w.id, weekNumber: w.weekNumber, courseName: w.courseName, deadlineAt: w.deadlineAt.toISOString(), opensAt: w.opensAt.toISOString(), isChampionship: w.isChampionship, revealed: !!w.revealedAt, final: !!w.finalizedAt, potCents: w.potCents, submittedCount: w._count.scores, mySubmitted: !!me?.scores.find((s) => s.weekId === w.id && s.status !== "REJECTED"), myEntry: me?.entries.find((e) => e.weekId === w.id)?.status ?? null })),
+      weeks: l.weeks.map((w) => ({ id: w.id, weekNumber: w.weekNumber, courseName: w.courseName, courseDesigner: w.courseDesigner, teeName: w.teeName, teeYards: w.teeYards, teeLabel: teeLabel(w), deadlineAt: w.deadlineAt.toISOString(), opensAt: w.opensAt.toISOString(), isChampionship: w.isChampionship, revealed: !!w.revealedAt, final: !!w.finalizedAt, potCents: w.potCents, submittedCount: w._count.scores, mySubmitted: !!me?.scores.find((s) => s.weekId === w.id && s.status !== "REJECTED"), myEntry: me?.entries.find((e) => e.weekId === w.id)?.status ?? null })),
     });
   }
   return { member: { id: member.id, firstName: member.firstName, lastName: member.lastName }, leagues: out };
@@ -1454,6 +1736,7 @@ export async function leagueHub(leagueId: string, viewerMemberId?: string | null
   const league = await loadLeague(leagueId);
   const [standings, weeks] = await Promise.all([leagueStandings(leagueId), leagueWeeks(leagueId)]);
   const me = viewerMemberId ? await prisma.leaguePlayer.findUnique({ where: { leagueId_memberId: { leagueId, memberId: viewerMemberId } } }) : null;
+  const bayNote = await freePlayBayNote();
   return {
     league: {
       id: league.id,
@@ -1468,7 +1751,11 @@ export async function leagueHub(leagueId: string, viewerMemberId?: string | null
       championshipTopPct: league.championshipTopPct,
       settings: { gimmeDistanceFt: league.gimmeDistanceFt, mulligans: league.mulligans, greenSpeed: league.greenSpeed, teeRules: league.teeRules, openingWeeks: league.openingWeeks, handicapCap: league.handicapCap, throwOutEvery: league.throwOutEvery, pointsTop5: league.pointsTop5, pointsTop10: league.pointsTop10, pointsTop15: league.pointsTop15, pointsTeamWin: league.pointsTeamWin, pointsTeamTie: league.pointsTeamTie, firstPlacePct: league.firstPlacePct, firstPlaceCapCents: league.firstPlaceCapCents, secondPlacePct: league.secondPlacePct, secondPlaceCapCents: league.secondPlaceCapCents, minorAge: league.minorAge, weeklyFeeCents: league.weeklyFeeCents, championshipTopPct: league.championshipTopPct },
       rulesUrl: leagueRulesUrl(league),
-      tutorialSteps: kioskTutorialSteps(league),
+      tutorialSteps: kioskTutorialSteps(league, { bayNote }),
+      payoutBreakdown: payoutBreakdown(league),
+      mulliganRule: mulliganRule(league),
+      /** Shown while some bays are on a kiosk with no "Play for free" button; null once all are updated. */
+      freePlayNote: bayNote,
     },
     myPlayerId: me?.active ? me.id : null,
     standings,
@@ -1481,7 +1768,7 @@ export async function leagueHub(leagueId: string, viewerMemberId?: string | null
 export async function adminLeagueDetail(leagueId: string) {
   const prisma = getPrisma();
   const league = await loadLeague(leagueId);
-  const [hub, players, weeks] = await Promise.all([
+  const [hub, players, weeks, payouts] = await Promise.all([
     leagueHub(leagueId),
     prisma.leaguePlayer.findMany({ where: { leagueId }, include: { member: { select: { id: true, firstName: true, lastName: true, phone: true, email: true, dob: true } }, _count: { select: { scores: true } } }, orderBy: { joinedAt: "asc" } }),
     prisma.leagueWeek.findMany({
@@ -1493,10 +1780,13 @@ export async function adminLeagueDetail(leagueId: string) {
         handicaps: true,
       },
     }),
+    prisma.leaguePayout.findMany({ where: { leagueId }, include: { week: { select: { weekNumber: true } }, player: { include: { member: { select: { firstName: true, lastName: true } } } } }, orderBy: [{ createdAt: "asc" }] }),
   ]);
   return {
     ...hub,
     league: { ...hub.league, ...pickLeagueSettings(league) },
+    /** Every payout, including forfeited ones (which the public pages leave out). */
+    payouts: payouts.map((p) => ({ id: p.id, playerId: p.playerId, name: playerName(p.player), weekNumber: p.week?.weekNumber ?? null, kind: p.kind, amountCents: p.amountCents, note: p.note, paidAt: p.paidAt?.toISOString() ?? null, forfeitedAt: p.forfeitedAt?.toISOString() ?? null, forfeitReason: p.forfeitReason, clawbackInvoiceId: p.clawbackInvoiceId })),
     players: players.map((p) => ({ id: p.id, memberId: p.memberId, name: playerName(p), displayName: p.displayName, aliases: p.aliases, member: p.member, isMinor: p.isMinor, winningsEligible: p.winningsEligible, active: p.active, joinedVia: p.joinedVia, joinedAt: p.joinedAt.toISOString(), notes: p.notes, scoreCount: p._count.scores })),
     adminWeeks: weeks.map((w) => ({
       id: w.id,
