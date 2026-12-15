@@ -77,7 +77,8 @@ export const DAY_CATEGORIES = [
 ] as const;
 export type DayCategory = (typeof DAY_CATEGORIES)[number];
 
-const MEMBERSHIP_WORDS = /(membership|tin cup|mcavoy|noonan|dues)/i;
+// "The Gilmore Plus" is a monthly membership; "The Gilmore" on its own is the day pass.
+const MEMBERSHIP_WORDS = /(membership|tin cup|mcavoy|noonan|gilmore plus|dues)/i;
 
 /**
  * Sorts a payment by what was sold. The same rules as the organization's
@@ -99,7 +100,7 @@ export function categorizePayment(p: {
   if (p.isSale) return "Shop";
   if (/^(early cancellation|cancellation fee) — /i.test(t)) return "Cancellation fees";
   if (/^extra visit/i.test(t)) return "Extra visits";
-  if (p.productType === "DAY_PASS" || /(day pass|range pass|gilmore|first time visit)/i.test(t)) return "Day passes";
+  if (p.productType === "DAY_PASS" || /(day pass|range pass|gilmore(?! plus)|first time visit)/i.test(t)) return "Day passes";
   // Moving to a membership with a guest ("Upgrade to + Guest") is an upgrade, not a guest's fee for a visit.
   if (/^upgrade to |rest of current period/i.test(t)) return "Upgrades and add-ons";
   if (p.isGuestBooking || (/guest/i.test(t) && !MEMBERSHIP_WORDS.test(t) && !/party/i.test(t))) return "Additional guests";

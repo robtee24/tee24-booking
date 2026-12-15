@@ -4,6 +4,7 @@ import { getPrisma } from "@/lib/db";
 import { getActorContext } from "@/lib/actor";
 import { assertCan } from "@/lib/permissions";
 import { audit } from "@/lib/audit";
+import { isGuestMembershipName } from "@/lib/member-standing";
 import { emitMemberEvent } from "@/lib/events";
 
 export const dynamic = "force-dynamic";
@@ -257,6 +258,8 @@ export async function POST(req: NextRequest) {
 
         status = normalizeStatus(statusRaw);
         if (status === "ACTIVE" && typeRaw.toLowerCase() === "visitor") status = "VISITOR";
+        // A Gilmore pass holder is a guest; The Gilmore Plus is a membership.
+        if (isGuestMembershipName(membershipType) && (status === "ACTIVE" || status === "PENDING")) status = "VISITOR";
         if (membershipType.toLowerCase().includes("gilmore unlimited day pass")) status = "VISITOR";
 
         joinDate = parseDateField(joinDateRaw);

@@ -82,7 +82,8 @@ export async function POST(req: NextRequest) {
         for (const s of subs) {
           try {
             await cancelSubscription({ subscriptionId: s.id, immediate, reason: String(body.reason ?? "Bulk cancellation") }, guard.admin.id);
-            if (immediate) await prisma.member.update({ where: { id: s.memberId }, data: { status: "CANCELLED" } });
+            // cancelSubscription has already settled a guest as a guest; everyone else is a cancelled member.
+            if (immediate) await prisma.member.updateMany({ where: { id: s.memberId, status: { not: "VISITOR" } }, data: { status: "CANCELLED" } });
             void emitMemberEvent(immediate ? "membership.cancelled" : "membership.cancel-scheduled", { memberId: s.memberId, locationId: guard.location.id, organizationId: orgId, actorAdminId: guard.admin.id, refs: { subscriptionId: s.id }, vars: { planName: s.plan.name, bulk: "yes" } });
             affected++;
           } catch (e) {

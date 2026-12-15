@@ -30,6 +30,8 @@ import { computeDiscountCents, findRecurringDiscountsForMember, stackedDiscountC
 import { applyPendingChangeIfDue } from "./portal-membership.service";
 import type { Prisma } from "@prisma/client";
 import { keepAlive } from "@/lib/background";
+import { isGuestPlan } from "@/lib/member-standing";
+import { settleAfterSubscriptionEnded } from "./member-standing.service";
 
 export const AD_HOC_PLAN_DESCRIPTION = "Ad-hoc recurring charge";
 
@@ -187,7 +189,7 @@ export async function expireLapsedOneOffSubscriptions(now = new Date()): Promise
       OR: [{ autoRenew: false }, { billingCadence: "ONE_OFF" }, { plan: { productType: { in: ["DAY_PASS", "ONE_OFF", "PUNCH_CARD"] } } }],
       paidThroughDate: { lt: now },
     },
-    select: { id: true, memberId: true, paidThroughDate: true, billingCadence: true, plan: { select: { productType: true } } },
+    select: { id: true, memberId: true, paidThroughDate: true, billingCadence: true, plan: { select: { productType: true, category: true } } },
     take: 500,
   });
   const expired: string[] = [];
@@ -197,6 +199,8 @@ export async function expireLapsedOneOffSubscriptions(now = new Date()): Promise
     await prisma.membershipSubscription.update({ where: { id: sub.id }, data: { status: "CANCELLED", cancelledAt: now, endDate: sub.paidThroughDate ?? now, autoRenew: false } });
     expired.push(sub.id);
     void audit({ action: "membership.cancel-immediate", entityType: "MembershipSubscription", entityId: sub.id, metadata: { reason: "one-off plan lapsed", paidThroughDate: sub.paidThroughDate } });
+    // A lapsed guest pass leaves a guest, never an "active member" with nothing live.
+    if (isGuestPlan(sub.plan)) await settleAfterSubscriptionEnded(sub.memberId, { subscriptionId: sub.id, plan: sub.plan }).catch(() => undefined);
     const desired = await computeDesiredAccessState(sub.memberId);
     void applyAccessState(sub.memberId, desired);
   }

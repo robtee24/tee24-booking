@@ -107,12 +107,12 @@ export async function getRevenueByCategory(locationIds: string[]): Promise<Reven
     with paid as (
       select c.id, c."locationId" as loc, c."createdAt" as at, c."amountCents" as cents,
         case
-          when p."productType" = 'DAY_PASS' or d.t ~* '(day pass|range pass|gilmore|first time visit)' then 'Day passes'
-          when (d.t ~* 'guest' and d.t !~* '(membership|tin cup|mcavoy|noonan|party)' and coalesce(i.description, '') !~* '(^upgrade to |rest of current period)') or g.booked then 'Additional guests'
+          when p."productType" = 'DAY_PASS' or d.t ~* '(day pass|range pass|gilmore(?! plus)|first time visit)' then 'Day passes'
+          when (d.t ~* 'guest' and d.t !~* '(membership|tin cup|mcavoy|noonan|gilmore plus|party)' and coalesce(i.description, '') !~* '(^upgrade to |rest of current period)') or g.booked then 'Additional guests'
           when d.t ~* 'lesson' then 'Lessons'
           when d.t ~* 'league' then 'League'
           when exists (select 1 from "Sale" sl where sl."chargeId" = c.id) then 'Shop'
-          when p."productType" = 'RECURRING' or d.t ~* '(membership|tin cup|mcavoy|noonan|dues|waiting list|deposit|cancellation)' then 'Membership dues'
+          when p."productType" = 'RECURRING' or d.t ~* '(membership|tin cup|mcavoy|noonan|gilmore plus|dues|waiting list|deposit|cancellation)' then 'Membership dues'
           else 'Other'
         end as category,
         case

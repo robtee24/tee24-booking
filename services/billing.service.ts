@@ -49,6 +49,8 @@ import { memberBaseUrl } from "@/lib/public-url";
 import { isRecurringMembership, oneTimeEndDate } from "@/lib/membership-pricing";
 import { collectedChargeWhere, sandboxLocationIds, settledRefundWhere } from "@/services/revenue.service";
 import { keepAlive } from "@/lib/background";
+import { isGuestPlan } from "@/lib/member-standing";
+import { settleAfterGuestPassStarted } from "@/services/member-standing.service";
 
 // ---------------------------------------------------------------------------
 // Money helpers
@@ -324,10 +326,12 @@ export async function onInvoicePaid(
   let activated = false;
   let renewed = false;
   let planName: string | null = null;
+  let activatedPlan: { category: string; productType: string } | null = null;
   if (inv.subscriptionId && fullyPaid) {
-    const sub = await prisma.membershipSubscription.findUnique({ where: { id: inv.subscriptionId }, include: { plan: { select: { name: true, productType: true, durationDays: true } } } });
+    const sub = await prisma.membershipSubscription.findUnique({ where: { id: inv.subscriptionId }, include: { plan: { select: { name: true, productType: true, durationDays: true, category: true } } } });
     if (sub) {
       planName = sub.plan.name;
+      activatedPlan = sub.plan;
       const { advanceByCadence } = await import("./recurring-billing.service");
       const periodStart = inv.scheduledFor ?? inv.dueDate ?? paidAt;
       const paidThrough = advanceByCadence(periodStart, sub.billingCadence);
@@ -408,7 +412,14 @@ export async function onInvoicePaid(
   }
 
   if (activated) {
-    await prisma.member.updateMany({ where: { id: inv.memberId, status: "PENDING" }, data: { status: "ACTIVE" } });
+    if (isGuestPlan(activatedPlan)) {
+      // A guest pass (The Gilmore) makes a guest, not a member, unless they also hold a membership.
+      await settleAfterGuestPassStarted(inv.memberId, opts.actorId);
+    } else {
+      // A guest whose monthly membership has just started is a member now.
+      const from = activatedPlan?.productType === "RECURRING" ? ["PENDING", "VISITOR"] : ["PENDING"];
+      await prisma.member.updateMany({ where: { id: inv.memberId, status: { in: from } }, data: { status: "ACTIVE" } });
+    }
   }
 
   const desired = await computeDesiredAccessState(inv.memberId);

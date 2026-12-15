@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { timingSafeEqual } from "crypto";
 import { getPrisma } from "@/lib/db";
 import { clearOpenInvoicesOnCancel } from "@/services/billing.service";
+import { isGuestMembershipName } from "@/lib/member-standing";
+import { holdsMembership } from "@/services/member-standing.service";
 
 export const dynamic = "force-dynamic";
 
@@ -148,15 +150,17 @@ async function handleNewMember(body: any, locationSlug: string, statusOverride: 
     return NextResponse.json({ error: "Location not found" }, { status: 404 });
   }
 
-  const memberStatus = VALID_STATUSES.includes(statusOverride?.toUpperCase())
+  let memberStatus = VALID_STATUSES.includes(statusOverride?.toUpperCase())
     ? statusOverride.toUpperCase()
     : "ACTIVE";
 
   const emailKey = { locationId_email: { locationId: location.id, email: fields.email.toLowerCase().trim() } };
-  const existing = await getPrisma().member.findUnique({ where: emailKey, select: { status: true, mergedIntoId: true } });
+  const existing = await getPrisma().member.findUnique({ where: emailKey, select: { id: true, status: true, mergedIntoId: true } });
   // An account that was merged into another one is history only: GymDesk still
   // knows the old record, but it must not come back to life (or change) here.
   if (existing?.mergedIntoId) return NextResponse.json({ ok: true, memberId: existing.mergedIntoId, merged: true });
+  // A Gilmore pass holder is a guest (The Gilmore Plus is a membership), unless they already hold a membership here.
+  if (memberStatus === "ACTIVE" && isGuestMembershipName(fields.membershipType) && !(existing && (await holdsMembership(existing.id)))) memberStatus = "VISITOR";
   const previous = memberStatus === "CANCELLED" ? existing : null;
 
   const member = await getPrisma().member.upsert({

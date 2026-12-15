@@ -5,6 +5,8 @@ import { assertCan } from "@/lib/permissions";
 import { emitMemberEvent } from "@/lib/events";
 import { subscribeMember } from "@/services/membership.service";
 import { updateMember } from "@/services/member.service";
+import { isGuestPlan } from "@/lib/member-standing";
+import { settleAfterGuestPassStarted } from "@/services/member-standing.service";
 import { findRecurringDiscountsForMember, stackedDiscountCents } from "@/services/discount.service";
 import { getSubscriptionVisits, type SubscriptionVisits } from "@/services/visit-allowance.service";
 import { apiError, parseDate, readJson, requireMemberApi } from "../../_shared";
@@ -131,7 +133,12 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       sub = await getPrisma().membershipSubscription.update({ where: { id: sub.id }, data: patch, include: { plan: true } });
     }
 
-    if ((sub.status === "ACTIVE" || sub.status === "COMP") && g.member.status !== "ACTIVE") {
+    const live = sub.status === "ACTIVE" || sub.status === "COMP";
+    if (live && isGuestPlan(sub.plan)) {
+      // A guest pass (The Gilmore) makes a guest, not a member, unless they also hold a membership.
+      await getPrisma().member.update({ where: { id }, data: { membershipType: displayName, membershipStartDate: startDate } });
+      await settleAfterGuestPassStarted(id, g.admin.id);
+    } else if (live && g.member.status !== "ACTIVE") {
       await updateMember(id, { status: "ACTIVE", membershipType: displayName }, g.admin.id);
     } else {
       await getPrisma().member.update({ where: { id }, data: { membershipType: displayName, membershipStartDate: startDate } });

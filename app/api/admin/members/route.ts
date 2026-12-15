@@ -14,6 +14,7 @@ import {
   type MemberStatus,
 } from "@/services/member.service";
 import { subscribeMember } from "@/services/membership.service";
+import { isGuestPlan } from "@/lib/member-standing";
 import { assignDocument } from "@/services/document.service";
 import { apiError, memberQueryFromParams, parseDate, readJson } from "./_shared";
 import { sendAccessLink } from "./[id]/access-link/send";
@@ -74,7 +75,9 @@ export async function POST(req: NextRequest) {
 
     const type = body.type === "visitor" ? "VISITOR" : "member";
     const planId = body.planId ? String(body.planId) : null;
-    const status: MemberStatus = type === "VISITOR" ? "VISITOR" : (body.status as MemberStatus) || (planId ? "ACTIVE" : "PENDING");
+    // Added with a guest pass (The Gilmore): a guest, not a member.
+    const guestPass = planId ? isGuestPlan(await getPrisma().membershipPlan.findUnique({ where: { id: planId }, select: { category: true } })) : false;
+    const status: MemberStatus = type === "VISITOR" || guestPass ? "VISITOR" : (body.status as MemberStatus) || (planId ? "ACTIVE" : "PENDING");
 
     const member = await createMember({
       locationId: location.id,

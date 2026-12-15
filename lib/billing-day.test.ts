@@ -81,6 +81,11 @@ describe("categorizePayment", () => {
 
   it("recognises day passes, upgrades, extra visits and fees", () => {
     expect(categorizePayment({ description: "The Gilmore — reservation Dec 11, 6:00 PM", productType: "DAY_PASS" })).toBe("Day passes");
+    expect(categorizePayment({ description: "The Gilmore", productType: null })).toBe("Day passes");
+    // The Gilmore Plus is a monthly membership, not the day pass it shares a name with.
+    expect(categorizePayment({ description: "The Gilmore Plus — Dec 11, 2026 – Jan 11, 2027", productType: "RECURRING" })).toBe("Renewals");
+    expect(categorizePayment({ description: "The Gilmore Plus — signup", productType: "RECURRING" })).toBe("New memberships");
+    expect(categorizePayment({ description: "The Gilmore Plus + Guest — Dec 11, 2026 – Jan 11, 2027", productType: "RECURRING" })).toBe("Renewals");
     expect(categorizePayment({ description: "Upgrade to The Tin Cup — prorated for the rest of your current period", productType: "RECURRING" })).toBe("Upgrades and add-ons");
     expect(categorizePayment({ description: "Jamie Doe (family, 50% off) — rest of current period", productType: "RECURRING" })).toBe("Upgrades and add-ons");
     expect(categorizePayment({ description: "Extra visit — Dec 9", productType: "RECURRING" })).toBe("Extra visits");

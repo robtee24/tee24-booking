@@ -18,6 +18,7 @@ import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
 import { adminNotify } from "@/lib/admin-notify";
 import { emitMemberEvent } from "@/lib/events";
 import { keepAlive } from "@/lib/background";
+import { settleAfterSubscriptionEnded } from "@/services/member-standing.service";
 import { getSquareCreds, squareCancelSubscription } from "@/lib/square";
 import type { MembershipSubscription, MembershipPlan } from "@prisma/client";
 import { earlyCancelFeeDue, guestCentsFor, isRecurringMembership, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
@@ -229,9 +230,8 @@ export async function cancelSubscription(input: CancelInput, actorId?: string) {
   });
 
   if (isImmediate) {
-    if (await noOtherLiveSubscriptions(sub.memberId, sub.id)) {
-      await prisma.member.update({ where: { id: sub.memberId }, data: { status: "CANCELLED" } }).catch(() => undefined);
-    }
+    // A member becomes a cancelled member; a guest whose pass ends stays a guest.
+    await settleAfterSubscriptionEnded(sub.memberId, { subscriptionId: sub.id, plan: sub.plan }, actorId).catch(() => undefined);
   }
 
   // Nothing further is collected once they cancel. Runs before the early-cancel
@@ -363,9 +363,7 @@ export async function cancelNowAndRefund(input: CancelNowInput, actorId?: string
   const { refundCharge } = await import("./billing.service");
 
   // 3. Member record
-  if (await noOtherLiveSubscriptions(sub.memberId, sub.id)) {
-    await prisma.member.update({ where: { id: sub.memberId }, data: { status: "CANCELLED" } }).catch(() => undefined);
-  }
+  await settleAfterSubscriptionEnded(sub.memberId, { subscriptionId: sub.id, plan: sub.plan }, actorId).catch(() => undefined);
 
   // 4. Refund
   let refund: { chargeId: string; amountCents: number } | null = null;
@@ -723,6 +721,7 @@ export async function applyScheduledCancellations(now = new Date()) {
   const prisma = getPrisma();
   const due = await prisma.membershipSubscription.findMany({
     where: { status: "CANCEL_SCHEDULED", cancelScheduledFor: { lte: now } },
+    include: { plan: { select: { category: true } } },
   });
   for (const s of due) {
     await prisma.membershipSubscription.update({
@@ -730,9 +729,7 @@ export async function applyScheduledCancellations(now = new Date()) {
       data: { status: "CANCELLED", cancelledAt: now, endDate: now, autoRenew: false },
     });
     const memberCancelled = await noOtherLiveSubscriptions(s.memberId, s.id);
-    if (memberCancelled) {
-      await prisma.member.update({ where: { id: s.memberId }, data: { status: "CANCELLED" } }).catch(() => undefined);
-    }
+    await settleAfterSubscriptionEnded(s.memberId, { subscriptionId: s.id, plan: s.plan }).catch(() => undefined);
     // Anything that came due between scheduling the cancellation and today is not collected either.
     const { clearOpenInvoicesOnCancel } = await import("./billing.service");
     await clearOpenInvoicesOnCancel({ memberId: s.memberId, subscriptionId: memberCancelled ? null : s.id, reason: "Membership ended (scheduled cancellation)" }).catch((e) =>

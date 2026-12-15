@@ -19,7 +19,7 @@ export type CardDTO = {
 
 export function MemberCard({ card, qrSvg }: { card: CardDTO; qrSvg: string }) {
   const initials = card.name.split(/\s+/).map((p) => p[0]).join("").slice(0, 2).toUpperCase();
-  const active = card.status === "ACTIVE" && (card.planStatus === "ACTIVE" || card.planStatus === "COMP" || card.planStatus === "CANCEL_SCHEDULED");
+  const active = (card.status === "ACTIVE" || card.status === "VISITOR") && (card.planStatus === "ACTIVE" || card.planStatus === "COMP" || card.planStatus === "CANCEL_SCHEDULED");
 
   return (
     <div className="space-y-4">
