@@ -4,6 +4,7 @@ import { getCurrentMember } from "@/lib/member-session";
 import { getPrisma } from "@/lib/db";
 import { Activity } from "lucide-react";
 import { lastNMonths } from "@/lib/chart-data";
+import { usageTierName } from "@/lib/usage-tier-name";
 
 export const dynamic = "force-dynamic";
 
@@ -83,7 +84,7 @@ export default async function PortalAttendance() {
         <KpiCard label="Current streak" value={`${streak} day${streak === 1 ? "" : "s"}`} hint="Consecutive days" />
         <KpiCard
           label="Usage tier"
-          value={latestTier?.tier ?? "—"}
+          value={usageTierName(latestTier?.tier) ?? "—"}
           hint={latestTier ? new Date(latestTier.computedAt).toLocaleDateString() : undefined}
         />
       </div>

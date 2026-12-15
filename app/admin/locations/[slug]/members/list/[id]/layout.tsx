@@ -8,6 +8,7 @@ import { ProfileTabs } from "./ProfileTabs";
 import { MemberHeaderActions } from "@/components/admin/members/MemberHeaderActions";
 import { Avatar } from "@/components/admin/members/shared";
 import { CARD_HEALTH_HELP, CARD_HEALTH_LABEL } from "@/lib/card-health";
+import { usageTierName } from "@/lib/usage-tier-name";
 import { getMemberCardStatus } from "@/services/card-health.service";
 
 export const dynamic = "force-dynamic";
@@ -43,6 +44,8 @@ export default async function MemberProfileLayout({
     getMemberCardStatus([id]).then((m) => m.get(id) ?? null),
     prisma.membershipSubscription.count({ where: { memberId: id, status: { in: ["ACTIVE", "FROZEN", "CANCEL_SCHEDULED", "FREEZE_SCHEDULED", "PENDING"] } } }),
   ]);
+  // Staff see the same three names the member sees (Recreational, Amateur, Pro).
+  const tierName = usageTierName(latestUsageTier?.tier);
   // A missing card is a problem for someone we bill, and only a fact for a past member or guest.
   const cardIssue = member.status === "MERGED" ? null : cardStatus?.issue ?? null;
   const billed = liveMembership > 0 || member.status === "ACTIVE" || member.status === "FROZEN" || member.status === "PENDING";
@@ -72,7 +75,7 @@ export default async function MemberProfileLayout({
             meta={
               <>
                 <StatusBadge status={member.status} />
-                {latestUsageTier && <StatusBadge status={latestUsageTier.tier} />}
+                {tierName && <Badge tone={tierName === "Pro" ? "success" : tierName === "Amateur" ? "info" : "muted"}>{tierName}</Badge>}
                 {member.kisiAccessEnabled ? <Badge tone="success">Door access enabled</Badge> : <Badge tone="warn">Door access disabled</Badge>}
                 {cardIssue && (
                   <Link href={adminRoutes.loc.members.detailTab(slug, id, "payments")} title={CARD_HEALTH_HELP[cardIssue]}>
