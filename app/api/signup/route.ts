@@ -654,7 +654,9 @@ export async function POST(req: NextRequest) {
     if (payingByCard) {
       try {
         // A returning member may pay with the card we already hold instead of entering one.
-        const pm = cardOnFile ?? (await vaultCard({ memberId: member.id, sourceId: String(sourceId), verificationToken: verificationToken ?? null, setDefault: true, source: "signup" }));
+        // collectOpenInvoices: false — saving a default card normally charges what the member owes in the
+        // background, which would charge this signup invoice a second time alongside the charge just below.
+        const pm = cardOnFile ?? (await vaultCard({ memberId: member.id, sourceId: String(sourceId), verificationToken: verificationToken ?? null, setDefault: true, source: "signup", collectOpenInvoices: false }));
         if (invoice.totalCents > 0) await runCharge({ invoiceId: invoice.id, paymentMethodId: pm.id, note: `Signup — ${displayName}` });
         else {
           const { onInvoicePaid } = await import("@/services/billing.service");
