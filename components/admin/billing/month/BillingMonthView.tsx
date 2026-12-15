@@ -1,23 +1,25 @@
 /**
- * The body of a location's billing Month page: expected against collected for the
- * month and day by day, then what the month's payments were for. No hooks, so it
- * renders on the server.
+ * The body of a location's billing Month page: what the month's renewals have
+ * brought in and what is still expected, for the month and day by day, then what
+ * the month's payments were for. No hooks, so it renders on the server.
+ *
+ * Expected is collected plus still to come. A past due, written-off or refunded
+ * renewal is shown as not collected and never counted as expected.
  */
 import React from "react";
 import Link from "next/link";
 import { Badge, Card, CardHeader, formatMoney } from "@/components/ui";
 import { Stat } from "@/components/admin/overview/parts";
 import { adminRoutes } from "@/lib/admin/routes";
-import { collectionRate, dayShortLabel, monthLongLabel, type MonthDayLine, type MonthFigures } from "@/lib/billing-month";
+import { collectionRate, dayShortLabel, monthLongLabel, notCollectedCents, toComeCents, type MonthDayLine, type MonthFigures } from "@/lib/billing-month";
 import type { BillingMonth } from "@/services/billing-month.service";
 import { ExpandableFigureTable } from "@/components/admin/billing/ExpandableFigureTable";
 import { categoryRows } from "@/components/admin/billing/today/BillingDayView";
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
-const rate = (f: Pick<MonthFigures, "expectedCents" | "collectedCents">) => {
-  const r = collectionRate(f);
-  return r == null ? null : `${r >= 99.95 ? "100" : r.toFixed(1)}%`;
-};
+const share = (r: number | null) => (r == null ? null : `${r >= 99.95 ? "100" : r.toFixed(1)}%`);
+/** Collected, of the renewals charged or tried so far. */
+const rate = (f: MonthFigures) => share(collectionRate(f));
 
 export function BillingMonthView({ data }: { data: BillingMonth }) {
   const { when, location, summary } = data;
@@ -25,11 +27,11 @@ export function BillingMonthView({ data }: { data: BillingMonth }) {
   const out = (cents: number) => money(cents ? -cents : 0);
   const { toDate, month } = summary;
   const label = monthLongLabel(when.month);
-  /** Expected, less what came in and less what has not been billed yet. */
-  const missed = (f: MonthFigures) => f.owedCents + f.writtenOffCents + f.refundedCents;
+  /** Past due, written off or refunded: never part of expected. */
+  const missed = notCollectedCents;
   const why = (f: MonthFigures) =>
     [
-      f.owedCents ? `${money(f.owedCents)} still owed (${plural(f.owed, "invoice")})` : null,
+      f.failedCents ? `${money(f.failedCents)} past due (${plural(f.failed, "invoice")})` : null,
       f.writtenOffCents ? `${money(f.writtenOffCents)} written off` : null,
       f.refundedCents ? `${money(f.refundedCents)} refunded` : null,
     ].filter(Boolean).join(" · ");
@@ -39,8 +41,11 @@ export function BillingMonthView({ data }: { data: BillingMonth }) {
   const dayLine = (d: MonthDayLine) => {
     const dim = d.future ? "text-apple-text-tertiary" : "text-apple-text-secondary";
     const notCollected = missed(d);
+    const toCome = toComeCents(d);
+    /** Renewals that have been invoiced, so there is something to have collected. */
+    const billed = d.dueCents - d.toBillCents > 0;
     const notes = [
-      d.owed ? `${d.owed} owed` : null,
+      d.failed ? `${d.failed} past due` : null,
       d.writtenOff ? `${d.writtenOff} written off` : null,
       d.refundedCents ? "refunded" : null,
     ].filter(Boolean).join(" · ");
@@ -55,12 +60,14 @@ export function BillingMonthView({ data }: { data: BillingMonth }) {
           {d.isToday && <Badge tone="info" size="sm" className="ml-2">Today</Badge>}
         </td>
         <td className={`${cell} ${dim}`}>{d.due || "—"}</td>
-        <td className={`${cell} ${d.future ? "text-apple-text-tertiary" : "text-apple-text"}`}>{d.expectedCents ? money(d.expectedCents) : "—"}</td>
-        <td className={`${cell} ${dim}`}>{d.future ? (d.collectedCents ? money(d.collectedCents) : "—") : d.expectedCents ? money(d.collectedCents) : "—"}</td>
+        <td className={`${cell} ${d.future ? "text-apple-text-tertiary" : "text-apple-text"}`}>{d.collectedCents || (billed && !d.future) ? money(d.collectedCents) : "—"}</td>
         <td className={`${cell} ${dim}`}>
-          {d.future ? "—" : notCollected ? <span className="font-medium text-apple-red">{money(notCollected)}</span> : d.expectedCents && !d.toBillCents ? money(0) : "—"}
+          {notCollected ? <span className="font-medium text-apple-red">{money(notCollected)}</span> : billed && !d.future ? money(0) : "—"}
           {notes && <div className="text-apple-xs font-normal text-apple-text-tertiary">{notes}</div>}
-          {!d.future && d.toBill > 0 && <div className="text-apple-xs font-normal text-apple-text-tertiary">{money(d.toBillCents)} still to bill ({d.toBill})</div>}
+        </td>
+        <td className={`${cell} ${dim}`}>
+          {toCome ? money(toCome) : "—"}
+          {!d.future && d.toBill > 0 && <div className="text-apple-xs font-normal text-apple-text-tertiary">{plural(d.toBill, "renewal")} not billed yet</div>}
         </td>
         <td className={`${cell} ${dim}`}>{d.future ? "—" : d.takenCents ? money(d.takenCents) : "—"}</td>
       </tr>
@@ -70,9 +77,9 @@ export function BillingMonthView({ data }: { data: BillingMonth }) {
     <tr className={top ? "border-t border-apple-border" : ""}>
       <td className="whitespace-nowrap py-2.5 pr-3 text-left font-semibold text-apple-text">{title}</td>
       <td className={`${cell} font-semibold text-apple-text`}>{f.due}</td>
-      <td className={`${cell} font-semibold text-apple-text`}>{money(f.expectedCents)}</td>
       <td className={`${cell} font-semibold text-apple-text`}>{money(f.collectedCents)}{rate(f) && <span className="ml-1.5 text-apple-xs font-normal text-apple-text-tertiary">{rate(f)}</span>}</td>
       <td className={`${cell} font-semibold ${missed(f) ? "text-apple-red" : "text-apple-text"}`}>{money(missed(f))}</td>
+      <td className={`${cell} font-semibold text-apple-text`}>{money(toComeCents(f))}</td>
       <td className={`${cell} font-semibold text-apple-text`}>{money(f.takenCents)}</td>
     </tr>
   );
@@ -80,15 +87,15 @@ export function BillingMonthView({ data }: { data: BillingMonth }) {
   return (
     <div className="space-y-6">
       <Card>
-        <CardHeader title="Expected and collected" subtitle="Membership renewals, counted on the day each one was due" />
+        <CardHeader title="Expected and collected" subtitle="Membership renewals, counted on the day each one was due. Past due renewals are never counted as expected." />
         <div className={`mt-4 grid gap-6 ${when.isCurrent ? "lg:grid-cols-2" : ""} [&>*]:min-w-0`}>
           {when.isCurrent && (
             <div>
               <h3 className="mb-3 text-apple-xs font-semibold uppercase tracking-wide text-apple-text-tertiary">Month to date · {through}</h3>
               <dl className="grid grid-cols-3 gap-3">
-                <Stat label="Expected to date" value={money(toDate.expectedCents)} hint={plural(toDate.due, "renewal")} />
-                <Stat label="Collected" value={money(toDate.collectedCents)} tone="green" hint={rate(toDate) ? `${rate(toDate)} of expected` : undefined} />
-                <Stat label="Not collected" value={money(missed(toDate))} tone={missed(toDate) ? "red" : undefined} hint={why(toDate) || (toDate.toBillCents ? undefined : "Nothing outstanding")} />
+                <Stat label="Renewals due so far" value={toDate.due.toLocaleString("en-US")} hint={toDate.toBill ? `${plural(toDate.toBill, "renewal")} not billed yet today` : "All of them billed"} />
+                <Stat label="Collected" value={money(toDate.collectedCents)} tone="green" hint={rate(toDate) ? `${rate(toDate)} of the renewals charged` : undefined} />
+                <Stat label="Not collected" value={money(missed(toDate))} tone={missed(toDate) ? "red" : undefined} hint={why(toDate) || "Nothing past due"} />
               </dl>
               {toDate.toBillCents > 0 && <p className="mt-2 text-apple-xs text-apple-text-secondary">{money(toDate.toBillCents)} of today&apos;s renewals ({toDate.toBill}) have not been billed yet.</p>}
             </div>
@@ -96,33 +103,39 @@ export function BillingMonthView({ data }: { data: BillingMonth }) {
           <div>
             <h3 className="mb-3 text-apple-xs font-semibold uppercase tracking-wide text-apple-text-tertiary">{when.isCurrent ? `All of ${label}` : label}</h3>
             <dl className="grid grid-cols-3 gap-3">
-              <Stat label={when.isCurrent ? "Expected for the month" : "Expected"} value={money(month.expectedCents)} hint={plural(month.due, "renewal")} />
-              <Stat label={when.isCurrent ? "Collected so far" : "Collected"} value={money(month.collectedCents)} tone="green" hint={rate(month) ? `${rate(month)} of ${when.isCurrent ? "the month" : "expected"}` : undefined} />
               {when.isCurrent ? (
-                <Stat label="Still to come" value={money(month.toBillCents)} hint={month.toBill ? `${plural(month.toBill, "renewal")} not billed yet` : "Every renewal has been billed"} />
+                <>
+                  <Stat label="Expected for the month" value={money(month.expectedCents)} hint="Collected plus still to come · past due not counted" />
+                  <Stat label="Collected so far" value={money(month.collectedCents)} tone="green" hint={month.expectedCents > 0 ? `${share((month.collectedCents / month.expectedCents) * 100)} of expected` : undefined} />
+                  <Stat label="Still to come" value={money(toComeCents(month))} hint={month.toBill ? `${plural(month.toBill, "renewal")} not billed yet` : "Every renewal has been billed"} />
+                </>
               ) : (
-                <Stat label="Not collected" value={money(missed(month))} tone={missed(month) ? "red" : undefined} hint={why(month) || "Nothing outstanding"} />
+                <>
+                  <Stat label="Renewals due" value={month.due.toLocaleString("en-US")} />
+                  <Stat label="Collected" value={money(month.collectedCents)} tone="green" hint={rate(month) ? `${rate(month)} of the renewals charged` : undefined} />
+                  <Stat label="Not collected" value={money(missed(month))} tone={missed(month) ? "red" : undefined} hint={why(month) || "Nothing past due"} />
+                </>
               )}
             </dl>
           </div>
         </div>
         <p className="mt-4 text-apple-xs text-apple-text-secondary">
           Everything taken {when.isCurrent ? "this month so far" : `in ${label}`}: <span className="font-medium text-apple-text">{money(data.money.netCents)}</span> from {plural(data.money.payments, "payment")}
-          {data.money.refundedCents ? `, after ${money(data.money.refundedCents)} in refunds` : ""}. That includes new memberships, day passes, guests and renewals from earlier months paid late, none of which are expected money.
+          {data.money.refundedCents ? `, after ${money(data.money.refundedCents)} in refunds` : ""}. That includes new memberships, day passes, guests and renewals from earlier months paid late, none of which are this month&apos;s renewals.
         </p>
       </Card>
 
       <Card>
-        <CardHeader title="Day by day" subtitle="What was due each day, how much of it has been collected, and everything that was paid that day" />
+        <CardHeader title="Day by day" subtitle="The renewals due each day: what has been collected, what was not, what is still to be charged, and everything that was paid that day" />
         <div className="mt-3 overflow-x-auto">
           <table className="w-full text-apple-sm">
             <thead>
               <tr className="border-b border-apple-divider text-apple-xs uppercase tracking-wide text-apple-text-tertiary">
                 <th className="whitespace-nowrap py-2 pr-3 text-left font-medium">Day</th>
                 <th className="whitespace-nowrap px-3 py-2 text-right font-medium">Renewals due</th>
-                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">Expected</th>
                 <th className="whitespace-nowrap px-3 py-2 text-right font-medium">Collected</th>
                 <th className="whitespace-nowrap px-3 py-2 text-right font-medium">Not collected</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">Still to come</th>
                 <th className="whitespace-nowrap px-3 py-2 text-right font-medium">All payments that day</th>
               </tr>
             </thead>
@@ -134,7 +147,8 @@ export function BillingMonthView({ data }: { data: BillingMonth }) {
           </table>
         </div>
         <p className="mt-3 text-apple-xs text-apple-text-secondary">
-          Collected is counted against the day the renewal was due, however late it was paid. A member&apos;s first payment is not a renewal, so it is not expected.
+          Collected is counted against the day the renewal was due, however late it was paid. Not collected is past due, written off or refunded, and is never counted as expected:
+          expected is Collected plus Still to come. A member&apos;s first payment is not a renewal, so it is not counted here.
           All payments that day is every payment taken that day less refunds, the same figure as the Today page. Click a day to open it.
           {data.fromGymDesk > 0 && " Renewals billed in GymDesk are shown as GymDesk recorded them."}
         </p>

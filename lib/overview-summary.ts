@@ -6,7 +6,7 @@
  * disagrees with the detail: the month's renewals as on Billing → Month, the year as on
  * the Forecast tab, visits per member as on Visits and bays, lifetime value as on Financial.
  */
-import type { MonthFigures } from "@/lib/billing-month";
+import { toComeCents, type MonthFigures } from "@/lib/billing-month";
 import { addMonths, blendCurrentMonth, forecastMonthly, monthIndex, yearTotals, type MonthValue } from "@/lib/forecast";
 
 /* ── This calendar month's recurring payments ───────────────────────────── */
@@ -14,35 +14,31 @@ import { addMonths, blendCurrentMonth, forecastMonthly, monthIndex, yearTotals, 
 export type RecurringMonth = {
   /** Renewals due in the month: already billed and still to come. */
   due: number;
-  /** What those renewals add up to for the whole month. */
+  /** What can be counted on for the month: collected, plus not charged yet. Past due, written off and refunded renewals are not in it. */
   expectedCents: number;
-  /** The part of it that fell due on or before today. */
-  dueSoFarCents: number;
   /** Money taken on this month's renewals and kept. */
   collectedCents: number;
-  /** Renewals due this month whose payment did not go through and that are still unpaid. */
+  /** Renewals due this month whose payment did not go through and that are still unpaid (past due). Not part of expected. */
   failed: number;
   failedCents: number;
   /** Not charged yet: renewals later in the month, and today's before the billing run. */
   toComeCents: number;
-  /** Given up on (the membership ended unpaid). */
+  /** Given up on (the membership ended unpaid). Not part of expected. */
   writtenOffCents: number;
-  /** Paid, then sent back. */
+  /** Paid, then sent back. Not part of expected. */
   refundedCents: number;
 };
 
 /** Adds up the locations' months. Only renewals due in the month count, so a balance left over from an earlier month never does. */
-export function recurringThisMonth(months: Array<{ toDate: MonthFigures; month: MonthFigures }>): RecurringMonth {
-  const t: RecurringMonth = { due: 0, expectedCents: 0, dueSoFarCents: 0, collectedCents: 0, failed: 0, failedCents: 0, toComeCents: 0, writtenOffCents: 0, refundedCents: 0 };
-  for (const { toDate, month } of months) {
+export function recurringThisMonth(months: Array<{ month: MonthFigures }>): RecurringMonth {
+  const t: RecurringMonth = { due: 0, expectedCents: 0, collectedCents: 0, failed: 0, failedCents: 0, toComeCents: 0, writtenOffCents: 0, refundedCents: 0 };
+  for (const { month } of months) {
     t.due += month.due;
     t.expectedCents += month.expectedCents;
-    t.dueSoFarCents += toDate.expectedCents;
     t.collectedCents += month.collectedCents;
     t.failed += month.failed;
     t.failedCents += month.failedCents;
-    // Owed but not failed is an invoice raised and waiting to be charged.
-    t.toComeCents += month.toBillCents + (month.owedCents - month.failedCents);
+    t.toComeCents += toComeCents(month);
     t.writtenOffCents += month.writtenOffCents;
     t.refundedCents += month.refundedCents;
   }

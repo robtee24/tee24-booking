@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { collectionRate, daysOfMonth, monthWindow, resolveMonth, summarizeMonth } from "./billing-month";
+import { collectionRate, daysOfMonth, monthWindow, notCollectedCents, resolveMonth, summarizeMonth, toComeCents } from "./billing-month";
 
 const NY = "America/New_York";
 
@@ -81,13 +81,22 @@ describe("summarizeMonth", () => {
   const line = (day: string) => summary.days.find((d) => d.day === day)!;
 
   it("puts each renewal on the day it was due and counts what was kept", () => {
-    expect(line("2026-12-01")).toMatchObject({ due: 2, expectedCents: 16000, collectedCents: 16000, owedCents: 0, takenCents: 20000 });
-    expect(line("2026-12-02")).toMatchObject({ due: 0, expectedCents: 0, collectedCents: 0, takenCents: 0 });
+    expect(line("2026-12-01")).toMatchObject({ due: 2, dueCents: 16000, expectedCents: 16000, collectedCents: 16000, owedCents: 0, takenCents: 20000 });
+    expect(line("2026-12-02")).toMatchObject({ due: 0, dueCents: 0, expectedCents: 0, collectedCents: 0, takenCents: 0 });
   });
 
   it("tells unpaid from written off from refunded", () => {
-    expect(line("2026-12-05")).toMatchObject({ due: 2, expectedCents: 16000, collectedCents: 0, owed: 1, owedCents: 10000, writtenOff: 1, writtenOffCents: 6000, refundedCents: 0 });
-    expect(line("2026-12-08")).toMatchObject({ due: 2, expectedCents: 16000, collectedCents: 6000, owed: 0, writtenOff: 0, refundedCents: 10000 });
+    expect(line("2026-12-05")).toMatchObject({ due: 2, dueCents: 16000, collectedCents: 0, owed: 1, owedCents: 10000, writtenOff: 1, writtenOffCents: 6000, refundedCents: 0 });
+    expect(line("2026-12-08")).toMatchObject({ due: 2, dueCents: 16000, collectedCents: 6000, owed: 0, writtenOff: 0, refundedCents: 10000 });
+  });
+
+  it("never expects a renewal that is past due, was written off or was refunded", () => {
+    // A past due renewal and a written-off one: nothing to count on that day.
+    expect(line("2026-12-05")).toMatchObject({ dueCents: 16000, expectedCents: 0, failedCents: 10000 });
+    // Only what was kept after the refunds.
+    expect(line("2026-12-08")).toMatchObject({ dueCents: 16000, expectedCents: 6000 });
+    expect(summary.month.expectedCents).toBe(summary.month.collectedCents + toComeCents(summary.month));
+    expect(summary.month.expectedCents).toBe(summary.month.dueCents - notCollectedCents(summary.month));
   });
 
   it("counts a renewal paid late against the day it was due, and the cash on the day it arrived", () => {
@@ -97,17 +106,17 @@ describe("summarizeMonth", () => {
   });
 
   it("expects renewals that have not been invoiced yet, today and on the days to come", () => {
-    expect(line("2026-12-13")).toMatchObject({ isToday: true, future: false, due: 2, expectedCents: 16000, collectedCents: 10000, toBill: 1, toBillCents: 6000 });
-    expect(line("2026-12-20")).toMatchObject({ future: true, due: 1, expectedCents: 10000, collectedCents: 0, toBill: 1, toBillCents: 10000 });
+    expect(line("2026-12-13")).toMatchObject({ isToday: true, future: false, due: 2, dueCents: 16000, expectedCents: 16000, collectedCents: 10000, toBill: 1, toBillCents: 6000 });
+    expect(line("2026-12-20")).toMatchObject({ future: true, due: 1, dueCents: 10000, expectedCents: 10000, collectedCents: 0, toBill: 1, toBillCents: 10000 });
   });
 
   it("totals the month to date and the whole month", () => {
-    expect(summary.toDate).toMatchObject({ due: 8, expectedCents: 64000, collectedCents: 32000, owedCents: 10000, writtenOffCents: 6000, refundedCents: 10000, toBillCents: 6000, takenCents: 36000 });
-    expect(summary.month).toMatchObject({ due: 10, expectedCents: 84000, collectedCents: 32000, toBill: 3, toBillCents: 26000, takenCents: 36000 });
+    expect(summary.toDate).toMatchObject({ due: 8, dueCents: 64000, expectedCents: 38000, collectedCents: 32000, owedCents: 10000, failedCents: 10000, writtenOffCents: 6000, refundedCents: 10000, toBillCents: 6000, takenCents: 36000 });
+    expect(summary.month).toMatchObject({ due: 10, dueCents: 84000, expectedCents: 58000, collectedCents: 32000, toBill: 3, toBillCents: 26000, takenCents: 36000 });
   });
 
-  it("accounts for every expected cent: collected, owed, written off, refunded or still to bill", () => {
-    for (const f of [summary.toDate, summary.month]) expect(f.collectedCents + f.owedCents + f.writtenOffCents + f.refundedCents + f.toBillCents).toBe(f.expectedCents);
+  it("accounts for every cent that was due: collected, owed, written off, refunded or still to bill", () => {
+    for (const f of [summary.toDate, summary.month]) expect(f.collectedCents + f.owedCents + f.writtenOffCents + f.refundedCents + f.toBillCents).toBe(f.dueCents);
   });
 
   it("counts a payment that failed apart from one that has simply not been charged yet", () => {
@@ -128,17 +137,21 @@ describe("summarizeMonth", () => {
       money: [],
     });
     expect(s.month).toMatchObject({ owed: 3, owedCents: 22000, failed: 2, failedCents: 12000, writtenOffCents: 6000 });
+    // Expected: the 4,000 and 10,000 that came in, and the 10,000 waiting to be charged. Not the 12,000 past due.
+    expect(s.month).toMatchObject({ dueCents: 42000, expectedCents: 24000 });
+    expect(toComeCents(s.month)).toBe(10000);
+    expect(notCollectedCents(s.month)).toBe(18000);
   });
 
   it("never counts more collected than was due", () => {
     const s = summarizeMonth({ days, today: "2026-12-13", invoices: [{ dueDay: "2026-12-02", status: "PAID", totalCents: 10000, paidCents: 20000, refundedCents: 0 }], toBill: [], money: [] });
-    expect(s.month).toMatchObject({ expectedCents: 10000, collectedCents: 10000 });
+    expect(s.month).toMatchObject({ dueCents: 10000, expectedCents: 10000, collectedCents: 10000 });
   });
 });
 
 describe("collectionRate", () => {
-  it("is collected over expected, and nothing when nothing was expected", () => {
-    expect(collectionRate({ expectedCents: 64000, collectedCents: 32000 })).toBe(50);
-    expect(collectionRate({ expectedCents: 0, collectedCents: 0 })).toBeNull();
+  it("is collected over everything charged or tried, and nothing when nothing has been", () => {
+    expect(collectionRate({ collectedCents: 32000, failedCents: 10000, writtenOffCents: 6000, refundedCents: 16000 })).toBe(50);
+    expect(collectionRate({ collectedCents: 0, failedCents: 0, writtenOffCents: 0, refundedCents: 0 })).toBeNull();
   });
 });

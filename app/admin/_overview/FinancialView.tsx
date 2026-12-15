@@ -12,7 +12,7 @@ import {
 import { getRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.service";
 import { getBillingMonth, type BillingMonth } from "@/services/billing-month.service";
 import { GUEST_SOURCES, GUEST_SOURCE_HINTS } from "@/lib/billing-day";
-import { collectionRate, dayShortLabel, monthLongLabel } from "@/lib/billing-month";
+import { collectionRate, dayShortLabel, monthLongLabel, notCollectedCents, toComeCents } from "@/lib/billing-month";
 import { memberLifetimeValue } from "@/lib/overview-summary";
 import { ExpandableFigureTable, type FigureRow } from "@/components/admin/billing/ExpandableFigureTable";
 import { at, lastMonths, locationSeries, monthsBetween, safe, stackByLocation, sumOver, yearOverYear, type ViewProps } from "./shared";
@@ -196,23 +196,22 @@ export async function FinancialView({ locations, now }: ViewProps) {
         <Card>
           <CardHeader
             title="Expected and collected this month"
-            subtitle={`${monthLongLabel(months[0].when.month)} · membership renewals due through ${dayShortLabel(months[0].when.today)}, against what has been collected on them`}
+            subtitle={`${monthLongLabel(months[0].when.month)} · membership renewals: what has come in through ${dayShortLabel(months[0].when.today)} and what is still to be charged`}
           />
           <div className="mt-3">
             <FigureTable
-              head={["Location", "Expected to date", "Collected", "Rate", "Not collected", "Expected for the month", "Still to come", "All payments this month"]}
+              head={["Location", "Collected", "Not collected", "Rate", "Still to come", "Expected for the month", "All payments this month"]}
               rows={months.map((m) => {
-                const t = m.summary.toDate;
-                const missed = t.owedCents + t.writtenOffCents + t.refundedCents;
-                const r = collectionRate(t);
+                const f = m.summary.month;
+                const missed = notCollectedCents(f);
+                const r = collectionRate(f);
                 return [
                   <Link key="l" href={adminRoutes.loc.billing.month(m.location.slug)} className="hover:text-apple-blue">{m.location.name}</Link>,
-                  usd(t.expectedCents),
-                  usd(t.collectedCents),
-                  r == null ? "—" : pct(r, 1),
+                  usd(f.collectedCents),
                   <span key="m" className={missed > 0 ? "font-medium text-apple-red" : ""}>{usd(missed)}</span>,
-                  usd(m.summary.month.expectedCents),
-                  usd(m.summary.month.toBillCents),
+                  r == null ? "—" : pct(r, 1),
+                  usd(toComeCents(f)),
+                  <span key="e" className="font-semibold text-apple-text">{usd(f.expectedCents)}</span>,
                   usd(m.money.netCents),
                 ];
               })}
@@ -220,17 +219,20 @@ export async function FinancialView({ locations, now }: ViewProps) {
                 months.length > 1
                   ? (() => {
                       const sum = (pick: (m: BillingMonth) => number) => months.reduce((s, m) => s + pick(m), 0);
-                      const expected = sum((m) => m.summary.toDate.expectedCents);
-                      const collected = sum((m) => m.summary.toDate.collectedCents);
-                      const r = collectionRate({ expectedCents: expected, collectedCents: collected });
+                      const all = {
+                        collectedCents: sum((m) => m.summary.month.collectedCents),
+                        failedCents: sum((m) => m.summary.month.failedCents),
+                        writtenOffCents: sum((m) => m.summary.month.writtenOffCents),
+                        refundedCents: sum((m) => m.summary.month.refundedCents),
+                      };
+                      const r = collectionRate(all);
                       return [
                         "All locations",
-                        usd(expected),
-                        usd(collected),
+                        usd(all.collectedCents),
+                        usd(notCollectedCents(all)),
                         r == null ? "—" : pct(r, 1),
-                        usd(sum((m) => m.summary.toDate.owedCents + m.summary.toDate.writtenOffCents + m.summary.toDate.refundedCents)),
+                        usd(sum((m) => toComeCents(m.summary.month))),
                         usd(sum((m) => m.summary.month.expectedCents)),
-                        usd(sum((m) => m.summary.month.toBillCents)),
                         usd(sum((m) => m.money.netCents)),
                       ];
                     })()
@@ -239,7 +241,8 @@ export async function FinancialView({ locations, now }: ViewProps) {
             />
           </div>
           <Note>
-            Expected is renewals on the day they were due; a member&apos;s first payment, day passes and guest fees are not expected. Not collected is still owed, written off or refunded.
+            Expected is what has been collected on the month&apos;s renewals plus the renewals still to be charged. Not collected is past due, written off or refunded: it is never counted as expected.
+            Rate is collected as a share of the renewals charged so far. A member&apos;s first payment, day passes and guest fees are not renewals.
             All payments this month is everything taken, less refunds. Open a location for the day by day breakdown.
           </Note>
         </Card>

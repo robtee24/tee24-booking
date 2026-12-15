@@ -101,12 +101,13 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
   }
 
   // This calendar month's recurring payments: renewals due in the month, and what has become of them.
+  // Expected is what is in hand plus what is still to be charged; a past due renewal is never counted on.
   const billingMonths = billing.filter((m): m is BillingMonth => m != null);
   const hasMonth = billingMonths.length > 0;
   const recurring = recurringThisMonth(billingMonths.map((m) => m.summary));
   const recurringByLoc = new Map(billingMonths.map((m) => [m.location.id, m.summary.month.expectedCents]));
   const monthName = new Date(`${billingMonths[0]?.when.month ?? currentYm}-15T12:00:00Z`).toLocaleDateString("en-US", { month: "long", timeZone: "UTC" });
-  const collectedRate = collectionRate({ expectedCents: recurring.dueSoFarCents, collectedCents: recurring.collectedCents });
+  const collectedRate = collectionRate(recurring);
   const lostCents = recurring.writtenOffCents + recurring.refundedCents;
 
   // The year: what is in, and what the Forecast tab expects it to come to.
@@ -136,19 +137,19 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
         <Kpi
           label={`Recurring revenue expected · ${monthName}`}
           value={hasMonth ? usd(recurring.expectedCents) : "—"}
-          hint={hasMonth ? `${num(recurring.due)} renewal${recurring.due === 1 ? "" : "s"} due in ${monthName}${recurring.toComeCents > 0 ? ` · ${usd(recurring.toComeCents)} still to be charged` : ""}` : "Could not be loaded"}
+          hint={hasMonth ? `${usd(recurring.collectedCents)} collected${recurring.toComeCents > 0 ? ` + ${usd(recurring.toComeCents)} still to be charged` : ""} · past due not counted` : "Could not be loaded"}
           href={viewHref("financial")}
         />
         <Kpi
           label={`Recurring collected · ${monthName}`}
           value={hasMonth ? usd(recurring.collectedCents) : "—"}
-          hint={hasMonth ? [collectedRate != null ? `${Math.min(100, collectedRate).toFixed(1)}% of the ${usd(recurring.dueSoFarCents)} due so far` : "Nothing due yet", lostCents > 0 ? `${usd(lostCents)} written off or refunded` : null].filter(Boolean).join(" · ") : undefined}
+          hint={hasMonth ? [collectedRate != null ? `${collectedRate.toFixed(1)}% of the renewals charged so far` : "Nothing charged yet", lostCents > 0 ? `${usd(lostCents)} written off or refunded` : null].filter(Boolean).join(" · ") : undefined}
           href={viewHref("financial")}
         />
         <Kpi
           label={`Failed payments · ${monthName}`}
           value={hasMonth ? usd(recurring.failedCents) : "—"}
-          hint={hasMonth ? `${num(recurring.failed)} renewal${recurring.failed === 1 ? "" : "s"} due this month, still unpaid · older balances not counted` : undefined}
+          hint={hasMonth ? `${num(recurring.failed)} renewal${recurring.failed === 1 ? "" : "s"} due this month, still unpaid · not in expected · older balances not counted` : undefined}
           href={viewHref("members")}
         />
         <Kpi
@@ -215,7 +216,7 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
       </Card>
 
       <Card padded={false}>
-        <CardHeader title="By location" subtitle={`Revenue and new members for ${rangeLabel} · recurring expected is ${monthName}'s renewals · everything else as of now`} className="p-5 pb-3" />
+        <CardHeader title="By location" subtitle={`Revenue and new members for ${rangeLabel} · recurring expected is ${monthName}'s renewals, past due left out · everything else as of now`} className="p-5 pb-3" />
         {locations.length === 0 ? (
           <p className="px-5 pb-5 text-apple-sm text-apple-text-tertiary">No locations accessible.</p>
         ) : (

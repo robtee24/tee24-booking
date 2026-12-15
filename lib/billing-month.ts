@@ -1,11 +1,16 @@
 /**
  * Pure pieces of the billing "Month" page: which calendar month is being looked
- * at, and what was expected against what was collected, day by day. No database
+ * at, and what its membership renewals have brought in, day by day. No database
  * or server imports, so all of it can be unit tested.
  *
- * Expected is membership renewals: money the club knew was coming on a given
- * day. A new membership, a day pass or a guest fee is never expected, so those
- * only show in what was taken that day.
+ * Only membership renewals are looked at: money the club knew was coming on a
+ * given day. A new membership, a day pass or a guest fee is never expected, so
+ * those only show in what was taken that day.
+ *
+ * Expected is money that can be counted on: what has been collected and kept,
+ * plus renewals that have not been charged yet. A renewal that is past due (the
+ * payment failed), was written off or was refunded is never part of it. Those are
+ * shown on their own as not collected.
  */
 import { fromZonedTime } from "date-fns-tz";
 import { addDaysYmd, ymdInTz } from "@/lib/booking-time";
@@ -84,8 +89,11 @@ export type RenewalInvoice = {
 export type MonthFigures = {
   /** Renewals due: invoiced ones and ones still to be billed. */
   due: number;
+  /** What all of them add up to, collected or not. The base for the collection rate, not what is expected. */
+  dueCents: number;
+  /** What can be counted on: collected and kept, plus not charged yet. Past due, written off and refunded renewals are left out. */
   expectedCents: number;
-  /** Of what was expected, the money that came in and was kept. */
+  /** The money that came in on these renewals and was kept. */
   collectedCents: number;
   /** Invoiced and still unpaid. */
   owed: number;
@@ -106,7 +114,7 @@ export type MonthFigures = {
 };
 
 export const NO_MONTH_FIGURES: MonthFigures = {
-  due: 0, expectedCents: 0, collectedCents: 0, owed: 0, owedCents: 0, failed: 0, failedCents: 0, writtenOff: 0, writtenOffCents: 0, refundedCents: 0, toBill: 0, toBillCents: 0, takenCents: 0,
+  due: 0, dueCents: 0, expectedCents: 0, collectedCents: 0, owed: 0, owedCents: 0, failed: 0, failedCents: 0, writtenOff: 0, writtenOffCents: 0, refundedCents: 0, toBill: 0, toBillCents: 0, takenCents: 0,
 };
 
 export type MonthDayLine = MonthFigures & { day: string; future: boolean; isToday: boolean };
@@ -127,7 +135,7 @@ export type MonthSummary = {
  * - `money`: every payment (positive) and refund (negative) in the month, on the day it happened.
  *
  * Collected is counted against the day the renewal was due, however late it was paid, so a
- * day's line always answers "of what we expected that day, how much do we have".
+ * day's line always answers "of the renewals due that day, how much do we have".
  */
 export function summarizeMonth(input: {
   days: string[];
@@ -144,15 +152,20 @@ export function summarizeMonth(input: {
     const collected = Math.max(0, Math.min(inv.totalCents, inv.paidCents) - Math.max(0, inv.refundedCents));
     const rest = inv.totalCents - collected;
     line.due += 1;
-    line.expectedCents += inv.totalCents;
+    line.dueCents += inv.totalCents;
     line.collectedCents += collected;
+    line.expectedCents += collected;
     if (rest <= 0) continue;
     if (UNPAID.has(inv.status)) {
       line.owed += 1;
       line.owedCents += rest;
       if (PAYMENT_FAILED.has(inv.status)) {
+        // Past due: not money to count on.
         line.failed += 1;
         line.failedCents += rest;
+      } else {
+        // Raised and waiting to be charged.
+        line.expectedCents += rest;
       }
     } else if (inv.status === "CANCELLED") {
       line.writtenOff += 1;
@@ -165,6 +178,7 @@ export function summarizeMonth(input: {
     const line = lines.get(r.day);
     if (!line || r.cents <= 0) continue;
     line.due += 1;
+    line.dueCents += r.cents;
     line.expectedCents += r.cents;
     line.toBill += 1;
     line.toBillCents += r.cents;
@@ -183,5 +197,16 @@ export function summarizeMonth(input: {
   return { days, toDate: add(days.filter((d) => !d.future)), month: add(days) };
 }
 
-/** Collected as a share of expected, 0–100, or null when nothing was expected. */
-export const collectionRate = (f: Pick<MonthFigures, "expectedCents" | "collectedCents">): number | null => (f.expectedCents > 0 ? (f.collectedCents / f.expectedCents) * 100 : null);
+type Outcome = Pick<MonthFigures, "collectedCents" | "failedCents" | "writtenOffCents" | "refundedCents">;
+
+/** Charged, or tried, and not in hand: past due, written off, or refunded. Never part of expected. */
+export const notCollectedCents = (f: Omit<Outcome, "collectedCents">): number => f.failedCents + f.writtenOffCents + f.refundedCents;
+
+/** Not charged yet: renewals still to be billed, and invoices raised and waiting. Expected is collected plus this. */
+export const toComeCents = (f: Pick<MonthFigures, "toBillCents" | "owedCents" | "failedCents">): number => f.toBillCents + (f.owedCents - f.failedCents);
+
+/** Of the renewals that have been charged or tried, the share collected, 0–100. Null when none has been. */
+export const collectionRate = (f: Outcome): number | null => {
+  const tried = f.collectedCents + notCollectedCents(f);
+  return tried > 0 ? (f.collectedCents / tried) * 100 : null;
+};

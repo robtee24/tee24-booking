@@ -31,8 +31,8 @@ describe("recurringThisMonth", () => {
   it("adds the locations up", () => {
     expect(recurringThisMonth([louisville, clarksville])).toEqual({
       due: 9,
-      expectedCents: 70000,
-      dueSoFarCents: 54000,
+      // 16,000 in hand and 26,000 not charged yet. The 16,000 past due, 6,000 written off and 6,000 refunded are not expected.
+      expectedCents: 42000,
       collectedCents: 16000,
       failed: 2,
       failedCents: 16000,
@@ -42,9 +42,10 @@ describe("recurringThisMonth", () => {
     });
   });
 
-  it("accounts for every expected cent", () => {
+  it("expects only what is in hand and what is still to be charged, never a past due renewal", () => {
     const t = recurringThisMonth([louisville, clarksville]);
-    expect(t.collectedCents + t.failedCents + t.toComeCents + t.writtenOffCents + t.refundedCents).toBe(t.expectedCents);
+    expect(t.expectedCents).toBe(t.collectedCents + t.toComeCents);
+    expect(t.expectedCents + t.failedCents + t.writtenOffCents + t.refundedCents).toBe(louisville.month.dueCents + clarksville.month.dueCents);
   });
 
   it("is all zero with nothing to add", () => {
