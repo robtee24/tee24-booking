@@ -207,7 +207,13 @@ export async function sendSystemMessage(
   kind: MemberEventKind,
   memberId: string,
   vars: Record<string, unknown> = {},
-  opts?: { actorAdminId?: string | null; /** See MemberEventPayload.emailBlocks. */ emailBlocks?: Record<string, string> },
+  opts?: {
+    actorAdminId?: string | null;
+    /** See MemberEventPayload.emailBlocks. */
+    emailBlocks?: Record<string, string>;
+    /** Someone pressed "send again": goes out even if the same message has just been sent. */
+    resend?: boolean;
+  },
 ): Promise<SendSystemMessageResult> {
   const result: SendSystemMessageResult = {};
   if (NON_MEMBER_FACING_EVENTS.includes(kind)) return result;
@@ -242,6 +248,7 @@ export async function sendSystemMessage(
       templateId: emailTpl?.id ?? null,
       actorAdminId: opts?.actorAdminId ?? null,
       timeZone: member.location?.timezone,
+      resend: opts?.resend,
     });
   }
 
@@ -260,12 +267,24 @@ export async function sendSystemMessage(
       templateId: smsTpl?.id ?? null,
       actorAdminId: opts?.actorAdminId ?? null,
       timeZone: member.location?.timezone,
+      resend: opts?.resend,
     });
   }
   return result;
 }
 
-async function logAndDeliver(input: {
+/**
+ * One notification is one message. If the same wording has already gone to the
+ * same person within this long, the second copy is not sent.
+ *
+ * The things that announce an event (a payment, a door change, a status change)
+ * can each be reached more than once by a single action, or by a person pressing
+ * a button twice. Each of those is fixed where it happens; this is the last line,
+ * so that a repeat we have not found yet still reaches the member once.
+ */
+export const REPEAT_WINDOW_MS = 10 * 60_000;
+
+type OutgoingMessage = {
   channel: "EMAIL" | "SMS";
   memberId: string | null;
   organizationId: string | null;
@@ -275,22 +294,59 @@ async function logAndDeliver(input: {
   templateId: string | null;
   actorAdminId: string | null;
   timeZone?: string | null;
-}) {
-  const prisma = getPrisma();
-  const msg = await prisma.message.create({
-    data: {
-      memberId: input.memberId,
-      channel: input.channel,
-      direction: "OUTBOUND",
-      status: "QUEUED",
-      category: "SYSTEM",
-      subject: input.subject,
-      body: input.body,
-      toAddress: input.to || null,
-      templateId: input.templateId,
-      sentByAdminId: input.actorAdminId,
-    },
+  resend?: boolean;
+};
+
+/**
+ * Write the message to the log, unless it is a repeat. Returns null for a repeat.
+ *
+ * Two copies of a notification are usually written within milliseconds of each
+ * other, so "has this been sent?" and "record that I am sending it" have to be
+ * one step: the database lock makes a member's messages take turns here.
+ */
+async function recordUnlessRepeat(input: OutgoingMessage): Promise<{ id: string } | null> {
+  const data = {
+    memberId: input.memberId,
+    channel: input.channel,
+    direction: "OUTBOUND",
+    status: "QUEUED",
+    category: "SYSTEM",
+    subject: input.subject,
+    body: input.body,
+    toAddress: input.to || null,
+    templateId: input.templateId,
+    sentByAdminId: input.actorAdminId,
+  };
+  const memberId = input.memberId;
+  if (!memberId || input.resend) return getPrisma().message.create({ data, select: { id: true } });
+  return getPrisma().$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`system-message:${memberId}`}))`;
+    const sent = await tx.message.findFirst({
+      where: {
+        memberId,
+        direction: "OUTBOUND",
+        category: "SYSTEM",
+        // A text may have gone out as an app notification instead (deliverMemberMessage).
+        channel: input.channel === "EMAIL" ? "EMAIL" : { in: ["SMS", "PUSH"] },
+        subject: input.subject,
+        body: input.body,
+        status: { not: "FAILED" }, // one that never left can be tried again
+        createdAt: { gte: new Date(Date.now() - REPEAT_WINDOW_MS) },
+      },
+      select: { id: true },
+    });
+    if (sent) return null;
+    return tx.message.create({ data, select: { id: true } });
   });
+}
+
+async function logAndDeliver(input: OutgoingMessage) {
+  const prisma = getPrisma();
+  const msg = await recordUnlessRepeat(input);
+  if (!msg) {
+    console.log("[system-messages] same message sent moments ago, not sent again", { memberId: input.memberId, channel: input.channel, templateId: input.templateId });
+    return { ok: false, skipped: "repeat", error: "The same message was sent to this person moments ago" };
+  }
   let channel: string = input.channel;
   let toAddress: string | null = input.to || null;
   let res: DeliverResult;

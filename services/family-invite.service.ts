@@ -108,7 +108,7 @@ export async function getFamilyInviteOptions(holderId: string): Promise<FamilyIn
 type TextResult = { sent: boolean; error: string | null };
 
 async function sendSetupText(memberId: string, vars: { holderName: string; planName: string }, actorId?: string | null): Promise<TextResult> {
-  const res = await sendSystemMessage("family.setup-invite", memberId, { ...vars, setupUrl: memberUrl(SETUP_PATH) }, { actorAdminId: actorId ?? null });
+  const res = await sendSystemMessage("family.setup-invite", memberId, { ...vars, setupUrl: memberUrl(SETUP_PATH) }, { actorAdminId: actorId ?? null, resend: true });
   if (!res.sms) return { sent: false, error: "The family setup text is switched off under Messages → System messages." };
   return { sent: res.sms.ok, error: res.sms.ok ? null : res.sms.error ?? "The text could not be sent" };
 }

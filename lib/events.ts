@@ -59,6 +59,12 @@ export type MemberEventPayload = {
    * (e.g. the {receipt} of a welcome email). Never anything a person typed.
    */
   emailBlocks?: Record<string, string>;
+  /**
+   * Someone pressed "send again" (an access link, an invite): the message goes
+   * out even though the same wording was sent moments ago. Everything else is
+   * sent once (services/system-messages.service.ts).
+   */
+  resend?: boolean;
   /** Related entity ids for deep links / idempotency */
   refs?: { invoiceId?: string; subscriptionId?: string; chargeId?: string; assignmentId?: string; visitId?: string; saleId?: string };
   /** Who caused it (admin id) when applicable */

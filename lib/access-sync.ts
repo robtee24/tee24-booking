@@ -81,7 +81,25 @@ export type DesiredState = {
  * tells the new member the app is their door key.
  */
 export function applyAccessState(memberId: string, desiredInput: DesiredState, opts?: { announce?: boolean }): Promise<{ enabled: boolean; reason: string }> {
-  return keepAlive(applyAccessStateNow(memberId, desiredInput, opts));
+  return keepAlive(oneAtATime(memberId, () => applyAccessStateNow(memberId, desiredInput, opts)));
+}
+
+// One action often asks for the same member's door to be synced several times at
+// once: adding a membership and charging it does so from the payment, from the
+// status change and from the membership itself. Run side by side, each one saw
+// the door still off and each one told the member it had just been turned on.
+// They now take turns, in the order they were asked for, so the first one makes
+// the change and the rest find it already made.
+const inTurn = new Map<string, Promise<unknown>>();
+function oneAtATime<T>(memberId: string, run: () => Promise<T>): Promise<T> {
+  const before = inTurn.get(memberId) ?? Promise.resolve();
+  const mine = before.then(run, run);
+  inTurn.set(memberId, mine);
+  const done = () => {
+    if (inTurn.get(memberId) === mine) inTurn.delete(memberId);
+  };
+  mine.then(done, done);
+  return mine;
 }
 
 async function applyAccessStateNow(memberId: string, desiredInput: DesiredState, opts?: { announce?: boolean }): Promise<{ enabled: boolean; reason: string }> {
@@ -153,7 +171,8 @@ async function applyAccessStateNow(memberId: string, desiredInput: DesiredState,
         data: { memberId: member.id, error: err.message },
       });
       // Mark local state but don't update Kisi
-      return persistMirror(member.id, false, desired.reason, "Kisi sync failed");
+      const failed = await persistMirror(member.id, false, desired.reason, "Kisi sync failed");
+      return { enabled: failed.enabled, reason: failed.reason };
     }
   }
 
@@ -218,8 +237,9 @@ async function applyAccessStateNow(memberId: string, desiredInput: DesiredState,
   // 3. Persist mirror + audit + admin notification
   const result = await persistMirror(member.id, desired.enabled, desired.reason);
 
-  // Member-facing message only when access actually flipped (not on nightly re-asserts).
-  if (wasEnabled !== desired.enabled && opts?.announce !== false) {
+  // Member-facing message only when this call is the one that flipped access: not on
+  // nightly re-asserts, and not when another request got there first (see persistMirror).
+  if (result.flipped && opts?.announce !== false) {
     const { emitMemberEvent } = await import("@/lib/events");
     void emitMemberEvent(desired.enabled ? "access.enabled" : "access.disabled", {
       memberId: member.id,
@@ -252,7 +272,7 @@ async function applyAccessStateNow(memberId: string, desiredInput: DesiredState,
     data: { memberId: member.id, reason: desired.reason },
   });
 
-  return result;
+  return { enabled: result.enabled, reason: result.reason };
 }
 
 /** Every Kisi group id any plan grants (union of MembershipPlan.kisiDoorGroups) — the set we manage. */
@@ -266,15 +286,13 @@ export async function managedKisiGroupIds(): Promise<number[]> {
 async function persistMirror(memberId: string, enabled: boolean, reason: AccessReason, suffix?: string) {
   const prisma = getPrisma();
   const reasonText = humanizeReason(reason) + (suffix ? ` (${suffix})` : "");
-  await prisma.member.update({
-    where: { id: memberId },
-    data: {
-      kisiAccessEnabled: enabled,
-      kisiAccessReason: reasonText,
-      kisiAccessUpdatedAt: new Date(),
-    },
-  });
-  return { enabled, reason: reasonText };
+  const data = { kisiAccessEnabled: enabled, kisiAccessReason: reasonText, kisiAccessUpdatedAt: new Date() };
+  // `flipped`: this write is the one that turned access on or off. The database decides,
+  // so of two requests changing the same member at the same moment (a payment webhook
+  // and a staff action, say) exactly one is told it made the change.
+  const flipped = (await prisma.member.updateMany({ where: { id: memberId, kisiAccessEnabled: !enabled }, data })).count > 0;
+  if (!flipped) await prisma.member.update({ where: { id: memberId }, data });
+  return { enabled, reason: reasonText, flipped };
 }
 
 function humanizeReason(reason: AccessReason): string {

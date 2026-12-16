@@ -18,7 +18,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     const channel = body.channel === "SMS" ? "SMS" : "EMAIL";
     await sendAccessLink(id, req, { channel });
     void audit({ organizationId: g.member.organizationId, actorId: g.admin.id, actorRole: g.admin.role, action: "message.send", entityType: "Member", entityId: id, metadata: { kind: "access-link", channel } });
-    void emitMemberEvent("member.welcome", { memberId: id, locationId: g.member.locationId, organizationId: g.member.organizationId, actorAdminId: g.admin.id, vars: { channel } });
+    void emitMemberEvent("member.welcome", { memberId: id, locationId: g.member.locationId, organizationId: g.member.organizationId, actorAdminId: g.admin.id, vars: { channel }, resend: true });
     return NextResponse.json({ ok: true, channel });
   } catch (e) {
     return apiError(e);
