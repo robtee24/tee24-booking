@@ -158,13 +158,14 @@ export function payoutBreakdown(s: PayoutSettings & { weeklyFeeCents: number; mi
       {
         label: "League Championship pot",
         value: `Everything else${restPct > 0 ? `: the other ${restPct}%` : ""}`,
-        detail: "Plus anything above the weekly limits, any share with no paying winner, and forfeited winnings. All of it is paid out at the League Championship.",
+        detail: "Plus anything above the weekly limits, any share with no paying winner, and forfeited winnings. All of it is paid out at the League Championship, to players who bought in during the season.",
       },
     ],
     example: `Example: 12 players buy in at ${fee} = ${usd(pot)}. 1st place shares ${usd(first)} (${usd(Math.floor(first / 4))} each), 2nd place shares ${usd(second)} (${usd(Math.floor(second / 4))} each), and ${usd(pot - first - second)} goes to the championship pot.`,
     notes: [
       `Only players who paid the ${fee} buy-in that week can win money, and winners are decided among those players only: the best paying player takes 1st even if someone playing for free scored lower.`,
       "Playing for free costs nothing. You still earn points, a handicap and a place on the leaderboard, but you can't win money that week.",
+      "Free players can qualify for the League Championship on points, but the championship pot is paid only to players who bought in at least once during the season.",
       "A tie splits that share.",
     ],
   };

@@ -28,54 +28,9 @@ function nextMonday() {
   return d.toISOString().slice(0, 10);
 }
 
+/** Shown only before the first league exists; once there is one, the League tab opens straight into it. */
 export function LeagueListClient({ leagues, locations, subscribers }: { leagues: LeagueListRow[]; locations: Loc[]; subscribers: SubscriberRow[] }) {
-  const router = useRouter();
-  const { toast } = useToast();
   const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [form, setForm] = useState({
-    locationId: locations[0]?.id ?? "",
-    name: "Winter League",
-    description: "",
-    firstWeekStart: nextMonday(),
-    weekCount: "12",
-    withChampionshipWeek: false,
-    championshipAt: "2027-03-06",
-    weeklyFee: "10",
-    courses: "",
-  });
-
-  async function create() {
-    setBusy(true);
-    try {
-      const res = await fetch("/api/admin/league", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          action: "create",
-          locationId: form.locationId,
-          name: form.name,
-          description: form.description || null,
-          firstWeekStart: new Date(`${form.firstWeekStart}T12:00:00`).toISOString(),
-          weekCount: Number(form.weekCount),
-          withChampionshipWeek: form.withChampionshipWeek,
-          championshipAt: form.championshipAt ? new Date(`${form.championshipAt}T12:00:00`).toISOString() : null,
-          weeklyFeeCents: Math.round(Number(form.weeklyFee) * 100),
-          courses: form.courses.split("\n").map((s) => s.trim()),
-        }),
-      });
-      const j = await res.json();
-      if (!res.ok || !j.ok) throw new Error(j.error || "Could not create league");
-      toast({ tone: "success", title: "League created" });
-      setOpen(false);
-      router.push(adminRoutes.leagueDetail(j.league.id));
-    } catch (e) {
-      toast({ tone: "error", title: e instanceof Error ? e.message : "Could not create league" });
-    } finally {
-      setBusy(false);
-    }
-  }
-
   return (
     <>
       <div className="flex justify-end">
@@ -114,8 +69,102 @@ export function LeagueListClient({ leagues, locations, subscribers }: { leagues:
           ))}
         </div>
       )}
+      <div className="mt-6"><SignupsCard subscribers={subscribers} /></div>
+      <NewLeagueModal open={open} onClose={() => setOpen(false)} locations={locations} />
+    </>
+  );
+}
 
-      <Card className="mt-6">
+export function NewLeagueModal({ open, onClose, locations }: { open: boolean; onClose: () => void; locations: Loc[] }) {
+  const router = useRouter();
+  const { toast } = useToast();
+  const setOpen = (v: boolean) => { if (!v) onClose(); };
+  const [busy, setBusy] = useState(false);
+  const [form, setForm] = useState({
+    locationId: locations[0]?.id ?? "",
+    name: "Winter League",
+    description: "",
+    firstWeekStart: nextMonday(),
+    weekCount: "12",
+    withChampionshipWeek: false,
+    championshipAt: "",
+    weeklyFee: "10",
+    courses: "",
+  });
+
+  async function create() {
+    setBusy(true);
+    try {
+      const res = await fetch("/api/admin/league", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "create",
+          locationId: form.locationId,
+          name: form.name,
+          description: form.description || null,
+          firstWeekStart: new Date(`${form.firstWeekStart}T12:00:00`).toISOString(),
+          weekCount: Number(form.weekCount),
+          withChampionshipWeek: form.withChampionshipWeek,
+          championshipAt: form.championshipAt ? new Date(`${form.championshipAt}T12:00:00`).toISOString() : null,
+          weeklyFeeCents: Math.round(Number(form.weeklyFee) * 100),
+          courses: form.courses.split("\n").map((s) => s.trim()),
+        }),
+      });
+      const j = await res.json();
+      if (!res.ok || !j.ok) throw new Error(j.error || "Could not create league");
+      toast({ tone: "success", title: "League created" });
+      setOpen(false);
+      router.push(adminRoutes.leagueDetail(j.league.id));
+    } catch (e) {
+      toast({ tone: "error", title: e instanceof Error ? e.message : "Could not create league" });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={open}
+      onClose={() => setOpen(false)}
+      title="New league"
+      description="One league for every Tee24 location — members at any location play together. Weeks run Monday 12:00 AM → Sunday 11:59 PM. Weeks 1–2 are played straight; handicaps apply from week 3. Scores are submitted at the bay kiosk only."
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button variant="secondary" onClick={() => setOpen(false)}>Cancel</Button>
+          <Button onClick={create} loading={busy} disabled={!form.name || !form.locationId}>Create</Button>
+        </div>
+      }
+    >
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Input label="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+        {locations.length > 1 ? (
+          <Select label="Time zone / billing location" value={form.locationId} onChange={(e) => setForm({ ...form, locationId: e.target.value })} hint="Only sets the deadline time zone — every location plays in this league">
+            {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+          </Select>
+        ) : null}
+        <Input label="First week starts (Monday)" type="date" value={form.firstWeekStart} onChange={(e) => setForm({ ...form, firstWeekStart: e.target.value })} />
+        <Input label="Number of weeks" type="number" min={1} max={30} value={form.weekCount} onChange={(e) => setForm({ ...form, weekCount: e.target.value })} />
+        <Input label="Weekly entry ($)" type="number" min={0} step="1" value={form.weeklyFee} onChange={(e) => setForm({ ...form, weeklyFee: e.target.value })} />
+        <Input label="Championship date" type="date" value={form.championshipAt} onChange={(e) => setForm({ ...form, championshipAt: e.target.value })} hint="Top 50% by points qualify" />
+        <label className="flex items-center gap-2 text-apple-sm text-apple-text sm:col-span-2">
+          <input type="checkbox" checked={form.withChampionshipWeek} onChange={(e) => setForm({ ...form, withChampionshipWeek: e.target.checked })} />
+          Add a championship week after the last regular week
+        </label>
+        <div className="sm:col-span-2">
+          <Textarea label="Courses (one per line, in week order)" rows={4} value={form.courses} onChange={(e) => setForm({ ...form, courses: e.target.value })} hint="Leave blank to set later per week." />
+        </div>
+        <div className="sm:col-span-2">
+          <Textarea label="Description (optional)" rows={2} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+export function SignupsCard({ subscribers }: { subscribers: SubscriberRow[] }) {
+  return (
+      <Card>
         <div className="flex items-start justify-between gap-3">
           <div>
             <div className="text-apple-lg font-semibold text-apple-text">Sign-ups from league.tee24.golf</div>
@@ -156,7 +205,7 @@ export function LeagueListClient({ leagues, locations, subscribers }: { leagues:
                     <td className="py-2 pr-3 text-apple-text-secondary">{s.email ?? "—"}</td>
                     <td className="py-2 pr-3"><Badge tone={s.joined ? "success" : s.isMember ? "info" : "warn"}>{s.joined ? "In the league" : s.isMember ? "Member · not joined" : "Not a member"}</Badge></td>
                     <td className="py-2 pr-3">{s.notifyWeekly ? "On" : "Off"}</td>
-                    <td className="py-2 text-apple-text-secondary">{new Date(s.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric" })}</td>
+                    <td className="py-2 text-apple-text-secondary">{new Date(s.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/New_York" })}</td>
                   </tr>
                 ))}
               </tbody>
@@ -164,42 +213,5 @@ export function LeagueListClient({ leagues, locations, subscribers }: { leagues:
           </div>
         )}
       </Card>
-
-      <Modal
-        open={open}
-        onClose={() => setOpen(false)}
-        title="New league"
-        description="One league for every Tee24 location — members at any location play together. Weeks run Monday 12:00 AM → Sunday 11:59 PM. Weeks 1–2 are played straight; handicaps apply from week 3. Scores are submitted at the bay kiosk only."
-        footer={
-          <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setOpen(false)}>Cancel</Button>
-            <Button onClick={create} loading={busy} disabled={!form.name || !form.locationId}>Create</Button>
-          </div>
-        }
-      >
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Input label="Name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-          {locations.length > 1 ? (
-            <Select label="Time zone / billing location" value={form.locationId} onChange={(e) => setForm({ ...form, locationId: e.target.value })} hint="Only sets the deadline time zone — every location plays in this league">
-              {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-            </Select>
-          ) : null}
-          <Input label="First week starts (Monday)" type="date" value={form.firstWeekStart} onChange={(e) => setForm({ ...form, firstWeekStart: e.target.value })} />
-          <Input label="Number of weeks" type="number" min={1} max={30} value={form.weekCount} onChange={(e) => setForm({ ...form, weekCount: e.target.value })} />
-          <Input label="Weekly entry ($)" type="number" min={0} step="1" value={form.weeklyFee} onChange={(e) => setForm({ ...form, weeklyFee: e.target.value })} />
-          <Input label="Championship date" type="date" value={form.championshipAt} onChange={(e) => setForm({ ...form, championshipAt: e.target.value })} hint="Top 50% by points qualify" />
-          <label className="flex items-center gap-2 text-apple-sm text-apple-text sm:col-span-2">
-            <input type="checkbox" checked={form.withChampionshipWeek} onChange={(e) => setForm({ ...form, withChampionshipWeek: e.target.checked })} />
-            Add a championship week after the last regular week
-          </label>
-          <div className="sm:col-span-2">
-            <Textarea label="Courses (one per line, in week order)" rows={4} value={form.courses} onChange={(e) => setForm({ ...form, courses: e.target.value })} hint="Leave blank to set later per week." />
-          </div>
-          <div className="sm:col-span-2">
-            <Textarea label="Description (optional)" rows={2} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
-          </div>
-        </div>
-      </Modal>
-    </>
   );
 }

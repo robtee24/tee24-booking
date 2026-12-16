@@ -54,6 +54,7 @@ export const adminRoutes = {
   mobileApp: () => "/admin/mobile-app",
   league: () => "/admin/league",
   leagueDetail: (id: string) => `/admin/league/${enc(id)}`,
+  leaguePlayer: (id: string, playerId: string) => `/admin/league/${enc(id)}/player/${enc(playerId)}`,
   tasks: () => "/admin/tasks",
   notifications: () => "/admin/notifications",
   settings: () => "/admin/settings",

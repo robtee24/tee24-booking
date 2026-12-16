@@ -9,7 +9,7 @@ import { canAccessLocation } from "@/lib/access";
 import { getPrisma } from "@/lib/db";
 import {
   adminLeagueDetail, adminSetScore, awardChampionship, computeWeek, createLeague, forfeitWinnings, joinLeague, LeagueError, listLeagues,
-  leagueScopeForLocations, markPayoutPaid, regenerateTeams, reviewScore, updateLeague, updatePlayer, updateWeek, waiveEntry,
+  leagueScopeForLocations, markPayoutPaid, regenerateTeams, reviewScore, setEntryPlay, updateLeague, updatePlayer, updateWeek, waiveEntry,
 } from "@/services/league.service";
 
 export const runtime = "nodejs";
@@ -154,13 +154,22 @@ export async function POST(req: NextRequest) {
         const s = await getPrisma().leagueScore.findUnique({ where: { id: String(body.scoreId ?? "") }, select: { leagueId: true } });
         if (!s) throw new LeagueError("Score not found", 404, "SCORE_NOT_FOUND");
         await assertLeague(admin, s.leagueId);
-        return NextResponse.json({ ok: true, score: await reviewScore(String(body.scoreId), { status: body.status === "REJECTED" ? "REJECTED" : "ACCEPTED", rejectReason: body.rejectReason ?? null, holes: body.holes }, admin.id) });
+        const score = await reviewScore(String(body.scoreId), { status: body.status === "REJECTED" ? "REJECTED" : "ACCEPTED", rejectReason: body.rejectReason ?? null, holes: body.holes }, admin.id);
+        return NextResponse.json({ ok: true, score, paidOutChanged: score.paidOutChanged });
       }
       case "entry-waive": {
         const e = await getPrisma().leagueEntry.findUnique({ where: { id: String(body.entryId ?? "") }, select: { leagueId: true } });
         if (!e) throw new LeagueError("Entry not found", 404, "ENTRY_NOT_FOUND");
         await assertLeague(admin, e.leagueId);
         return NextResponse.json({ ok: true, entry: await waiveEntry(String(body.entryId), admin.id) });
+      }
+      case "entry-play": {
+        // Change a week's entry between "play for money" (charges the buy-in) and "play for free" (refunds it).
+        const e = await getPrisma().leagueEntry.findUnique({ where: { id: String(body.entryId ?? "") }, select: { leagueId: true } });
+        if (!e) throw new LeagueError("Entry not found", 404, "ENTRY_NOT_FOUND");
+        await assertLeague(admin, e.leagueId);
+        if (body.play !== "FREE" && body.play !== "MONEY") throw new LeagueError("play must be MONEY or FREE");
+        return NextResponse.json(await setEntryPlay(String(body.entryId), body.play, admin.id));
       }
       case "finalize-week": {
         const week = await getPrisma().leagueWeek.findUnique({ where: { id: String(body.weekId ?? "") }, select: { leagueId: true } });

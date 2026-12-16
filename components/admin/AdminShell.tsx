@@ -536,6 +536,11 @@ function buildBreadcrumbs(pathname: string, location: ShellLocation | null): Cru
     let label = labelForSegment(decodeSafe(seg));
     if (location && parts[i - 1] === "locations" && decodeSafe(seg) === location.slug) label = location.name;
 
+    // League pages are addressed by record ids, which mean nothing to a reader:
+    // the league itself is just "League", and a player page is "Player".
+    if (parts[1] === "league" && i === 2 && isLast) continue;
+    if (parts[1] === "league" && parts[i - 1] === "player") label = "Player";
+
     // Skip pure container segments that have no page of their own (e.g. ".../settings").
     const probe = acc.replace(/\/admin\/locations\/[^/]+/, "/admin/locations/__slug__");
     const linkable = KNOWN_PATHS.has(probe);

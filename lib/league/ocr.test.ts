@@ -175,3 +175,40 @@ describe("courseOnCard: the 2026-27 season's courses", () => {
     expect(courseOnCard("Torrey South", ["Torrey Pines North"])).toBe(false);
   });
 });
+
+describe("a card showing mulligans ON is accepted when the league allows them", () => {
+  const allowed = { mulligans: true, gimmeDistanceFt: 10, greenSpeed: null };
+  const verdict = (settings: string[]) => {
+    const r = parseScorecard(cardLines([{ name: "Rob G", holes: H(4, 5) }], { par: PAR, settings }));
+    return { settings: r.settings, check: checkSettings(r.settings, allowed) };
+  };
+  it.each([
+    [["Mulligans: On", "Gimmes: 10 ft"]],
+    [["Gimmes: 10 ft", "Mulligans: On"]],
+    [["Gimmes: 10 ft", "Mulligans: Yes"]],
+    [["Gimmes: 10 ft", "Mulligans: Unlimited"]],
+    [["Gimmes: 10 ft", "Mulligans: 3 per round"]],
+    [["Gimmes: 10", "Mulligans: 3"]],
+    [["Gimmes 10'", "Mulligans Enabled", "Green Speed: Normal"]],
+    [["Gimmes: 10ft Mulligans: On Greens: Normal"]],
+    [["Gimmes", "Mulligans", "10 ft", "On"]],
+    [["Mulligans: On"]],
+    [[] as string[]],
+  ])("%j", (settings) => {
+    const v = verdict(settings);
+    expect(v.check.hard).toEqual([]);
+    expect(v.check.ok).toBe(true);
+  });
+  it("mulligans shown off after the gimme line are not read as gimmes off", () => {
+    for (const word of ["Off", "No", "None"]) {
+      const v = verdict(["Gimmes: 10 ft", `Mulligans: ${word}`]);
+      expect(v.settings.gimmeFt).toBe(10);
+      expect(v.settings.mulligans).toBe(false);
+      expect(v.check.ok).toBe(true);
+    }
+  });
+  it("wrong gimmes are still rejected with mulligans on", () => {
+    expect(verdict(["Gimmes: Off", "Mulligans: On"]).check.hard).toEqual(["Gimmes must be set to 10 ft (card shows off)."]);
+    expect(verdict(["Gimmes: 6 ft", "Mulligans: On"]).check.hard).toEqual(["Gimmes must be set to 10 ft (card shows 6 ft)."]);
+  });
+});

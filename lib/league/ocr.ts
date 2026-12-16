@@ -151,17 +151,37 @@ function readSettings(lines: OcrLine[]): ParsedSettings {
     return m ? joined.slice(m.index, m.index + 60) : null;
   };
 
-  const mul = after(/mulligan[s]?/i);
+  // A setting's own text stops where the next setting starts, so "Gimmes: 10 ft"
+  // followed by "Mulligans: Off" is never read as gimmes off (and the other way round).
+  const own = (s: string, next: RegExp) => {
+    const m = next.exec(s.slice(1));
+    return m ? s.slice(0, m.index + 1) : s;
+  };
+  const MUL_WORD = /mulligan[s]?/i;
+  const GIM_WORD = /gimme[s]?|concede|auto\s*putt/i;
+  const GRN_WORD = /green\s*(speed)?|stimp/i;
+
+  const mul = after(MUL_WORD);
   if (mul) {
     raw.push(mul.trim());
-    if (/\b(off|none|no|disabled|0)\b/i.test(mul)) mulligans = false;
-    else if (/\b(on|yes|enabled|unlimited|\d+\s*(per|\/)|\b[1-9]\d*\b)/i.test(mul.replace(/mulligan[s]?/i, ""))) mulligans = true;
+    const read = (t: string): boolean | null => {
+      if (/\b(off|none|no|disabled|0)\b/i.test(t)) return false;
+      if (/\b(on|yes|enabled|unlimited|\d+\s*(per|\/)|\b[1-9]\d*\b)/i.test(t.replace(MUL_WORD, ""))) return true;
+      return null;
+    };
+    // Its own text first; the wider window only when labels and values sit in separate columns.
+    mulligans = read(own(mul, new RegExp(`${GIM_WORD.source}|${GRN_WORD.source}`, "i"))) ?? read(mul);
   }
-  const gim = after(/gimme[s]?|concede|auto\s*putt/i);
+  const gim = after(GIM_WORD);
   if (gim) {
     raw.push(gim.trim());
-    const ft = /(\d+(?:\.\d+)?)\s*(ft|feet|'|′)/i.exec(gim) ?? /(\d+)\s*(?=\b)/.exec(gim.replace(/gimme[s]?/i, ""));
-    if (/\b(off|none|no|disabled)\b/i.test(gim)) {
+    const mine = own(gim, new RegExp(`${MUL_WORD.source}|${GRN_WORD.source}`, "i"));
+    const FEET = /(\d+(?:\.\d+)?)\s*(ft|feet|'|′)/i;
+    const ft = FEET.exec(mine) ?? /(\d+)\s*(?=\b)/.exec(mine.replace(GIM_WORD, "")) ?? FEET.exec(gim);
+    const off = /\b(off|none|no|disabled)\b/i.exec(mine);
+    const feetInMine = FEET.exec(mine);
+    // "Off" counts only inside the gimme text itself, and not after a distance already given there.
+    if (off && !(feetInMine && feetInMine.index < off.index)) {
       gimmeOff = true;
       gimmeFt = 0;
     } else if (ft) {
@@ -169,7 +189,7 @@ function readSettings(lines: OcrLine[]): ParsedSettings {
       gimmeOff = false;
     }
   }
-  const grn = after(/green\s*(speed)?|stimp/i);
+  const grn = after(GRN_WORD);
   if (grn) {
     raw.push(grn.trim());
     const m = /\b(slow|medium|normal|fast|very fast|tournament|\d{1,2}(?:\.\d)?)\b/i.exec(grn.replace(/green\s*(speed)?|stimp/i, ""));

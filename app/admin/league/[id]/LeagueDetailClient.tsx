@@ -1,75 +1,128 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Badge, Button, Card, CardHeader, Input, Modal, PageHeader, Select, Textarea, formatMoney, useToast } from "@/components/ui";
 import { adminRoutes } from "@/lib/admin/routes";
-import type { adminLeagueDetail } from "@/services/league.service";
+import { NewLeagueModal, SignupsCard, type SubscriberRow } from "../LeagueListClient";
+import { LeaguesPanel } from "../_console/LeaguesPanel";
+import { PlayersPanel } from "../_console/PlayersPanel";
+import { ScoreModal, type ScoreModalState } from "../_console/ScoreModal";
+import { ScoresPanel, entryPlayConfirm } from "../_console/ScoresPanel";
+import { HoleGrid, Kpi, entryLabel, entryTone, fmt, fmtDay, forfeitWinnings, inTheMoney, playedFree, toLocalInput, useLeagueActions, type AdminEntry, type AdminWeek, type Detail, type Run, type WeekView } from "../_console/shared";
 
-type Detail = Awaited<ReturnType<typeof adminLeagueDetail>>;
-type AdminWeek = Detail["adminWeeks"][number];
-type WeekView = Detail["weeks"][number];
+const TABS = [
+  { id: "weeks", label: "Weeks" },
+  { id: "scores", label: "Scores" },
+  { id: "leagues", label: "Leagues" },
+  { id: "players", label: "Players" },
+  { id: "money", label: "Money" },
+  { id: "settings", label: "Settings" },
+  { id: "signups", label: "Sign-ups" },
+] as const;
+type Tab = (typeof TABS)[number]["id"];
+/** Old links used ?tab=standings. */
+const tabFrom = (v: string | null): Tab => (v === "standings" ? "leagues" : TABS.some((t) => t.id === v) ? (v as Tab) : "weeks");
 
-const TABS = ["weeks", "standings", "players", "settings", "money"] as const;
-type Tab = (typeof TABS)[number];
+export type ConsoleLeague = { id: string; name: string; status: string };
+type Loc = { id: string; name: string; slug: string; timezone: string };
 
-async function post(body: Record<string, unknown>) {
-  const res = await fetch("/api/admin/league", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok || j.ok === false) throw new Error(j.error || "Request failed");
-  return j;
-}
-
-/** Entry badge: PAID / WAIVED are in the money, FREE chose to play for free. */
-const entryTone = (status: string) => (status === "PAID" || status === "WAIVED" ? "success" : status === "FREE" ? "info" : status === "FAILED" ? "danger" : "warn");
-const entryLabel = (status: string) => (status === "PAID" ? "MONEY · PAID" : status === "FREE" ? "FREE · NO WINNINGS" : status);
-
-function fmt(iso: string) {
-  return new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-}
-
-export function LeagueDetailClient({ detail, initialWeekId, initialTab }: { detail: Detail; initialWeekId: string | null; initialTab: string | null }) {
+/**
+ * The League tab: one console for the whole league. Weeks (course, tee,
+ * deadline, that week's scores, entries, teams), every score of the season,
+ * the three leagues, every player, the money, the settings and the sign-ups.
+ */
+export function LeagueDetailClient({ detail, initialWeekId, initialTab, leagues, subscribers, locations }: { detail: Detail; initialWeekId: string | null; initialTab: string | null; leagues: ConsoleLeague[]; subscribers: SubscriberRow[]; locations: Loc[] }) {
   const router = useRouter();
-  const { toast } = useToast();
-  const [tab, setTab] = useState<Tab>(TABS.includes(initialTab as Tab) ? (initialTab as Tab) : "weeks");
+  const { busy, run } = useLeagueActions();
+  const [tab, setTabState] = useState<Tab>(tabFrom(initialTab));
+  const [newOpen, setNewOpen] = useState(false);
   const defaultWeek = detail.weeks.find((w) => w.id === initialWeekId) ?? detail.weeks.find((w) => w.id === detail.currentWeek) ?? detail.weeks.filter((w) => w.status !== "UPCOMING").at(-1) ?? detail.weeks[0] ?? null;
   const [weekId, setWeekId] = useState<string | null>(defaultWeek?.id ?? null);
   const week = detail.weeks.find((w) => w.id === weekId) ?? null;
   const adminWeek = detail.adminWeeks.find((w) => w.id === weekId) ?? null;
-  const [busy, setBusy] = useState<string | null>(null);
 
-  async function run(label: string, body: Record<string, unknown>, okMsg?: string) {
-    setBusy(label);
-    try {
-      await post(body);
-      toast({ tone: "success", title: okMsg ?? "Saved" });
-      router.refresh();
-    } catch (e) {
-      toast({ tone: "error", title: e instanceof Error ? e.message : "Failed" });
-    } finally {
-      setBusy(null);
-    }
+  /** Keep the tab in the address so a reload or a shared link lands in the same place. */
+  function setTab(t: Tab) {
+    setTabState(t);
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", t);
+    window.history.replaceState(null, "", url.toString());
+  }
+  function openWeek(id: string) {
+    setWeekId(id);
+    setTab("weeks");
   }
 
   const l = detail.league;
+  const cur = detail.weeks.find((w) => w.id === detail.currentWeek) ?? null;
+  const curAdmin = cur ? detail.adminWeeks.find((w) => w.id === cur.id) ?? null : null;
+  const curMoney = curAdmin?.entries.filter((e) => inTheMoney(e.status, e.isMinor)).length ?? 0;
+  const curFree = curAdmin?.entries.filter((e) => playedFree(e.status, e.isMinor)).length ?? 0;
+  const activePlayers = detail.players.filter((p) => p.active).length;
+  const owedCents = detail.payouts.filter((x) => !x.forfeitedAt && !x.paidAt && x.kind !== "ADJUSTMENT").reduce((a, x) => a + x.amountCents, 0);
+  const allScores = detail.adminWeeks.reduce((a, w) => a + w.scores.filter((s) => s.status !== "REJECTED").length, 0);
+
+  // Things that need a person: shown under the numbers, each one a link to where it is fixed.
+  const noTee = detail.weeks.filter((w) => w.status !== "FINAL" && !w.isChampionship && !w.teeName?.trim());
+  const failed = detail.adminWeeks.flatMap((w) => w.entries.filter((e) => e.status === "FAILED").map((e) => ({ ...e, weekId: w.id, weekNumber: w.weekNumber })));
+  const overdue = detail.weeks.filter((w) => w.status === "CLOSED");
+  const attention: { key: string; text: string; go: () => void }[] = [
+    ...noTee.slice(0, 1).map((w) => ({ key: "tee", text: `${noTee.length === 1 ? `Week ${w.weekNumber} has` : `Weeks ${noTee.map((x) => x.weekNumber).join(", ")} have`} no tee yet, so ${noTee.length === 1 ? "it" : "they"} can't be played ahead`, go: () => openWeek(w.id) })),
+    ...failed.slice(0, 1).map(() => ({ key: "failed", text: `${failed.length} buy-in${failed.length === 1 ? "" : "s"} could not be charged (${failed.slice(0, 3).map((x) => `${x.name}, week ${x.weekNumber}`).join("; ")}${failed.length > 3 ? "…" : ""})`, go: () => setTab("scores") })),
+    ...overdue.slice(0, 1).map((w) => ({ key: "overdue", text: `Week ${w.weekNumber} is past its deadline and has not been finalized yet (it finalizes by itself within 15 minutes)`, go: () => openWeek(w.id) })),
+    ...(owedCents > 0 ? [{ key: "owed", text: `${formatMoney(owedCents)} in winnings has not been paid out yet`, go: () => setTab("money") }] : []),
+  ];
+
   return (
     <div className="space-y-6">
       <PageHeader
         title={l.name}
-        description={`${l.location.name} · ${detail.standings.length} players · championship pot ${formatMoney(l.championshipPotCents)}`}
+        description="One league for all Tee24 locations. Members join from the app or a bay kiosk and submit scores at the bay."
         meta={
           <>
-            <Badge tone={l.status === "COMPLETE" ? "muted" : "success"}>{l.status}</Badge>
+            <Badge tone={l.status === "COMPLETE" ? "muted" : l.status === "DRAFT" ? "warn" : "success"}>{l.status}</Badge>
             <Link href={`/league/${l.id}`} target="_blank" className="text-apple-xs text-apple-blue hover:underline">Public page ↗</Link>
-            <Link href={adminRoutes.league()} className="text-apple-xs text-apple-text-secondary hover:underline">All leagues</Link>
+            <a href="https://league.tee24.golf" target="_blank" rel="noreferrer" className="text-apple-xs text-apple-blue hover:underline">league.tee24.golf ↗</a>
+          </>
+        }
+        actions={
+          <>
+            {leagues.length > 1 ? (
+              <select aria-label="League" className="rounded-apple-sm border border-apple-border bg-white px-3 py-2 text-apple-sm" value={l.id} onChange={(e) => router.push(adminRoutes.leagueDetail(e.target.value))}>
+                {leagues.map((x) => <option key={x.id} value={x.id}>{x.name} · {x.status.toLowerCase()}</option>)}
+              </select>
+            ) : null}
+            <Button variant="secondary" onClick={() => setNewOpen(true)} disabled={!locations.length}>New league</Button>
           </>
         }
       />
+
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        <Kpi label="Players" value={activePlayers} sub={detail.players.length > activePlayers ? `${detail.players.length - activePlayers} deactivated` : `${detail.players.filter((p) => p.stats.rounds > 0).length} have played`} />
+        <Kpi label="This week" value={cur ? `Week ${cur.weekNumber}` : "—"} sub={cur ? `${cur.courseName ?? "Course TBA"}${cur.teeLabel ? ` · ${cur.teeLabel}` : ""}` : "No week is open"} />
+        <Kpi label="Scores this week" value={cur ? cur.submittedCount : "—"} sub={cur ? `${curMoney} for money · ${curFree} for free` : undefined} />
+        <Kpi label="Week pot" value={cur ? formatMoney(cur.potCents) : "—"} sub={cur ? `closes ${cur.deadlineLabel}` : undefined} />
+        <Kpi label="Championship pot" value={formatMoney(l.championshipPotCents)} tone="green" sub={l.championshipAt ? fmtDay(l.championshipAt, l.location.timezone, true) : "date not set"} />
+        <Kpi label="Scores this season" value={allScores} sub={owedCents > 0 ? `${formatMoney(owedCents)} winnings to pay out` : `${detail.weeks.filter((w) => w.status === "FINAL").length} of ${detail.weeks.length} weeks closed`} />
+      </div>
+      {attention.length ? (
+        <div className="rounded-apple-sm border border-apple-orange/30 bg-apple-orange/5 px-4 py-3 text-apple-sm">
+          <div className="text-apple-xs font-semibold uppercase tracking-wide text-apple-orange">Needs attention</div>
+          <ul className="mt-1 space-y-1">
+            {attention.map((a) => (
+              <li key={a.key}><button type="button" className="text-left text-apple-text hover:underline" onClick={a.go}>{a.text} →</button></li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
       <nav className="flex flex-wrap gap-1 border-b border-apple-divider">
         {TABS.map((t) => (
-          <button key={t} onClick={() => setTab(t)} className={`px-3 py-2.5 text-apple-sm font-medium capitalize ${tab === t ? "border-b-2 border-apple-blue text-apple-text" : "text-apple-text-secondary hover:text-apple-text"}`}>
-            {t}
+          <button key={t.id} onClick={() => setTab(t.id)} className={`px-3 py-2.5 text-apple-sm font-medium ${tab === t.id ? "border-b-2 border-apple-blue text-apple-text" : "text-apple-text-secondary hover:text-apple-text"}`}>
+            {t.label}
+            {t.id === "scores" ? <span className="ml-1 text-apple-xs text-apple-text-tertiary">{allScores}</span> : t.id === "players" ? <span className="ml-1 text-apple-xs text-apple-text-tertiary">{activePlayers}</span> : t.id === "signups" ? <span className="ml-1 text-apple-xs text-apple-text-tertiary">{subscribers.length}</span> : null}
           </button>
         ))}
       </nav>
@@ -88,34 +141,40 @@ export function LeagueDetailClient({ detail, initialWeekId, initialTab }: { deta
         </div>
       ) : null}
 
-      {tab === "standings" ? <StandingsPanel detail={detail} /> : null}
+      {tab === "scores" ? <ScoresPanel detail={detail} busy={busy} run={run} /> : null}
+      {tab === "leagues" ? <LeaguesPanel detail={detail} /> : null}
       {tab === "players" ? <PlayersPanel detail={detail} busy={busy} run={run} /> : null}
       {tab === "settings" ? <SettingsPanel detail={detail} busy={busy} run={run} /> : null}
       {tab === "money" ? <MoneyPanel detail={detail} busy={busy} run={run} /> : null}
+      {tab === "signups" ? <SignupsCard subscribers={subscribers} /> : null}
+
+      <NewLeagueModal open={newOpen} onClose={() => setNewOpen(false)} locations={locations} />
     </div>
   );
 }
 
 /* ───────────────────────── Weeks ───────────────────────── */
 
-function WeekPanel({ detail, week, adminWeek, busy, run }: { detail: Detail; week: WeekView; adminWeek: AdminWeek; busy: string | null; run: (l: string, b: Record<string, unknown>, ok?: string) => Promise<void> }) {
+function WeekPanel({ detail, week, adminWeek, busy, run }: { detail: Detail; week: WeekView; adminWeek: AdminWeek; busy: string | null; run: Run }) {
   const [course, setCourse] = useState(week.courseName ?? "");
   const [designer, setDesigner] = useState(week.courseDesigner ?? "");
   const [tee, setTee] = useState(week.teeName ?? "");
   const [yards, setYards] = useState(week.teeYards ? String(week.teeYards) : "");
   const [deadline, setDeadline] = useState(toLocalInput(week.deadlineAt));
-  const [scoreModal, setScoreModal] = useState<{ playerId: string; holes: string[]; scoreId?: string; play: "MONEY" | "FREE" } | null>(null);
+  const [scoreModal, setScoreModal] = useState<ScoreModalState | null>(null);
   const [imageId, setImageId] = useState<string | null>(null);
-  const playerName = (id: string) => detail.players.find((p) => p.id === id)?.name ?? "?";
   const scoredIds = new Set(adminWeek.scores.map((s) => s.playerId));
   const unscored = detail.players.filter((p) => p.active && !scoredIds.has(p.id));
+  const taken = new Set(detail.adminWeeks.flatMap((w) => w.scores.map((s) => `${w.id}|${s.playerId}`)));
+  const playerLink = (playerId: string, name: string) => <Link href={adminRoutes.leaguePlayer(detail.league.id, playerId)} className="hover:underline">{name}</Link>;
 
-  async function saveScore() {
-    if (!scoreModal) return;
-    const holes = scoreModal.holes.map((h) => Number(h));
-    if (scoreModal.scoreId) await run("score", { action: "review-score", scoreId: scoreModal.scoreId, status: "ACCEPTED", holes }, "Score updated");
-    else await run("score", { action: "set-score", leagueId: detail.league.id, weekId: week.id, playerId: scoreModal.playerId, holes, play: scoreModal.play }, scoreModal.play === "FREE" ? "Score entered · playing for free" : "Score entered");
-    setScoreModal(null);
+  async function changePlay(e: AdminEntry, to: "MONEY" | "FREE") {
+    if (!confirm(entryPlayConfirm(e.name, week.weekNumber, e, to, detail.league.weeklyFeeCents, week.status === "FINAL"))) return;
+    await run(`play-${e.id}`, { action: "entry-play", entryId: e.id, play: to }, (j) => {
+      const refunded = Number(j.refundedCents) || 0;
+      const charged = Number(j.chargedCents) || 0;
+      return to === "FREE" ? `${e.name} now plays for free${refunded ? ` · ${formatMoney(refunded)} refunded` : ""}` : `${e.name} now plays for money${charged ? ` · ${formatMoney(charged)} charged` : ""}`;
+    });
   }
 
   return (
@@ -159,7 +218,7 @@ function WeekPanel({ detail, week, adminWeek, busy, run }: { detail: Detail; wee
 
       <div className="space-y-4 lg:col-span-2">
         <Card>
-          <CardHeader title="Scores" subtitle={week.revealed ? "Revealed" : "Hidden from players until the deadline"} action={unscored.length ? <Button size="sm" variant="secondary" onClick={() => setScoreModal({ playerId: unscored[0]!.id, holes: Array(18).fill("4"), play: "MONEY" })}>Enter score</Button> : null} />
+          <CardHeader title="Scores" subtitle={week.revealed ? "Revealed" : "Hidden from players until the deadline"} action={unscored.length && week.status !== "FINAL" ? <Button size="sm" variant="secondary" onClick={() => setScoreModal({ mode: "enter", weekId: week.id, playerId: null })}>Enter score</Button> : null} />
           <div className="mt-3 divide-y divide-apple-divider">
             {adminWeek.scores.length === 0 ? <div className="py-3 text-apple-sm text-apple-text-secondary">No scores yet.</div> : null}
             {adminWeek.scores.map((s) => {
@@ -169,26 +228,24 @@ function WeekPanel({ detail, week, adminWeek, busy, run }: { detail: Detail; wee
                 <div key={s.id} className="py-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <div className="min-w-0 flex-1">
-                      <div className="font-medium text-apple-text">{s.name} <span className="ml-1 text-apple-xs text-apple-text-tertiary">{s.source.toLowerCase()} · {fmt(s.submittedAt)}</span></div>
+                      <div className="font-medium text-apple-text">{playerLink(s.playerId, s.name)} <span className="ml-1 text-apple-xs font-normal text-apple-text-tertiary">{s.source.toLowerCase()} · {fmt(s.submittedAt, detail.league.location.timezone)}</span></div>
                       <div className="text-apple-xs text-apple-text-secondary">
                         {s.front9} + {s.back9} = <b>{s.gross}</b>{s.handicap != null ? ` · hcp ${s.handicap} · net ${s.net}` : ""}
-                        {entry ? <> · <Badge size="sm" tone={entryTone(entry.status)}>{entryLabel(entry.status)}</Badge></> : null}
+                        {entry ? <> · <Badge size="sm" tone={entryTone(entry.status, entry.isMinor)}>{entryLabel(entry.status, entry.isMinor)}</Badge></> : null}
                       </div>
                       {chk?.soft?.length ? <div className="mt-1 text-apple-xs text-apple-orange">{chk.soft.join(" ")}</div> : null}
                       {s.rejectReason ? <div className="mt-1 text-apple-xs text-apple-red">{s.rejectReason}</div> : null}
                     </div>
                     <Badge tone={s.status === "ACCEPTED" ? "success" : s.status === "REJECTED" ? "danger" : "info"}>{s.status}</Badge>
                     {s.imageId ? <Button size="sm" variant="ghost" onClick={() => setImageId(s.imageId)}>Image</Button> : null}
-                    <Button size="sm" variant="ghost" onClick={() => setScoreModal({ playerId: s.playerId, holes: s.holes.map(String), scoreId: s.id, play: "MONEY" })}>Edit</Button>
+                    <Button size="sm" variant="ghost" onClick={() => setScoreModal({ mode: "edit", scoreId: s.id, playerName: s.name, weekNumber: week.weekNumber, holes: s.holes, par: s.par, final: week.status === "FINAL" })}>Edit</Button>
                     {s.status !== "REJECTED" ? (
                       <Button size="sm" variant="danger" loading={busy === `rej-${s.id}`} onClick={() => { const r = prompt("Reason for rejecting this score?"); if (r != null) void run(`rej-${s.id}`, { action: "review-score", scoreId: s.id, status: "REJECTED", rejectReason: r }, "Score rejected"); }}>Reject</Button>
                     ) : (
                       <Button size="sm" variant="secondary" loading={busy === `acc-${s.id}`} onClick={() => run(`acc-${s.id}`, { action: "review-score", scoreId: s.id, status: "ACCEPTED" }, "Score accepted")}>Accept</Button>
                     )}
                   </div>
-                  <div className="mt-2 grid grid-cols-9 gap-0.5 text-center text-[11px] tabular-nums sm:grid-cols-18">
-                    {s.holes.map((h, i) => <div key={i} className="rounded bg-apple-fill-secondary py-0.5 text-apple-text-secondary"><span className="block text-[9px] text-apple-text-tertiary">{i + 1}</span>{h}</div>)}
-                  </div>
+                  <div className="mt-2"><HoleGrid holes={s.holes} par={s.par} /></div>
                 </div>
               );
             })}
@@ -202,11 +259,17 @@ function WeekPanel({ detail, week, adminWeek, busy, run }: { detail: Detail; wee
             {adminWeek.entries.map((e) => (
               <div key={e.id} className="flex flex-wrap items-center gap-2 py-2 text-apple-sm">
                 <div className="min-w-0 flex-1">
-                  <span className="font-medium">{e.name}</span> <span className="text-apple-text-secondary">· {formatMoney(e.feeCents)} · {e.source.toLowerCase()}</span>
+                  <span className="font-medium">{playerLink(e.playerId, e.name)}</span> <span className="text-apple-text-secondary">· {formatMoney(e.feeCents)} · {e.source.toLowerCase()}</span>
                   {e.failureReason ? <div className="text-apple-xs text-apple-red">{e.failureReason}</div> : null}
                 </div>
-                <Badge tone={entryTone(e.status)}>{entryLabel(e.status)}</Badge>
+                <Badge tone={entryTone(e.status, e.isMinor)}>{entryLabel(e.status, e.isMinor)}</Badge>
                 {e.invoiceId ? <Link href={adminRoutes.loc.billing.invoiceDetail(detail.league.location.slug, e.invoiceId)} className="text-apple-xs text-apple-blue hover:underline">Invoice</Link> : null}
+                {e.isMinor ? null : e.status === "PAID" || e.status === "WAIVED" ? (
+                  <Button size="sm" variant="ghost" loading={busy === `play-${e.id}`} onClick={() => changePlay(e, "FREE")}>{e.status === "PAID" && e.feeCents > 0 ? `To free · refund ${formatMoney(e.feeCents)}` : "To free"}</Button>
+                ) : e.status === "FREE" || e.status === "FAILED" ? (
+                  <Button size="sm" variant="ghost" loading={busy === `play-${e.id}`} onClick={() => changePlay(e, "MONEY")}>To money · charge {formatMoney(detail.league.weeklyFeeCents)}</Button>
+                ) : null}
+                {e.status === "FAILED" && !e.isMinor ? <Button size="sm" variant="ghost" loading={busy === `play-${e.id}`} onClick={() => changePlay(e, "FREE")}>To free</Button> : null}
                 {e.status === "FAILED" || e.status === "PENDING" ? (
                   <Button size="sm" variant="ghost" loading={busy === `waive-${e.id}`} onClick={() => run(`waive-${e.id}`, { action: "entry-waive", entryId: e.id }, "Entry waived")}>Waive</Button>
                 ) : null}
@@ -224,7 +287,7 @@ function WeekPanel({ detail, week, adminWeek, busy, run }: { detail: Detail; wee
                   <span className="text-apple-xs font-semibold text-apple-text-tertiary">TEAM {t.teamNumber} {t.opponentTeamNumber ? `vs ${t.opponentTeamNumber}` : "· bye"}</span>
                   {week.revealed ? <span className={`text-apple-xs font-semibold ${t.won ? "text-apple-green" : t.won === false ? "text-apple-red" : "text-apple-text-tertiary"}`}>{t.outcome === "BYE" ? "Bye" : t.outcome === "NOT_PLAYED" ? "—" : `${t.holesFor}–${t.holesAgainst} ${t.won ? "W" : t.won === false ? "L" : t.outcome === "TIE" ? "T" : ""}`}</span> : null}
                 </div>
-                <div className="mt-1 font-medium">{t.players.map((p) => p.name).join(" & ")}</div>
+                <div className="mt-1 font-medium">{t.players.map((p, i) => <span key={p.playerId}>{i ? " & " : ""}{playerLink(p.playerId, p.name)}</span>)}</div>
               </div>
             ))}
           </div>
@@ -236,7 +299,7 @@ function WeekPanel({ detail, week, adminWeek, busy, run }: { detail: Detail; wee
             <div className="mt-3 divide-y divide-apple-divider text-apple-sm">
               {week.payouts.map((p, i) => (
                 <div key={i} className="flex items-center justify-between py-2">
-                  <span>{p.name} <span className="text-apple-text-tertiary">· {p.kind}</span></span>
+                  <span>{playerLink(p.playerId, p.name)} <span className="text-apple-text-tertiary">· {p.kind}</span></span>
                   <span className="font-semibold text-apple-green">{formatMoney(p.amountCents)}</span>
                 </div>
               ))}
@@ -245,169 +308,20 @@ function WeekPanel({ detail, week, adminWeek, busy, run }: { detail: Detail; wee
         ) : null}
       </div>
 
-      <Modal
-        open={!!scoreModal}
+      <ScoreModal
+        state={scoreModal}
         onClose={() => setScoreModal(null)}
-        title={scoreModal?.scoreId ? `Edit score · ${playerName(scoreModal.playerId)}` : "Enter score"}
-        footer={<div className="flex justify-end gap-2"><Button variant="secondary" onClick={() => setScoreModal(null)}>Cancel</Button><Button loading={busy === "score"} onClick={saveScore}>Save</Button></div>}
-      >
-        {scoreModal ? (
-          <div className="space-y-3">
-            {!scoreModal.scoreId ? (
-              <Select label="Player" value={scoreModal.playerId} onChange={(e) => setScoreModal({ ...scoreModal, playerId: e.target.value })}>
-                {unscored.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-              </Select>
-            ) : null}
-            <div className="grid grid-cols-9 gap-1">
-              {scoreModal.holes.map((h, i) => (
-                <label key={i} className="text-center text-[10px] text-apple-text-tertiary">
-                  {i + 1}
-                  <input className="mt-0.5 w-full rounded border border-apple-border px-1 py-1 text-center text-apple-sm" inputMode="numeric" value={h} onChange={(e) => { const holes = [...scoreModal.holes]; holes[i] = e.target.value.replace(/\D/g, "").slice(0, 2); setScoreModal({ ...scoreModal, holes }); }} />
-                </label>
-              ))}
-            </div>
-            <div className="text-apple-sm text-apple-text-secondary">Total: <b>{scoreModal.holes.reduce((s, h) => s + (Number(h) || 0), 0)}</b></div>
-            {!scoreModal.scoreId ? (
-              detail.players.find((p) => p.id === scoreModal.playerId)?.isMinor ? (
-                <p className="text-apple-xs text-apple-text-secondary">Under 18: plays free, not eligible for money.</p>
-              ) : (
-                <Select label="This week the player is" value={scoreModal.play} onChange={(e) => setScoreModal({ ...scoreModal, play: e.target.value === "FREE" ? "FREE" : "MONEY" })}>
-                  <option value="MONEY">Playing for money — charge the {formatMoney(detail.league.weeklyFeeCents)} buy-in to the card on file now</option>
-                  <option value="FREE">Playing for free — no charge, not eligible for winnings</option>
-                </Select>
-              )
-            ) : null}
-          </div>
-        ) : null}
-      </Modal>
+        league={{ id: detail.league.id, weeklyFeeCents: detail.league.weeklyFeeCents, minorAge: detail.league.minorAge }}
+        weeks={detail.weeks.map((w) => ({ id: w.id, weekNumber: w.weekNumber, courseName: w.courseName, status: w.status }))}
+        players={detail.players.map((p) => ({ id: p.id, name: p.name, isMinor: p.isMinor, active: p.active }))}
+        taken={taken}
+        run={run}
+        busy={busy}
+      />
 
       <Modal open={!!imageId} onClose={() => setImageId(null)} title="Scorecard image" wide>
+        {/* eslint-disable-next-line @next/next/no-img-element -- served from the admin API, not a static asset */}
         {imageId ? <img src={`/api/admin/league/image?id=${imageId}`} alt="Scorecard" className="w-full rounded-apple-sm" /> : null}
-      </Modal>
-    </div>
-  );
-}
-
-function Kpi({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-apple-sm bg-apple-fill-secondary p-2">
-      <div className="text-[10px] uppercase tracking-wide text-apple-text-tertiary">{label}</div>
-      <div className="font-semibold text-apple-text">{value}</div>
-    </div>
-  );
-}
-
-function toLocalInput(iso: string) {
-  const d = new Date(iso);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-/* ───────────────────────── Standings ───────────────────────── */
-
-function StandingsPanel({ detail }: { detail: Detail }) {
-  return (
-    <Card padded={false}>
-      <table className="w-full text-apple-sm">
-        <thead className="bg-apple-fill-secondary text-left text-apple-xs uppercase tracking-wide text-apple-text-tertiary">
-          <tr><th className="px-4 py-2">#</th><th className="px-4 py-2">Player</th><th className="px-4 py-2 text-right">Pts</th><th className="px-4 py-2 text-right">Straight</th><th className="px-4 py-2 text-right">Hcp pts</th><th className="px-4 py-2 text-right">Team</th><th className="px-4 py-2 text-right">Rounds</th><th className="px-4 py-2 text-right">Hcp</th><th className="px-4 py-2 text-right">Winnings</th></tr>
-        </thead>
-        <tbody className="divide-y divide-apple-divider">
-          {detail.standings.map((s) => (
-            <tr key={s.playerId} className={s.championshipQualified ? "bg-apple-green/5" : ""}>
-              <td className="px-4 py-2 tabular-nums">{s.rank}</td>
-              <td className="px-4 py-2"><Link href={`/league/${detail.league.id}/player/${s.playerId}`} target="_blank" className="hover:underline">{s.name}</Link> {s.isMinor ? <Badge size="sm" tone="info">U18</Badge> : null}{s.championshipQualified ? <Badge size="sm" tone="success">Champ</Badge> : null}</td>
-              <td className="px-4 py-2 text-right font-semibold tabular-nums">{s.points}</td>
-              <td className="px-4 py-2 text-right tabular-nums">{s.grossPoints}</td>
-              <td className="px-4 py-2 text-right tabular-nums">{s.netPoints}</td>
-              <td className="px-4 py-2 text-right tabular-nums">{s.teamPoints}</td>
-              <td className="px-4 py-2 text-right tabular-nums">{s.rounds}</td>
-              <td className="px-4 py-2 text-right tabular-nums">{s.handicap ?? "—"}</td>
-              <td className="px-4 py-2 text-right tabular-nums text-apple-green">{formatMoney(s.earningsCents)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </Card>
-  );
-}
-
-/* ───────────────────────── Players ───────────────────────── */
-
-function PlayersPanel({ detail, busy, run }: { detail: Detail; busy: string | null; run: (l: string, b: Record<string, unknown>, ok?: string) => Promise<void> }) {
-  const [q, setQ] = useState("");
-  const [addOpen, setAddOpen] = useState(false);
-  const [memberQ, setMemberQ] = useState("");
-  const [results, setResults] = useState<{ id: string; firstName: string; lastName: string; phone: string | null }[]>([]);
-  const rows = useMemo(() => detail.players.filter((p) => !q || p.name.toLowerCase().includes(q.toLowerCase()) || (p.member.phone ?? "").includes(q)), [detail.players, q]);
-
-  async function search() {
-    try {
-      const j = await post({ action: "search-members", leagueId: detail.league.id, q: memberQ });
-      setResults(Array.isArray(j.members) ? j.members : []);
-    } catch {
-      setResults([]);
-    }
-  }
-
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <Input placeholder="Search players" value={q} onChange={(e) => setQ(e.target.value)} className="max-w-xs" />
-        <Button variant="secondary" onClick={() => setAddOpen(true)}>Add member</Button>
-      </div>
-      <Card padded={false}>
-        <table className="w-full text-apple-sm">
-          <thead className="bg-apple-fill-secondary text-left text-apple-xs uppercase tracking-wide text-apple-text-tertiary">
-            <tr><th className="px-4 py-2">Player</th><th className="px-4 py-2">Scorecard name</th><th className="px-4 py-2">Joined</th><th className="px-4 py-2">Flags</th><th className="px-4 py-2 text-right">Rounds</th><th className="px-4 py-2"></th></tr>
-          </thead>
-          <tbody className="divide-y divide-apple-divider">
-            {rows.map((p) => (
-              <tr key={p.id} className={p.active ? "" : "opacity-50"}>
-                <td className="px-4 py-2">
-                  <Link href={adminRoutes.loc.members.detail(detail.league.location.slug, p.memberId)} className="font-medium hover:underline">{p.member.firstName} {p.member.lastName}</Link>
-                  <div className="text-apple-xs text-apple-text-tertiary">{p.member.phone ?? p.member.email ?? ""}</div>
-                </td>
-                <td className="px-4 py-2">
-                  <input defaultValue={p.displayName ?? ""} placeholder={p.name} className="w-40 rounded border border-apple-border px-2 py-1 text-apple-sm" onBlur={(e) => { if ((e.target.value || null) !== (p.displayName ?? null)) void run(`dn-${p.id}`, { action: "update-player", playerId: p.id, displayName: e.target.value || null }, "Name saved"); }} />
-                </td>
-                <td className="px-4 py-2 text-apple-text-secondary">{new Date(p.joinedAt).toLocaleDateString()} · {p.joinedVia.toLowerCase()}</td>
-                <td className="px-4 py-2">
-                  <div className="flex flex-wrap gap-1">
-                    {p.isMinor ? <Badge size="sm" tone="info">Under 18</Badge> : null}
-                    {!p.winningsEligible ? <Badge size="sm" tone="warn">No $</Badge> : null}
-                    {!p.active ? <Badge size="sm" tone="muted">Inactive</Badge> : null}
-                  </div>
-                </td>
-                <td className="px-4 py-2 text-right tabular-nums">{p.scoreCount}</td>
-                <td className="px-4 py-2 text-right">
-                  <div className="flex justify-end gap-1">
-                    <Button size="sm" variant="ghost" loading={busy === `m-${p.id}`} onClick={() => run(`m-${p.id}`, { action: "update-player", playerId: p.id, isMinor: !p.isMinor, winningsEligible: p.isMinor }, p.isMinor ? "Marked adult" : "Marked under 18")}>{p.isMinor ? "Adult" : "U18"}</Button>
-                    <Button size="sm" variant="ghost" loading={busy === `a-${p.id}`} onClick={() => run(`a-${p.id}`, { action: "update-player", playerId: p.id, active: !p.active }, p.active ? "Deactivated" : "Reactivated")}>{p.active ? "Deactivate" : "Reactivate"}</Button>
-                  </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </Card>
-
-      <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Add member to league" description="Members can also join themselves from the app or kiosk.">
-        <div className="space-y-3">
-          <div className="flex gap-2">
-            <Input placeholder="Name or phone" value={memberQ} onChange={(e) => setMemberQ(e.target.value)} onKeyDown={(e) => e.key === "Enter" && void search()} />
-            <Button variant="secondary" onClick={search}>Search</Button>
-          </div>
-          <div className="divide-y divide-apple-divider">
-            {results.map((m) => (
-              <div key={m.id} className="flex items-center justify-between py-2 text-apple-sm">
-                <span>{m.firstName} {m.lastName} <span className="text-apple-text-tertiary">{m.phone ?? ""}</span></span>
-                <Button size="sm" loading={busy === `add-${m.id}`} onClick={async () => { await run(`add-${m.id}`, { action: "add-player", leagueId: detail.league.id, memberId: m.id }, "Added"); setAddOpen(false); }}>Add</Button>
-              </div>
-            ))}
-            {results.length === 0 ? <div className="py-2 text-apple-xs text-apple-text-tertiary">Search for a member to add.</div> : null}
-          </div>
-        </div>
       </Modal>
     </div>
   );
@@ -415,7 +329,7 @@ function PlayersPanel({ detail, busy, run }: { detail: Detail; busy: string | nu
 
 /* ───────────────────────── Settings ───────────────────────── */
 
-function SettingsPanel({ detail, busy, run }: { detail: Detail; busy: string | null; run: (l: string, b: Record<string, unknown>, ok?: string) => Promise<void> }) {
+function SettingsPanel({ detail, busy, run }: { detail: Detail; busy: string | null; run: Run }) {
   const l = detail.league;
   const [f, setF] = useState({
     name: l.name,
@@ -518,11 +432,11 @@ function SettingsPanel({ detail, busy, run }: { detail: Detail; busy: string | n
 
 /* ───────────────────────── Money ───────────────────────── */
 
-function MoneyPanel({ detail, busy, run }: { detail: Detail; busy: string | null; run: (l: string, b: Record<string, unknown>, ok?: string) => Promise<void> }) {
+function MoneyPanel({ detail, busy, run }: { detail: Detail; busy: string | null; run: Run }) {
   const l = detail.league;
   const qualified = detail.standings.filter((s) => s.championshipQualified);
   const [awards, setAwards] = useState<Record<string, string>>({});
-  const total = Object.values(awards).reduce((s, v) => s + Math.round((Number(v) || 0) * 100), 0);
+  const total = Object.entries(awards).reduce((s, [id, v]) => s + (qualified.some((q) => q.playerId === id && q.championshipPotEligible) ? Math.round((Number(v) || 0) * 100) : 0), 0);
   const collected = detail.weeks.reduce((s, w) => s + w.potCents, 0);
   const paid = detail.weeks.reduce((s, w) => s + w.payouts.reduce((x, p) => x + p.amountCents, 0), 0);
   const router = useRouter();
@@ -538,36 +452,12 @@ function MoneyPanel({ detail, busy, run }: { detail: Detail; busy: string | null
 
   /** League rule: a mulligan on a shot that was not a misread forfeits all winnings. */
   async function forfeit(w: (typeof winners)[number]) {
-    const unpaid = w.liveCents - w.paidCents;
-    const lines = [
-      `Forfeit all of ${w.player.name}'s winnings (${formatMoney(w.liveCents)})?`,
-      "",
-      unpaid > 0 ? `• ${formatMoney(unpaid)} not paid out yet will be cancelled.` : null,
-      w.paidCents > 0 ? `• ${formatMoney(w.paidCents)} already marked paid will be CHARGED to their card on file now.` : null,
-      `• ${formatMoney(w.liveCents)} goes to the championship pot.`,
-      "",
-      "Use this when a player took a mulligan on a shot that was not a misread.",
-    ].filter((x) => x !== null);
-    if (!confirm(lines.join("\n"))) return;
     setForfeiting(w.player.id);
-    try {
-      const r = await post({ action: "forfeit-winnings", playerId: w.player.id });
-      const parts = [
-        r.cancelledCents > 0 ? `${formatMoney(r.cancelledCents)} unpaid winnings cancelled` : null,
-        r.chargedCents > 0 ? `${formatMoney(r.chargedCents)} charged to the card ending ${r.charge?.last4 ?? "····"}` : null,
-        r.toChampionshipCents > 0 ? `${formatMoney(r.toChampionshipCents)} added to the championship pot` : null,
-      ].filter(Boolean);
-      if (r.charge?.status === "FAILED") {
-        toast({ tone: "error", title: `${formatMoney(r.notChargedCents)} already paid out could not be charged back: ${r.charge.reason}. Those winnings were left as they were — fix the card and press Forfeit again.${parts.length ? ` Done so far: ${parts.join("; ")}.` : ""}` });
-      } else {
-        toast({ tone: "success", title: `${w.player.name}: ${parts.join("; ")}.` });
-      }
-      router.refresh();
-    } catch (e) {
-      toast({ tone: "error", title: e instanceof Error ? e.message : "Failed" });
-    } finally {
-      setForfeiting(null);
-    }
+    const r = await forfeitWinnings({ playerId: w.player.id, name: w.player.name, liveCents: w.liveCents, paidCents: w.paidCents });
+    setForfeiting(null);
+    if (!r) return;
+    toast({ ...r, durationMs: r.tone === "error" ? 20000 : 6000 });
+    router.refresh();
   }
   return (
     <div className="space-y-4">
@@ -585,7 +475,7 @@ function MoneyPanel({ detail, busy, run }: { detail: Detail; busy: string | null
             <div key={w.player.id} className="py-3">
               <div className="flex flex-wrap items-center gap-2">
                 <div className="min-w-0 flex-1">
-                  <span className="font-medium">{w.player.name}</span>
+                  <Link href={adminRoutes.leaguePlayer(l.id, w.player.id)} className="font-medium hover:underline">{w.player.name}</Link>
                   <span className="ml-2 text-apple-xs text-apple-text-secondary">
                     {formatMoney(w.paidCents)} paid out · {formatMoney(w.liveCents - w.paidCents)} still to pay
                     {w.forfeitedCents > 0 ? ` · ${formatMoney(w.forfeitedCents)} forfeited` : ""}
@@ -617,19 +507,22 @@ function MoneyPanel({ detail, busy, run }: { detail: Detail; busy: string | null
       </Card>
       {l.status !== "COMPLETE" ? (
         <Card>
-          <CardHeader title="Award the League Championship" subtitle={`Distribute 100% of the championship pot (${formatMoney(l.championshipPotCents)}). Awarding closes the league.`} />
+          <CardHeader title="Award the League Championship" subtitle={`Distribute 100% of the championship pot (${formatMoney(l.championshipPotCents)}). Awarding closes the league. Free players can qualify but are not eligible for the pot: only players who bought in at least once this season can be paid.`} />
           <div className="mt-3 grid gap-2 sm:grid-cols-2">
             {qualified.map((s) => (
               <div key={s.playerId} className="flex items-center gap-2 text-apple-sm">
                 <span className="w-6 text-right text-apple-text-tertiary">{s.rank}</span>
-                <span className="flex-1 truncate">{s.name}{s.isMinor ? " (U18 · no $)" : ""}</span>
-                <input className="w-24 rounded border border-apple-border px-2 py-1 text-right" placeholder="$0" inputMode="decimal" value={awards[s.playerId] ?? ""} disabled={!s.winningsEligible} onChange={(e) => setAwards({ ...awards, [s.playerId]: e.target.value })} />
+                <span className="min-w-0 flex-1 truncate">
+                  <Link href={adminRoutes.leaguePlayer(l.id, s.playerId)} className="hover:underline">{s.name}</Link>
+                  <span className="ml-1 text-apple-xs text-apple-text-tertiary">{s.isMinor ? "under 18 · no money" : !s.winningsEligible ? "not eligible for winnings" : s.championshipPotEligible ? `${s.buyIns} buy-in${s.buyIns === 1 ? "" : "s"} · ${s.freeRounds} free` : "free only · not eligible for the pot"}</span>
+                </span>
+                <input className="w-24 rounded border border-apple-border px-2 py-1 text-right disabled:bg-apple-fill-secondary" placeholder={s.championshipPotEligible ? "$0" : "—"} inputMode="decimal" value={s.championshipPotEligible ? awards[s.playerId] ?? "" : ""} disabled={!s.championshipPotEligible} onChange={(e) => setAwards({ ...awards, [s.playerId]: e.target.value })} />
               </div>
             ))}
           </div>
           <div className="mt-4 flex items-center justify-between">
             <div className={`text-apple-sm ${total > l.championshipPotCents ? "text-apple-red" : "text-apple-text-secondary"}`}>Total {formatMoney(total)} of {formatMoney(l.championshipPotCents)}</div>
-            <Button loading={busy === "champ"} disabled={total <= 0 || total > l.championshipPotCents} onClick={() => { if (confirm(`Award ${formatMoney(total)} and close the league?`)) void run("champ", { action: "award-championship", leagueId: l.id, awards: Object.entries(awards).filter(([, v]) => Number(v) > 0).map(([playerId, v]) => ({ playerId, amountCents: Math.round(Number(v) * 100), note: "League Championship" })) }, "Championship awarded"); }}>Award & close</Button>
+            <Button loading={busy === "champ"} disabled={total <= 0 || total > l.championshipPotCents} onClick={() => { if (confirm(`Award ${formatMoney(total)} and close the league?`)) void run("champ", { action: "award-championship", leagueId: l.id, awards: Object.entries(awards).filter(([id, v]) => Number(v) > 0 && qualified.some((q) => q.playerId === id && q.championshipPotEligible)).map(([playerId, v]) => ({ playerId, amountCents: Math.round(Number(v) * 100), note: "League Championship" })) }, "Championship awarded"); }}>Award & close</Button>
           </div>
         </Card>
       ) : null}

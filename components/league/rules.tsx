@@ -195,6 +195,7 @@ export function RulesBody({ s, championshipAt, leagueName, extras }: { s: RulesS
       <SectionTitle>League Championship</SectionTitle>
       <Card tone="green">
         <P>The top {s.championshipTopPct}% of the leaderboard by points qualify for the League Championship{champ ? ` on ${champ}` : ""}. 100% of the championship pot is paid out.</P>
+        <P>Players who play for free can qualify for the championship like anyone else, but they are not eligible for the pot: it is paid only to players who bought in at least once during the season.</P>
       </Card>
 
       <SectionTitle>Submitting from the bay</SectionTitle>

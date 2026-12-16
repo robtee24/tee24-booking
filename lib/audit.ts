@@ -55,7 +55,7 @@ export type AuditAction =
   // League
   | "league.create" | "league.update" | "league.week-update" | "league.join" | "league.player-update"
   | "league.entry-waive" | "league.score-submit" | "league.score-review" | "league.week-finalize"
-  | "league.teams-redraw" | "league.championship-award" | "league.payout-paid" | "league.winnings-forfeit";
+  | "league.teams-redraw" | "league.championship-award" | "league.payout-paid" | "league.winnings-forfeit" | "league.entry-play";
 
 export type AuditEntry = {
   organizationId?: string | null;

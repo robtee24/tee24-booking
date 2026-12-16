@@ -15,12 +15,13 @@ import type { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
 import { adminNotify } from "@/lib/admin-notify";
-import { createInvoice, chargeInvoiceWithDefaultCard, writeOffInvoice } from "@/services/billing.service";
+import { createInvoice, chargeInvoiceWithDefaultCard, refundCharge, writeOffInvoice } from "@/services/billing.service";
 import { findMemberByPhone } from "@/services/mobile-auth.service";
 import { handicapForWeek, strokesBack, weekLows, type HandicapSettings } from "@/lib/league/handicap";
 import { pointsForRank, rankByScore, type PointsSettings } from "@/lib/league/points";
 import { moneyPlaces, payoutBreakdown, teamMoneyPlaces, weeklyPayouts, type PayoutKind, type TeamResult } from "@/lib/league/payouts";
 import { courseLine, teeLabel } from "@/lib/league/course";
+import { championshipPotEligible, entryCounts, roundStats } from "@/lib/league/stats";
 import { kioskVersionAtLeast } from "@/lib/kiosk-switches";
 import { bestBall, drawTeams, pairKey, playMatch, type HoleCard } from "@/lib/league/teams";
 import { ageAt, buildWeeks, fmtDeadline } from "@/lib/league/schedule";
@@ -409,6 +410,71 @@ export async function waiveEntry(entryId: string, actorId: string) {
   return updated;
 }
 
+/**
+ * Admin: change how a player entered a week once the score is already in.
+ *
+ *  - to FREE: a buy-in that was charged is refunded to the card first, then
+ *    the entry becomes FREE (no charge, not eligible for that week's winnings).
+ *  - to MONEY: the buy-in is charged to the card on file now. If it can't be
+ *    charged the entry is left exactly as it was.
+ *
+ * A week that has already closed is recomputed, because who is in the money
+ * that week has changed.
+ */
+export async function setEntryPlay(entryId: string, play: PlayChoice, actorId: string) {
+  const prisma = getPrisma();
+  const entry = await prisma.leagueEntry.findUnique({ where: { id: entryId }, include: { week: true, player: { include: { member: { select: { firstName: true, lastName: true } } } } } });
+  if (!entry) throw new LeagueError("Entry not found", 404, "ENTRY_NOT_FOUND");
+  const league = await loadLeague(entry.leagueId);
+  const name = playerName(entry.player);
+  if (entry.player.isMinor) throw new LeagueError(`${name} is under ${league.minorAge} and always plays free`, 409, "MINOR");
+  const before = entry.status;
+  let refundedCents = 0;
+  let chargedCents = 0;
+
+  if (play === "FREE") {
+    if (before === "FREE") return { ok: true as const, name, status: before, changed: false, refundedCents, chargedCents, paidOutChanged: [] };
+    if (before === "PENDING") throw new LeagueError("This buy-in is being charged right now. Try again in a minute.", 409, "ENTRY_PENDING");
+    // Claim the change first so two clicks can never refund the same buy-in twice.
+    const claimed = await prisma.leagueEntry.updateMany({ where: { id: entry.id, status: before }, data: { status: "PENDING" } });
+    if (claimed.count === 0) throw new LeagueError("This entry was just changed by someone else. Reload and try again.", 409, "CONFLICT");
+    try {
+      if (before === "PAID" && entry.feeCents > 0) {
+        if (!entry.chargeId) throw new LeagueError("There is no card payment on record for this buy-in, so it can't be refunded from here. Refund it from the invoice, then change the entry.", 409, "NO_CHARGE");
+        await refundCharge({ chargeId: entry.chargeId, amountCents: entry.feeCents, reason: `${league.name} week ${entry.week.weekNumber}: changed to play for free`, actorId });
+        refundedCents = entry.feeCents;
+      }
+    } catch (err) {
+      await prisma.leagueEntry.update({ where: { id: entry.id }, data: { status: before } });
+      throw err instanceof LeagueError ? err : new LeagueError(`The buy-in could not be refunded, so nothing was changed: ${err instanceof Error ? err.message : String(err)}`, 409, "REFUND_FAILED");
+    }
+    // The invoice stays linked so the refund can be found from the entry.
+    await prisma.leagueEntry.update({ where: { id: entry.id }, data: { status: "FREE", feeCents: 0, paidAt: null, failureReason: null } });
+    await refreshPot(entry.weekId);
+  } else {
+    if (before === "PAID" || before === "WAIVED") return { ok: true as const, name, status: before, changed: false, refundedCents, chargedCents, paidOutChanged: [] };
+    if (before === "PENDING") throw new LeagueError("This buy-in is being charged right now. Try again in a minute.", 409, "ENTRY_PENDING");
+    try {
+      const paid = await chargeEntry({ league, week: entry.week, player: { id: entry.playerId, memberId: entry.player.memberId, isMinor: entry.player.isMinor }, source: "ADMIN", play: "MONEY", actorId });
+      chargedCents = paid.status === "PAID" ? paid.feeCents : 0;
+    } catch (err) {
+      // No card or a declined card: the entry goes back to what it was.
+      await prisma.leagueEntry.update({ where: { id: entry.id }, data: { status: before, feeCents: entry.feeCents, failureReason: entry.failureReason, invoiceId: entry.invoiceId, chargeId: entry.chargeId, paidAt: entry.paidAt } });
+      await refreshPot(entry.weekId);
+      // chargeEntry words its errors for the player at the kiosk; staff need the plain version.
+      if (err instanceof LeagueError && err.code === "PAYMENT_REQUIRED") {
+        const why = err.extra?.reason === "NO_CARD" ? "they have no card on file" : `their card was declined${typeof err.extra?.detail === "string" && err.extra.detail ? ` (${err.extra.detail.replace(/[.\s]+$/, "")})` : ""}`;
+        throw new LeagueError(`${name} could not be charged the buy-in, so nothing was changed: ${why}.`, 402, "PAYMENT_REQUIRED", err.extra);
+      }
+      throw err;
+    }
+  }
+  const after = await prisma.leagueEntry.findUnique({ where: { id: entry.id } });
+  void audit({ organizationId: league.organizationId, actorId, action: "league.entry-play", entityType: "LeagueEntry", entityId: entry.id, before: { status: before, feeCents: entry.feeCents }, after: { status: after?.status, feeCents: after?.feeCents }, metadata: { play, refundedCents, chargedCents } });
+  const recomputed = entry.week.finalizedAt ? await computeWeek(entry.weekId, { recompute: true, actorId }) : null;
+  return { ok: true as const, name, status: after?.status ?? play, changed: true, refundedCents, chargedCents, paidOutChanged: recomputed?.paidOutChanged ?? [] };
+}
+
 /* ───────────────────────────── scores ───────────────────────────── */
 
 type SubmitCore = {
@@ -539,8 +605,8 @@ export async function reviewScore(scoreId: string, input: { status: "ACCEPTED" |
   const after = await prisma.leagueScore.update({ where: { id: scoreId }, data });
   void audit({ organizationId: before.league.organizationId, actorId, action: "league.score-review", entityType: "LeagueScore", entityId: scoreId, before, after });
   // Re-run the week if it was already finalized so standings reflect the edit.
-  if (before.week.finalizedAt) await computeWeek(before.weekId, { recompute: true });
-  return after;
+  const recomputed = before.week.finalizedAt ? await computeWeek(before.weekId, { recompute: true, actorId }) : null;
+  return Object.assign(after, { paidOutChanged: recomputed?.paidOutChanged ?? [] });
 }
 
 export async function getScorecardImage(imageId: string) {
@@ -1009,11 +1075,11 @@ export async function runLeagueDeadlines(now = new Date()) {
  * Reveal + compute a week. Idempotent; `recompute` re-runs a finalized week
  * (after an admin edits a score) and reverses its previous payouts/pot moves.
  */
-export async function computeWeek(weekId: string, opts: { recompute?: boolean; actorId?: string } = {}) {
+export async function computeWeek(weekId: string, opts: { recompute?: boolean; actorId?: string; /** internal: false while a recompute is already working through the later weeks */ cascade?: boolean } = {}) {
   const prisma = getPrisma();
   const week = await prisma.leagueWeek.findUnique({ where: { id: weekId }, include: { league: { include: { location: { select: { id: true, name: true, slug: true, timezone: true, organizationId: true } } } } } });
   if (!week) throw new LeagueError("Week not found", 404, "WEEK_NOT_FOUND");
-  if (week.finalizedAt && !opts.recompute) return { weekId, skipped: true };
+  if (week.finalizedAt && !opts.recompute) return { weekId, skipped: true, paidOutChanged: [] };
   const league = week.league;
   const hs = hcSettings(league);
   const ps = ptSettings(league);
@@ -1032,6 +1098,9 @@ export async function computeWeek(weekId: string, opts: { recompute?: boolean; a
   const lows = weekLows(scoresFlat);
   const byPlayer = new Map<string, typeof scoresFlat>();
   for (const s of scoresFlat) byPlayer.set(s.playerId, [...(byPlayer.get(s.playerId) ?? []), s]);
+
+  /** Winnings already handed over that a recompute changed or took away (staff must sort the difference out by hand). */
+  const paidOutChanged: { playerId: string; name: string; kind: string; weekNumber: number; wasCents: number; nowCents: number }[] = [];
 
   await prisma.$transaction(async (tx) => {
     // 1. Reveal + accept every submitted score of this week.
@@ -1160,6 +1229,9 @@ export async function computeWeek(weekId: string, opts: { recompute?: boolean; a
       prevForfeits.set(p.playerId, { forfeitedAt: p.forfeitedAt, forfeitReason: p.forfeitReason, clawbackInvoiceId: p.clawbackInvoiceId ?? cur?.clawbackInvoiceId ?? null, cents: (cur?.cents ?? 0) + p.amountCents });
     }
     const prevForfeitCents = [...prevForfeits.values()].reduce((a, f) => a + f.cents, 0);
+    // Winnings already ticked "paid out" stay ticked when the same player still wins the same amount.
+    const prevPaid = new Map<string, { paidAt: Date; cents: number; playerId: string; kind: string }>();
+    for (const p of prevPayouts) if (p.paidAt && !p.forfeitedAt && p.kind !== "ADJUSTMENT") prevPaid.set(`${p.playerId}|${p.kind}`, { paidAt: p.paidAt, cents: p.amountCents, playerId: p.playerId, kind: p.kind });
     if (prevPayouts.length || week.toChampionshipCents) {
       await tx.leaguePayout.deleteMany({ where: { weekId: week.id, kind: { not: "ADJUSTMENT" } } });
       await tx.league.update({ where: { id: league.id }, data: { championshipPotCents: { decrement: week.toChampionshipCents + prevForfeitCents } } });
@@ -1189,13 +1261,20 @@ export async function computeWeek(weekId: string, opts: { recompute?: boolean; a
       await tx.leaguePayout.createMany({
         data: pay.lines.map((l) => {
           const f = prevForfeits.get(l.playerId);
-          return { leagueId: league.id, weekId: week.id, playerId: l.playerId, amountCents: l.amountCents, kind: l.kind as PayoutKind, note: payoutNote(l.kind as PayoutKind, week.weekNumber), ...(f ? { forfeitedAt: f.forfeitedAt, forfeitReason: f.forfeitReason, clawbackInvoiceId: f.clawbackInvoiceId } : {}) };
+          const paid = prevPaid.get(`${l.playerId}|${l.kind}`);
+          return { leagueId: league.id, weekId: week.id, playerId: l.playerId, amountCents: l.amountCents, kind: l.kind as PayoutKind, note: payoutNote(l.kind as PayoutKind, week.weekNumber), ...(!f && paid && paid.cents === l.amountCents ? { paidAt: paid.paidAt } : {}), ...(f ? { forfeitedAt: f.forfeitedAt, forfeitReason: f.forfeitReason, clawbackInvoiceId: f.clawbackInvoiceId } : {}) };
         }),
       });
       for (const l of pay.lines) {
         if (prevForfeits.has(l.playerId)) reForfeitCents += l.amountCents;
         else await tx.leagueWeekResult.updateMany({ where: { weekId: week.id, playerId: l.playerId }, data: { payoutCents: { increment: l.amountCents } } });
       }
+    }
+    for (const was of prevPaid.values()) {
+      const now = pay.lines.find((l) => l.playerId === was.playerId && l.kind === was.kind && !prevForfeits.has(l.playerId));
+      if (now?.amountCents === was.cents) continue;
+      const pl = players.find((x) => x.id === was.playerId);
+      paidOutChanged.push({ playerId: was.playerId, name: pl ? playerName(pl) : "A player", kind: was.kind, weekNumber: week.weekNumber, wasCents: was.cents, nowCents: now?.amountCents ?? 0 });
     }
     await tx.league.update({ where: { id: league.id }, data: { championshipPotCents: { increment: pay.toChampionshipCents + reForfeitCents }, status: league.status === "OPEN" ? "ACTIVE" : undefined } });
     await tx.leagueWeek.update({ where: { id: week.id }, data: { potCents, paidOutCents: pay.paidOutCents - reForfeitCents, toChampionshipCents: pay.toChampionshipCents, revealedAt: week.revealedAt ?? new Date(), finalizedAt: new Date() } });
@@ -1217,15 +1296,42 @@ export async function computeWeek(weekId: string, opts: { recompute?: boolean; a
         }
       }
       // Teams for next week: every active player who has played at least once this season.
-      await tx.leagueMatch.deleteMany({ where: { weekId: next.id } });
-      await tx.leagueTeam.deleteMany({ where: { weekId: next.id } });
-      const active = players.filter((p) => p.active && (byPlayer.get(p.id) ?? []).length > 0);
-      await drawTeamsForWeek(tx, league.id, next.id, active.map((p) => ({ playerId: p.id, handicap: nextHc.get(p.id) ?? null })), allWeeks.filter((w) => w.weekNumber <= week.weekNumber).map((w) => w.id));
+      // A recompute (a score corrected after the week closed) never redraws teams that
+      // are already out: players have seen their partner, and the week may already
+      // have been played. Redrawing them would throw away that week's matches.
+      const nextHasTeams = (await tx.leagueTeam.count({ where: { weekId: next.id } })) > 0;
+      if (!(opts.recompute && nextHasTeams)) {
+        await tx.leagueMatch.deleteMany({ where: { weekId: next.id } });
+        await tx.leagueTeam.deleteMany({ where: { weekId: next.id } });
+        const active = players.filter((p) => p.active && (byPlayer.get(p.id) ?? []).length > 0);
+        await drawTeamsForWeek(tx, league.id, next.id, active.map((p) => ({ playerId: p.id, handicap: nextHc.get(p.id) ?? null })), allWeeks.filter((w) => w.weekNumber <= week.weekNumber).map((w) => w.id));
+      }
     }
   }, { timeout: 60_000, maxWait: 10_000 });
 
-  void audit({ organizationId: league.organizationId, actorId: opts.actorId, action: "league.week-finalize", entityType: "LeagueWeek", entityId: week.id, metadata: { recompute: !!opts.recompute } });
-  return { weekId, skipped: false };
+  void audit({ organizationId: league.organizationId, actorId: opts.actorId, action: "league.week-finalize", entityType: "LeagueWeek", entityId: week.id, metadata: { recompute: !!opts.recompute, ...(paidOutChanged.length ? { paidOutChanged } : {}) } });
+  if (paidOutChanged.length) {
+    void adminNotify({
+      organizationId: league.organizationId,
+      locationId: league.locationId,
+      kind: "league.paid-winnings-changed",
+      severity: "WARN",
+      title: `League week ${week.weekNumber}: winnings already paid out have changed`,
+      body: paidOutChanged.map((c) => `${c.name}: was paid $${(c.wasCents / 100).toFixed(2)}, now due $${(c.nowCents / 100).toFixed(2)}`).join("\n").slice(0, 1500),
+      link: `/admin/league/${league.id}?tab=money`,
+    });
+  }
+  // A handicap is built from every earlier round, so a change in a closed week
+  // carries into the closed weeks after it. Work those out again too, in order,
+  // so handicapped results, points and winnings all agree with the scores.
+  if (opts.recompute && opts.cascade !== false) {
+    const later = allWeeks.filter((w) => w.weekNumber > week.weekNumber && w.finalizedAt).sort((a, b) => a.weekNumber - b.weekNumber);
+    for (const w of later) {
+      const r = await computeWeek(w.id, { recompute: true, actorId: opts.actorId, cascade: false });
+      paidOutChanged.push(...r.paidOutChanged);
+    }
+  }
+  return { weekId, skipped: false, paidOutChanged };
 }
 
 function payoutNote(kind: PayoutKind, weekNumber: number) {
@@ -1286,6 +1392,16 @@ export async function awardChampionship(leagueId: string, awards: { playerId: st
   const prisma = getPrisma();
   const league = await loadLeague(leagueId);
   const total = awards.reduce((s, a) => s + Math.max(0, Math.round(a.amountCents)), 0);
+  // The pot is paid only to players who can win money and bought in during the season.
+  // Players who only played for free qualify for the championship but are not paid from it.
+  const standings = await leagueStandings(leagueId);
+  for (const a of awards) {
+    if (!(a.amountCents > 0)) continue;
+    const row = standings.find((r) => r.playerId === a.playerId);
+    if (!row) throw new LeagueError("That player is not an active player in this league", 400, "PLAYER_NOT_FOUND");
+    if (!row.winningsEligible) throw new LeagueError(`${row.name} is not eligible for winnings`, 400, "NOT_POT_ELIGIBLE");
+    if (!row.championshipPotEligible) throw new LeagueError(`${row.name} only played for free this season. Free players can qualify for the championship but can't be paid from the pot.`, 400, "NOT_POT_ELIGIBLE");
+  }
   if (total > league.championshipPotCents) throw new LeagueError(`Awards ($${(total / 100).toFixed(2)}) exceed the championship pot ($${(league.championshipPotCents / 100).toFixed(2)})`, 400, "POT_EXCEEDED");
   await prisma.$transaction(async (tx) => {
     if (awards.length) await tx.leaguePayout.createMany({ data: awards.filter((a) => a.amountCents > 0).map((a) => ({ leagueId, playerId: a.playerId, amountCents: Math.round(a.amountCents), kind: "CHAMPIONSHIP", note: a.note?.trim() || "League Championship" })) });
@@ -1433,23 +1549,35 @@ export async function forfeitWinnings(playerId: string, input: { reason?: string
 
 /* ───────────────────────────── read models ───────────────────────────── */
 
-export type StandingRow = { playerId: string; name: string; memberId: string; points: number; grossPoints: number; netPoints: number; teamPoints: number; rounds: number; earningsCents: number; isMinor: boolean; winningsEligible: boolean; handicap: number | null; rank: number; championshipQualified: boolean };
+export type StandingRow = {
+  playerId: string; name: string; memberId: string; points: number; grossPoints: number; netPoints: number; teamPoints: number; rounds: number; earningsCents: number; isMinor: boolean; winningsEligible: boolean; handicap: number | null; rank: number; championshipQualified: boolean;
+  /** Weeks (closed ones only) this player bought in: entry PAID or WAIVED. */
+  buyIns: number;
+  /** Closed weeks played for free. */
+  freeRounds: number;
+  /** Can be paid from the championship pot: eligible for winnings and bought in at least once. Free-only players qualify on points but are not paid. */
+  championshipPotEligible: boolean;
+};
 
 export async function leagueStandings(leagueId: string): Promise<StandingRow[]> {
   const prisma = getPrisma();
   const league = await loadLeague(leagueId);
-  const [players, results, payouts, latestHc] = await Promise.all([
+  const [players, results, payouts, latestHc, entries] = await Promise.all([
     prisma.leaguePlayer.findMany({ where: { leagueId, active: true }, include: { member: { select: { firstName: true, lastName: true } }, _count: { select: { scores: { where: { status: "ACCEPTED", week: { finalizedAt: { not: null } } } } } } } }),
     prisma.leagueWeekResult.findMany({ where: { week: { leagueId, finalizedAt: { not: null } } } }),
     // Forfeited winnings are no longer winnings.
     prisma.leaguePayout.findMany({ where: { leagueId, forfeitedAt: null } }),
     prisma.leagueHandicap.findMany({ where: { week: { leagueId }, player: { active: true } }, include: { week: { select: { weekNumber: true } } }, orderBy: { week: { weekNumber: "desc" } } }),
+    // Closed weeks only: how someone entered a week that is still open stays private until it closes.
+    prisma.leagueEntry.findMany({ where: { leagueId, week: { finalizedAt: { not: null } } }, select: { playerId: true, status: true } }),
   ]);
   const hcByPlayer = new Map<string, number>();
   for (const h of latestHc) if (h.roundsUsed > 0 && !hcByPlayer.has(h.playerId)) hcByPlayer.set(h.playerId, h.handicap);
   const rows: StandingRow[] = players.map((p) => {
     const mine = results.filter((r) => r.playerId === p.id);
     const earnings = payouts.filter((x) => x.playerId === p.id).reduce((s, x) => s + x.amountCents, 0);
+    const myEntries = entries.filter((e) => e.playerId === p.id);
+    const { buyIns, freeRounds } = entryCounts(myEntries, p.isMinor);
     return {
       playerId: p.id,
       memberId: p.memberId,
@@ -1465,6 +1593,9 @@ export async function leagueStandings(leagueId: string): Promise<StandingRow[]> 
       handicap: hcByPlayer.get(p.id) ?? null,
       rank: 0,
       championshipQualified: false,
+      buyIns,
+      freeRounds,
+      championshipPotEligible: championshipPotEligible({ winningsEligible: p.winningsEligible, buyIns }),
     };
   });
   rows.sort((a, b) => b.points - a.points || b.grossPoints - a.grossPoints || b.rounds - a.rounds || a.name.localeCompare(b.name));
@@ -1579,8 +1710,8 @@ export async function playerProfile(leagueId: string, playerId: string, viewerMe
       results: { include: { week: { select: { weekNumber: true } } } },
       payouts: { where: { forfeitedAt: null }, include: { week: { select: { weekNumber: true } } }, orderBy: { createdAt: "asc" } },
       handicaps: { include: { week: { select: { weekNumber: true } } }, orderBy: { week: { weekNumber: "asc" } } },
-      teamsAs1: { include: { week: { select: { weekNumber: true } }, player2: { include: { member: { select: { firstName: true, lastName: true } } } }, homeMatches: true } },
-      teamsAs2: { include: { week: { select: { weekNumber: true } }, player1: { include: { member: { select: { firstName: true, lastName: true } } } }, awayMatches: true } },
+      teamsAs1: { include: { week: { select: { weekNumber: true } }, player2: { include: { member: { select: { firstName: true, lastName: true } } } }, homeMatches: true, awayMatches: true } },
+      teamsAs2: { include: { week: { select: { weekNumber: true } }, player1: { include: { member: { select: { firstName: true, lastName: true } } } }, homeMatches: true, awayMatches: true } },
     },
   });
   if (!p) throw new LeagueError("Player not found", 404, "PLAYER_NOT_FOUND");
@@ -1632,8 +1763,9 @@ export async function playerProfile(leagueId: string, playerId: string, viewerMe
     teamTies: 0,
   };
   const teams = [
-    ...p.teamsAs1.map((t) => ({ weekNumber: t.week.weekNumber, partner: t.player2 ? playerName(t.player2) : null, match: t.homeMatches[0] ?? null, mine: t.id })),
-    ...p.teamsAs2.map((t) => ({ weekNumber: t.week.weekNumber, partner: playerName(t.player1), match: t.awayMatches[0] ?? null, mine: t.id })),
+    // The team plays as "home" or "away" in its match whichever slot this player has on the team.
+    ...p.teamsAs1.map((t) => ({ weekNumber: t.week.weekNumber, partner: t.player2 ? playerName(t.player2) : null, match: t.homeMatches[0] ?? t.awayMatches[0] ?? null, mine: t.id })),
+    ...p.teamsAs2.map((t) => ({ weekNumber: t.week.weekNumber, partner: playerName(t.player1), match: t.homeMatches[0] ?? t.awayMatches[0] ?? null, mine: t.id })),
   ].sort((a, b) => a.weekNumber - b.weekNumber);
   for (const t of teams) {
     if (!t.match?.computedAt) continue;
@@ -1778,23 +1910,176 @@ export async function adminLeagueDetail(leagueId: string) {
         scores: { include: { player: { include: { member: { select: { firstName: true, lastName: true } } } } }, orderBy: { submittedAt: "asc" } },
         entries: { include: { player: { include: { member: { select: { firstName: true, lastName: true } } } } } },
         handicaps: true,
+        results: true,
       },
     }),
     prisma.leaguePayout.findMany({ where: { leagueId }, include: { week: { select: { weekNumber: true } }, player: { include: { member: { select: { firstName: true, lastName: true } } } } }, orderBy: [{ createdAt: "asc" }] }),
   ]);
+  // Season numbers per player. Staff see every round, including this week's hidden ones.
+  const statsFor = (playerId: string, isMinor: boolean) => {
+    const rounds = weeks.flatMap((w) => w.scores.filter((x) => x.playerId === playerId && x.status !== "REJECTED").map((x) => ({ weekNumber: w.weekNumber, gross: x.gross, front9: x.front9, back9: x.back9, net: x.net, holes: Array.isArray(x.holes) ? (x.holes as number[]) : null, par: Array.isArray(x.par) ? (x.par as number[]) : null })));
+    const entries = weeks.flatMap((w) => w.entries.filter((e) => e.playerId === playerId));
+    const mine = payouts.filter((x) => x.playerId === playerId && x.kind !== "ADJUSTMENT");
+    const live = mine.filter((x) => !x.forfeitedAt);
+    const st = roundStats(rounds);
+    const standing = hub.standings.find((r) => r.playerId === playerId) ?? null;
+    const { buyIns, freeRounds } = entryCounts(entries, isMinor);
+    return {
+      rank: standing?.rank ?? null,
+      points: standing?.points ?? 0,
+      grossPoints: standing?.grossPoints ?? 0,
+      netPoints: standing?.netPoints ?? 0,
+      teamPoints: standing?.teamPoints ?? 0,
+      handicap: standing?.handicap ?? null,
+      championshipQualified: standing?.championshipQualified ?? false,
+      rounds: st.rounds,
+      avgGross: st.avgGross,
+      bestGross: st.bestGross,
+      lastWeekPlayed: rounds.length ? Math.max(...rounds.map((r) => r.weekNumber)) : null,
+      /** Every week so far, including the one still open (the public standings count closed weeks only). */
+      buyIns,
+      freeRounds,
+      buyInCents: entries.filter((e) => e.status === "PAID").reduce((a, e) => a + e.feeCents, 0),
+      wonCents: live.reduce((a, x) => a + x.amountCents, 0),
+      paidOutCents: live.filter((x) => x.paidAt).reduce((a, x) => a + x.amountCents, 0),
+      forfeitedCents: mine.filter((x) => x.forfeitedAt).reduce((a, x) => a + x.amountCents, 0),
+    };
+  };
   return {
     ...hub,
     league: { ...hub.league, ...pickLeagueSettings(league) },
     /** Every payout, including forfeited ones (which the public pages leave out). */
     payouts: payouts.map((p) => ({ id: p.id, playerId: p.playerId, name: playerName(p.player), weekNumber: p.week?.weekNumber ?? null, kind: p.kind, amountCents: p.amountCents, note: p.note, paidAt: p.paidAt?.toISOString() ?? null, forfeitedAt: p.forfeitedAt?.toISOString() ?? null, forfeitReason: p.forfeitReason, clawbackInvoiceId: p.clawbackInvoiceId })),
-    players: players.map((p) => ({ id: p.id, memberId: p.memberId, name: playerName(p), displayName: p.displayName, aliases: p.aliases, member: p.member, isMinor: p.isMinor, winningsEligible: p.winningsEligible, active: p.active, joinedVia: p.joinedVia, joinedAt: p.joinedAt.toISOString(), notes: p.notes, scoreCount: p._count.scores })),
+    players: players.map((p) => {
+      const stats = statsFor(p.id, p.isMinor);
+      return { id: p.id, memberId: p.memberId, name: playerName(p), displayName: p.displayName, aliases: p.aliases, member: p.member, isMinor: p.isMinor, winningsEligible: p.winningsEligible, active: p.active, joinedVia: p.joinedVia, joinedAt: p.joinedAt.toISOString(), notes: p.notes, scoreCount: p._count.scores, stats, championshipPotEligible: championshipPotEligible({ winningsEligible: p.winningsEligible, buyIns: stats.buyIns }) };
+    }),
     adminWeeks: weeks.map((w) => ({
       id: w.id,
       weekNumber: w.weekNumber,
-      scores: w.scores.map((s) => ({ id: s.id, playerId: s.playerId, name: playerName(s.player), holes: s.holes as number[], front9: s.front9, back9: s.back9, gross: s.gross, handicap: s.handicap, net: s.net, status: s.status, source: s.source, rejectReason: s.rejectReason, imageId: s.imageId, ocrSettings: s.ocrSettings, submittedAt: s.submittedAt.toISOString() })),
-      entries: w.entries.map((e) => ({ id: e.id, playerId: e.playerId, name: playerName(e.player), feeCents: e.feeCents, status: e.status, source: e.source, failureReason: e.failureReason, invoiceId: e.invoiceId, paidAt: e.paidAt?.toISOString() ?? null })),
+      scores: w.scores.map((s) => {
+        const r = w.results.find((x) => x.playerId === s.playerId) ?? null;
+        const e = w.entries.find((x) => x.playerId === s.playerId) ?? null;
+        return {
+          id: s.id, playerId: s.playerId, name: playerName(s.player), holes: s.holes as number[], par: Array.isArray(s.par) && (s.par as number[]).length === 18 ? (s.par as number[]) : null, front9: s.front9, back9: s.back9, gross: s.gross, handicap: s.handicap, net: s.net, status: s.status, source: s.source, rejectReason: s.rejectReason, imageId: s.imageId, ocrSettings: s.ocrSettings, submittedAt: s.submittedAt.toISOString(),
+          weekId: w.id, weekNumber: w.weekNumber, isMinor: s.player.isMinor,
+          entryId: e?.id ?? null, entryStatus: e?.status ?? null,
+          grossRank: r?.grossRank ?? null, netRank: r?.netRank ?? null, grossPoints: r?.grossPoints ?? 0, netPoints: r?.netPoints ?? 0, teamPoints: r?.teamPoints ?? 0, points: r?.totalPoints ?? 0, payoutCents: r?.payoutCents ?? 0,
+        };
+      }),
+      /** Points for the week, including players who earned team points without a score of their own. */
+      results: w.results.map((r) => ({ playerId: r.playerId, grossRank: r.grossRank, netRank: r.netRank, grossPoints: r.grossPoints, netPoints: r.netPoints, teamPoints: r.teamPoints, points: r.totalPoints, payoutCents: r.payoutCents })),
+      entries: w.entries.map((e) => ({ id: e.id, playerId: e.playerId, name: playerName(e.player), isMinor: e.player.isMinor, feeCents: e.feeCents, status: e.status, source: e.source, failureReason: e.failureReason, invoiceId: e.invoiceId, paidAt: e.paidAt?.toISOString() ?? null })),
       handicaps: w.handicaps.map((h) => ({ playerId: h.playerId, handicap: h.handicap, strokesBack: h.strokesBack, roundsUsed: h.roundsUsed })),
     })),
+  };
+}
+
+/** Admin: one player, everything. Unlike the public profile this includes hidden and rejected rounds, entries and forfeited winnings. */
+export async function adminPlayerDetail(leagueId: string, playerId: string) {
+  const prisma = getPrisma();
+  const league = await loadLeague(leagueId);
+  const names = { include: { member: { select: { firstName: true, lastName: true } } } } as const;
+  const p = await prisma.leaguePlayer.findFirst({
+    where: { id: playerId, leagueId },
+    include: {
+      member: { select: { id: true, firstName: true, lastName: true, phone: true, email: true, dob: true, status: true, location: { select: { slug: true, name: true } }, paymentMethods: { where: { status: { not: "EXPIRED" }, squareCardId: { not: null } }, select: { last4: true, brand: true }, orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }], take: 1 } } },
+      scores: true,
+      entries: true,
+      results: true,
+      handicaps: true,
+      payouts: { include: { week: { select: { weekNumber: true } } }, orderBy: { createdAt: "asc" } },
+      teamsAs1: { include: { player2: names, homeMatches: { include: { team2: { include: { player1: names, player2: names } } } }, awayMatches: { include: { team1: { include: { player1: names, player2: names } } } } } },
+      teamsAs2: { include: { player1: names, homeMatches: { include: { team2: { include: { player1: names, player2: names } } } }, awayMatches: { include: { team1: { include: { player1: names, player2: names } } } } } },
+    },
+  });
+  if (!p) throw new LeagueError("Player not found", 404, "PLAYER_NOT_FOUND");
+  const [weeks, standings] = await Promise.all([prisma.leagueWeek.findMany({ where: { leagueId }, orderBy: { weekNumber: "asc" } }), leagueStandings(leagueId)]);
+  const now = new Date();
+  const standing = standings.find((r) => r.playerId === playerId) ?? null;
+  const counted = p.scores.filter((x) => x.status !== "REJECTED");
+  const stats = roundStats(counted.map((x) => ({ gross: x.gross, front9: x.front9, back9: x.back9, net: x.net, holes: Array.isArray(x.holes) ? (x.holes as number[]) : null, par: Array.isArray(x.par) ? (x.par as number[]) : null })));
+  const sb = p.handicaps.filter((h) => h.strokesBack != null).map((h) => h.strokesBack as number);
+
+  const teamFor = (weekId: string) => {
+    const t1 = p.teamsAs1.find((t) => t.weekId === weekId);
+    const t2 = p.teamsAs2.find((t) => t.weekId === weekId);
+    const t = t1 ?? t2;
+    if (!t) return null;
+    const partner = t1 ? t1.player2 : t2!.player1;
+    const home = t.homeMatches[0] ?? null;
+    const away = t.awayMatches[0] ?? null;
+    const m = home ?? away;
+    const opp = home ? home.team2 : away ? away.team1 : null;
+    return {
+      teamNumber: t.teamNumber,
+      partner: partner ? { playerId: partner.id, name: playerName(partner) } : null,
+      opponents: opp ? [opp.player1, opp.player2].filter((x): x is NonNullable<typeof x> => !!x).map((x) => ({ playerId: x.id, name: playerName(x) })) : [],
+      holesFor: m ? (home ? m.team1Holes : m.team2Holes) : 0,
+      holesAgainst: m ? (home ? m.team2Holes : m.team1Holes) : 0,
+      outcome: m?.outcome ?? "NOT_PLAYED",
+      won: m?.computedAt ? (m.winnerTeamId ? m.winnerTeamId === t.id : null) : null,
+    };
+  };
+
+  let teamWins = 0;
+  let teamLosses = 0;
+  let teamTies = 0;
+  const weekRows = weeks.map((w) => {
+    const score = p.scores.find((x) => x.weekId === w.id) ?? null;
+    const entry = p.entries.find((x) => x.weekId === w.id) ?? null;
+    const result = p.results.find((x) => x.weekId === w.id) ?? null;
+    const hc = p.handicaps.find((x) => x.weekId === w.id) ?? null;
+    const team = teamFor(w.id);
+    if (team?.outcome === "TIE") teamTies++;
+    else if (team?.won === true) teamWins++;
+    else if (team?.won === false) teamLosses++;
+    const chk = (score?.ocrSettings as { check?: { soft?: string[] } } | null)?.check;
+    return {
+      weekId: w.id,
+      weekNumber: w.weekNumber,
+      courseName: w.courseName,
+      teeLabel: teeLabel(w),
+      deadlineLabel: fmtDeadline(w.deadlineAt, league.location.timezone),
+      status: (w.finalizedAt ? "FINAL" : now < w.opensAt ? "UPCOMING" : now <= w.deadlineAt ? "OPEN" : "CLOSED") as "UPCOMING" | "OPEN" | "CLOSED" | "FINAL",
+      revealed: !!w.revealedAt,
+      score: score
+        ? { id: score.id, holes: score.holes as number[], par: Array.isArray(score.par) && (score.par as number[]).length === 18 ? (score.par as number[]) : null, front9: score.front9, back9: score.back9, gross: score.gross, handicap: score.handicap, net: score.net, status: score.status, source: score.source, rejectReason: score.rejectReason, imageId: score.imageId, submittedAt: score.submittedAt.toISOString(), warnings: chk?.soft ?? [] }
+        : null,
+      entry: entry ? { id: entry.id, status: entry.status, feeCents: entry.feeCents, source: entry.source, invoiceId: entry.invoiceId, failureReason: entry.failureReason, paidAt: entry.paidAt?.toISOString() ?? null } : null,
+      result: result ? { grossRank: result.grossRank, netRank: result.netRank, grossPoints: result.grossPoints, netPoints: result.netPoints, teamPoints: result.teamPoints, points: result.totalPoints, payoutCents: result.payoutCents } : null,
+      handicap: hc ? { handicap: hc.roundsUsed > 0 ? hc.handicap : null, strokesBack: hc.strokesBack, roundsUsed: hc.roundsUsed } : null,
+      team,
+    };
+  });
+
+  const winnings = p.payouts.filter((x) => x.kind !== "ADJUSTMENT");
+  const live = winnings.filter((x) => !x.forfeitedAt);
+  const { buyIns, freeRounds, failed: failedEntries } = entryCounts(p.entries, p.isMinor);
+  const wonCents = live.reduce((a, x) => a + x.amountCents, 0);
+  const paidOutCents = live.filter((x) => x.paidAt).reduce((a, x) => a + x.amountCents, 0);
+  const buyInCents = p.entries.filter((e) => e.status === "PAID").reduce((a, e) => a + e.feeCents, 0);
+  return {
+    league: { id: league.id, name: league.name, status: league.status, weeklyFeeCents: league.weeklyFeeCents, minorAge: league.minorAge, championshipTopPct: league.championshipTopPct, locationSlug: league.location.slug, timezone: league.location.timezone },
+    player: {
+      id: p.id, memberId: p.memberId, name: playerName(p), displayName: p.displayName, aliases: Array.isArray(p.aliases) ? (p.aliases as string[]) : [],
+      isMinor: p.isMinor, winningsEligible: p.winningsEligible, active: p.active, joinedVia: p.joinedVia, joinedAt: p.joinedAt.toISOString(), notes: p.notes,
+    },
+    member: {
+      id: p.member.id, firstName: p.member.firstName, lastName: p.member.lastName, phone: p.member.phone, email: p.member.email, status: p.member.status,
+      age: p.member.dob ? ageAt(p.member.dob, now) : null,
+      locationSlug: p.member.location?.slug ?? league.location.slug, locationName: p.member.location?.name ?? null,
+      card: p.member.paymentMethods[0] ?? null,
+    },
+    standing: standing ? { rank: standing.rank, of: standings.length, points: standing.points, grossPoints: standing.grossPoints, netPoints: standing.netPoints, teamPoints: standing.teamPoints, handicap: standing.handicap, championshipQualified: standing.championshipQualified } : null,
+    stats: { ...stats, avgStrokesBack: sb.length ? Math.round((sum(sb) / sb.length) * 10) / 10 : null, teamWins, teamLosses, teamTies, weeksInSeason: weeks.length, weeksClosed: weeks.filter((w) => w.finalizedAt).length },
+    money: {
+      buyIns, freeRounds, failedEntries,
+      buyInCents, wonCents, paidOutCents, owedCents: wonCents - paidOutCents, forfeitedCents: winnings.filter((x) => x.forfeitedAt).reduce((a, x) => a + x.amountCents, 0), netCents: wonCents - buyInCents,
+      championshipPotEligible: championshipPotEligible({ winningsEligible: p.winningsEligible, buyIns }),
+    },
+    weeks: weekRows,
+    payouts: p.payouts.map((x) => ({ id: x.id, weekNumber: x.week?.weekNumber ?? null, kind: x.kind, amountCents: x.amountCents, note: x.note, paidAt: x.paidAt?.toISOString() ?? null, forfeitedAt: x.forfeitedAt?.toISOString() ?? null, forfeitReason: x.forfeitReason, clawbackInvoiceId: x.clawbackInvoiceId })),
   };
 }
 
