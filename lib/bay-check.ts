@@ -142,6 +142,54 @@ export function leftBehindText(input: { firstName: string | null | undefined; ba
   return `${open} ${wordList(words)} ${words.length === 1 && words[0] === "clothing" ? "was" : "were"} left behind. If that is yours, reply to this text and we will help you get it back.`;
 }
 
+// ---------- What needs an action (Overview -> Survey) ----------
+
+export type SurveyFlagKind = "CLEANING" | "LEFT_BEHIND" | "DAMAGE";
+export type SurveyFlag = {
+  kind: SurveyFlagKind;
+  /** "Cleaning", "Left behind", "Damage" */
+  label: string;
+  /** What was ticked, as a sentence for staff. */
+  detail: string;
+};
+
+const named = (items: string[], map: Record<string, string>) => items.map((i) => map[i] ?? i).filter(Boolean);
+const sentence = (words: string[]) => {
+  const s = wordList(words.map((w, i) => (i === 0 ? w : w.toLowerCase())));
+  return s ? `${s}.` : "";
+};
+
+/**
+ * The answers on a saved survey that need someone to do something: clean the
+ * bay, deal with what was left behind, look at what is not working. Empty for
+ * a bay that was reported in good order.
+ */
+export function surveyFlags(r: {
+  clean: boolean;
+  dirtyItems: string[];
+  leftBehind: boolean;
+  leftItems: string[];
+  leftOther: string | null;
+  workingOrder: boolean;
+  brokenItems: string[];
+}): SurveyFlag[] {
+  const out: SurveyFlag[] = [];
+  if (!r.clean) {
+    out.push({ kind: "CLEANING", label: "Cleaning", detail: sentence(named(r.dirtyItems, DIRTY_LABELS)) || "The bay was not clean. Nothing was ticked." });
+  }
+  if (r.leftBehind) {
+    const typed = (r.leftOther ?? "").trim();
+    // What they typed says what "Other" is.
+    const items = named(typed ? r.leftItems.filter((i) => i !== "OTHER") : r.leftItems, LEFT_LABELS);
+    const what = sentence(items);
+    out.push({ kind: "LEFT_BEHIND", label: "Left behind", detail: [what, typed ? `They wrote: “${typed}”` : ""].filter(Boolean).join(" ") || "Something was left behind. Nothing was ticked." });
+  }
+  if (!r.workingOrder) {
+    out.push({ kind: "DAMAGE", label: "Damage", detail: sentence(named(r.brokenItems, BROKEN_LABELS)) || "Something is not working. Nothing was ticked." });
+  }
+  return out;
+}
+
 // ---------- When a text goes out ----------
 
 /** No texts between 9 PM and 9 AM at the club, unless the group only just left. */

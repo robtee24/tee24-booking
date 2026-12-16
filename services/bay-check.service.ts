@@ -23,7 +23,7 @@ import { getPrisma } from "@/lib/db";
 import { adminNotify } from "@/lib/admin-notify";
 import { adminRoutes } from "@/lib/admin/routes";
 import { keepAlive } from "@/lib/background";
-import { bayCheckNotices, bayCheckTextDueAt, dirtyText, hasProblem, leftBehindText, parseBayCheck, type BayCheckAnswers } from "@/lib/bay-check";
+import { bayCheckNotices, bayCheckTextDueAt, dirtyText, hasProblem, leftBehindText, parseBayCheck, surveyFlags, type BayCheckAnswers } from "@/lib/bay-check";
 import { isSamePerson } from "@/lib/booking-person";
 import { deliverMemberMessage } from "@/lib/notify";
 import { toE164 } from "@/lib/phone";
@@ -215,8 +215,6 @@ export async function submitBayCheck(input: { deviceId: string; answers: unknown
   // Texts that are due now go out without keeping the kiosk waiting; the rest are sent by the cron job.
   if ((dirty || left) && !held) void keepAlive(sendBayCheckTexts(report.id, now));
 
-  // The member's profile, when the group before is a member of this club.
-  const memberLink = previous?.memberId && previous.memberLocationId === reg.locationId ? adminRoutes.loc.members.detail(reg.location.slug, previous.memberId) : undefined;
   for (const n of bayCheckNotices({ answers, bayNumber: reg.bayNumber, reporter: reporterName, when: clock(now, timeZone), previous: previous?.display ?? null, dirtyTexted, leftTexted })) {
     void adminNotify({
       organizationId: reg.location.organizationId,
@@ -225,7 +223,8 @@ export async function submitBayCheck(input: { deviceId: string; answers: unknown
       severity: n.severity,
       title: n.title,
       body: n.body,
-      link: n.kind === "bay.check-not-working" ? adminRoutes.loc.troubleshoot(reg.location.slug) : memberLink,
+      // Where it is flagged until someone marks it handled.
+      link: adminRoutes.survey(report.id),
       data: {
         reportId: report.id,
         bayNumber: reg.bayNumber,
@@ -315,4 +314,132 @@ export async function sendDueBayCheckTexts(now = new Date()): Promise<{ reports:
   let sent = 0;
   for (const r of rows) sent += await sendBayCheckTexts(r.id, now);
   return { reports: rows.length, sent };
+}
+
+// ---------- Overview -> Survey ----------
+
+/** Any answer that needs an action: the bay was not clean, something was left behind, something is not working. */
+const FLAGGED: Prisma.BayCheckReportWhereInput = { OR: [{ clean: false }, { leftBehind: true }, { workingOrder: false }] };
+
+export type SurveyText = {
+  kind: "CLEANING" | "LEFT_BEHIND";
+  /** sent: handed to the phone company · failed: it was refused · waiting: held until `at` · none: no text was owed or possible */
+  status: "sent" | "failed" | "waiting" | "none";
+  at: string | null;
+};
+
+/**
+ * The bay surveys of the given locations, newest first: every flagged one that
+ * has not been handled yet, plus the most recent `take` of any kind.
+ */
+export async function listBaySurveys(locationIds: string[], take = 200) {
+  if (!locationIds.length) return [];
+  const prisma = getPrisma();
+  const include = { location: { select: { slug: true, name: true, timezone: true } } } as const;
+  const [open, recent] = await Promise.all([
+    prisma.bayCheckReport.findMany({ where: { locationId: { in: locationIds }, handledAt: null, ...FLAGGED }, orderBy: { createdAt: "desc" }, take: 300, include }),
+    prisma.bayCheckReport.findMany({ where: { locationId: { in: locationIds } }, orderBy: { createdAt: "desc" }, take, include }),
+  ]);
+  const byId = new Map([...open, ...recent].map((r) => [r.id, r]));
+  const rows = [...byId.values()].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+
+  const ids = <T,>(pick: (r: (typeof rows)[number]) => T | null) => [...new Set(rows.map(pick).filter((x): x is T => x != null))];
+  const bookingIds = ids((r) => r.bookingId).concat(ids((r) => r.previousBookingId));
+  const texts = ids((r) => r.dirtyText).concat(ids((r) => r.leftText));
+  const [bookings, admins, messages] = await Promise.all([
+    bookingIds.length ? prisma.booking.findMany({ where: { id: { in: bookingIds } }, select: { id: true, memberId: true, firstName: true, lastName: true, phone: true, start: true, end: true } }) : [],
+    ids((r) => r.handledById).length ? prisma.admin.findMany({ where: { id: { in: ids((r) => r.handledById) } }, select: { id: true, name: true } }) : [],
+    // What became of each text: the message log has one row per send, with the same words.
+    texts.length
+      ? prisma.message.findMany({
+          where: { source: { in: ["bay.check-dirty", "bay.check-left-behind"] }, locationId: { in: locationIds }, body: { in: texts } },
+          select: { body: true, status: true, source: true, locationId: true },
+          orderBy: { createdAt: "asc" },
+        })
+      : [],
+  ]);
+  const bMap = new Map(bookings.map((b) => [b.id, b]));
+  const memberIds = [...new Set([...rows.map((r) => r.memberId), ...bookings.map((b) => b.memberId)].filter((x): x is string => !!x))];
+  const members = memberIds.length ? await prisma.member.findMany({ where: { id: { in: memberIds } }, select: { id: true, firstName: true, lastName: true, phone: true, locationId: true, location: { select: { slug: true } } } }) : [];
+  const mMap = new Map(members.map((m) => [m.id, m]));
+  const aMap = new Map(admins.map((a) => [a.id, a.name]));
+  const failed = new Map(messages.map((m) => [`${m.locationId}|${m.source}|${m.body}`, m.status === "FAILED" || m.status === "BOUNCED"]));
+
+  /** A link to the member's profile only where this admin can open it. */
+  const memberRef = (id: string | null | undefined) => {
+    const m = id ? mMap.get(id) : null;
+    return m && locationIds.includes(m.locationId) ? { id: m.id, slug: m.location.slug } : null;
+  };
+  const person = (bookingId: string | null, memberId: string | null) => {
+    const b = bookingId ? bMap.get(bookingId) : null;
+    const m = mMap.get(memberId ?? b?.memberId ?? "");
+    // A reservation made at the kiosk before names were kept says "Walk-in": use the member's own name.
+    const placeholder = !b || !b.firstName.trim() || b.firstName.trim().toLowerCase() === "walk-in";
+    const name = (placeholder && m ? `${m.firstName} ${m.lastName}` : b ? `${b.firstName} ${b.lastName}` : "").trim();
+    return { name, phone: firstPhone(b?.phone) ?? firstPhone(m?.phone), member: memberRef(memberId ?? b?.memberId), start: b?.start.toISOString() ?? null, end: b?.end.toISOString() ?? null };
+  };
+
+  return rows.map((r) => {
+    const flags = surveyFlags(r);
+    const text = (kind: SurveyText["kind"], body: string | null, dueAt: Date | null, sentAt: Date | null, source: string): SurveyText => {
+      if (!body) return { kind, status: "none", at: null };
+      if (!sentAt) return { kind, status: "waiting", at: dueAt?.toISOString() ?? null };
+      return { kind, status: failed.get(`${r.locationId}|${source}|${body}`) ? "failed" : "sent", at: sentAt.toISOString() };
+    };
+    const reporter = person(r.bookingId, r.memberId);
+    return {
+      id: r.id,
+      location: r.location,
+      bayNumber: r.bayNumber,
+      createdAt: r.createdAt.toISOString(),
+      reporter: { ...reporter, name: reporter.name || r.reporterName || "Someone" },
+      flags,
+      /** The group that had the bay before, when the survey could tell. Only looked for when the bay was dirty or something was left. */
+      previous: r.previousBookingId && bMap.get(r.previousBookingId) ? person(r.previousBookingId, null) : null,
+      texts: [
+        ...(r.clean ? [] : [text("CLEANING", r.dirtyText, r.dirtyTextDueAt, r.dirtyTextSentAt, "bay.check-dirty")]),
+        ...(r.leftBehind ? [text("LEFT_BEHIND", r.leftText, r.leftTextDueAt, r.leftTextSentAt, "bay.check-left-behind")] : []),
+      ],
+      handledAt: r.handledAt?.toISOString() ?? null,
+      handledBy: r.handledById ? (aMap.get(r.handledById) ?? "An admin") : null,
+      handledNote: r.handledNote,
+    };
+  });
+}
+
+export type BaySurveyItem = Awaited<ReturnType<typeof listBaySurveys>>[number];
+
+/** How many flagged surveys are still waiting for someone. Shown on the Survey tab. */
+export async function countOpenBaySurveys(locationIds: string[]): Promise<number> {
+  if (!locationIds.length) return 0;
+  return getPrisma().bayCheckReport.count({ where: { locationId: { in: locationIds }, handledAt: null, ...FLAGGED } });
+}
+
+/** The figures at the top of the Survey tab. */
+export async function baySurveyStats(locationIds: string[], now = new Date()) {
+  const empty = { total: 0, week: 0, weekFlagged: 0, open: 0, openCleaning: 0, openLeftBehind: 0, openDamage: 0 };
+  if (!locationIds.length) return empty;
+  const prisma = getPrisma();
+  const where = { locationId: { in: locationIds } };
+  const since = new Date(now.getTime() - 7 * 24 * 3_600_000);
+  const openWhere = { ...where, handledAt: null };
+  const [total, week, weekFlagged, open, openCleaning, openLeftBehind, openDamage] = await Promise.all([
+    prisma.bayCheckReport.count({ where }),
+    prisma.bayCheckReport.count({ where: { ...where, createdAt: { gt: since } } }),
+    prisma.bayCheckReport.count({ where: { ...where, createdAt: { gt: since }, ...FLAGGED } }),
+    prisma.bayCheckReport.count({ where: { ...openWhere, ...FLAGGED } }),
+    prisma.bayCheckReport.count({ where: { ...openWhere, clean: false } }),
+    prisma.bayCheckReport.count({ where: { ...openWhere, leftBehind: true } }),
+    prisma.bayCheckReport.count({ where: { ...openWhere, workingOrder: false } }),
+  ]);
+  return { total, week, weekFlagged, open, openCleaning, openLeftBehind, openDamage };
+}
+
+/** Staff dealt with a flagged survey (or, with `handled: false`, it needs looking at again). */
+export async function setBaySurveyHandled(id: string, input: { handled: boolean; adminId: string; note: string | null }, now = new Date()) {
+  await getPrisma().bayCheckReport.update({
+    where: { id },
+    data: input.handled ? { handledAt: now, handledById: input.adminId, handledNote: input.note } : { handledAt: null, handledById: null },
+  });
+  return { ok: true };
 }

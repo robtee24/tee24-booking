@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bayCheckNotices, bayCheckTextDueAt, dirtyText, greetingName, hasProblem, leftBehindText, parseBayCheck, wordList } from "./bay-check";
+import { bayCheckNotices, bayCheckTextDueAt, dirtyText, greetingName, hasProblem, leftBehindText, parseBayCheck, surveyFlags, wordList } from "./bay-check";
 
 const ALL_GOOD = { clean: true, leftBehind: false, workingOrder: true };
 
@@ -154,5 +154,33 @@ describe("what staff are told", () => {
   it("says so when nobody could be told", () => {
     const [n] = bayCheckNotices({ ...base, previous: null, dirtyTexted: "No text was sent.", answers: parseBayCheck({ ...ALL_GOOD, clean: false })! });
     expect(n.body).toBe("Sam R. signed in at 3:12 PM and said the bay was not clean. We could not tell who had the bay before. No text was sent.");
+  });
+});
+
+describe("surveyFlags", () => {
+  const good = { clean: true, dirtyItems: [], leftBehind: false, leftItems: [], leftOther: null, workingOrder: true, brokenItems: [] };
+  it("flags nothing on a bay in good order", () => {
+    expect(surveyFlags(good)).toEqual([]);
+  });
+  it("flags cleaning, with what was ticked", () => {
+    expect(surveyFlags({ ...good, clean: false, dirtyItems: ["TRASH", "CANS", "BROKEN_TEES"] })).toEqual([{ kind: "CLEANING", label: "Cleaning", detail: "General trash, cans and broken tees." }]);
+    expect(surveyFlags({ ...good, clean: false })[0].detail).toBe("The bay was not clean. Nothing was ticked.");
+  });
+  it("flags something left behind, and shows staff what was typed in place of Other", () => {
+    expect(surveyFlags({ ...good, leftBehind: true, leftItems: ["CLUBS", "OTHER"], leftOther: "a blue water bottle" })).toEqual([
+      { kind: "LEFT_BEHIND", label: "Left behind", detail: "Clubs. They wrote: “a blue water bottle”" },
+    ]);
+    expect(surveyFlags({ ...good, leftBehind: true, leftItems: ["OTHER"], leftOther: "keys" })[0].detail).toBe("They wrote: “keys”");
+    expect(surveyFlags({ ...good, leftBehind: true, leftItems: ["HEADPHONES", "OTHER"], leftOther: null })[0].detail).toBe("Headphones and other.");
+    expect(surveyFlags({ ...good, leftBehind: true })[0].detail).toBe("Something was left behind. Nothing was ticked.");
+  });
+  it("flags damage for anything not in working order", () => {
+    expect(surveyFlags({ ...good, workingOrder: false, brokenItems: ["PROJECTOR", "MONITOR"] })).toEqual([{ kind: "DAMAGE", label: "Damage", detail: "Projector and computer monitor." }]);
+  });
+  it("flags each problem on one survey, in the order of the questions", () => {
+    expect(surveyFlags({ clean: false, dirtyItems: ["DIRT"], leftBehind: true, leftItems: ["CLOTHING"], leftOther: null, workingOrder: false, brokenItems: ["SCREEN"] }).map((f) => f.kind)).toEqual(["CLEANING", "LEFT_BEHIND", "DAMAGE"]);
+  });
+  it("shows a value it does not know as it was stored", () => {
+    expect(surveyFlags({ ...good, workingOrder: false, brokenItems: ["SPEAKERS"] })[0].detail).toBe("SPEAKERS.");
   });
 });

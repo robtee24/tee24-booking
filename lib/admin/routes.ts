@@ -46,6 +46,8 @@ export const adminRoutes = {
   checkIns: () => "/admin/check-ins",
   checkInAnalytics: () => "/admin/check-ins/analytics",
   unauthorizedPlayers: () => "/admin/unauthorized-players",
+  /** Overview -> Survey: what groups reported about their bay at the kiosk. `focus` opens on one survey. */
+  survey: (focus?: string) => `/admin?view=survey${focus ? `&focus=${enc(focus)}` : ""}`,
   doorAccess: () => "/admin/door-access",
   inbox: () => "/admin/inbox",
   messaging: () => "/admin/messaging",
