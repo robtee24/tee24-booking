@@ -2,6 +2,8 @@
  * Organization messaging: build one list across locations and message it.
  *
  *  - Who: current members (picked by how often they come in), everyone who has cancelled, and guests.
+ *  - Narrowing: "only people who…" and "leave out people who…" by how long ago they cancelled, home
+ *    state, age and the leagues they were in (lib/audience-rules.ts).
  *  - Rules that are always applied: nobody who has been taken off that kind of message (by staff, by
  *    replying STOP, by unsubscribing: services/message-list.service.ts), one message per
  *    address, merged duplicate accounts and complimentary (staff and test) accounts left out.
@@ -14,6 +16,7 @@ import { audit } from "@/lib/audit";
 import { escapeHtml } from "@/lib/system-templates";
 import { mergeFields, sendTestToSelf } from "@/services/marketing.service";
 import { USAGE_TIERS, USAGE_WINDOWS, getMemberUsage, usageTier, type UsageTier, type UsageWindow } from "@/services/member-usage.service";
+import { LEGACY_LEAGUE, RULE_KEYS, ageFromDob, describeRules, isLegacyLeagueLine, judge, normalizeRules, normalizeState, ruleValues, type AudienceRules, type RuleKey } from "@/lib/audience-rules";
 
 export const ORG_MESSAGE_GROUPS = ["MEMBERS", "CANCELLED", "GUESTS"] as const;
 export type OrgMessageGroup = (typeof ORG_MESSAGE_GROUPS)[number];
@@ -33,6 +36,8 @@ export type OrgAudienceInput = {
   windowDays: UsageWindow;
   includeFrozen: boolean;
   channel: OrgMessageChannel;
+  /** "Only people who…" and "leave out people who…": cancelled how long ago, home state, age, leagues. */
+  rules: AudienceRules;
   /** People taken off the list by hand. */
   excludeIds?: string[];
 };
@@ -51,8 +56,18 @@ export type OrgRecipient = {
   tier: UsageTier | null;
   visits: number | null;
   lastVisitAt: string | null;
+  /** Two-letter home state, or null when the address has none we recognise. */
+  state: string | null;
+  age: number | null;
+  /** When a cancelled member cancelled. */
+  cancelledAt: string | null;
+  /** Keys of the leagues they were in: see counts.facets.league for the names. */
+  leagues: string[];
   reach: Reach;
 };
+
+/** A league people can be picked by. */
+export type LeagueOption = { key: string; label: string; /** Finished, as opposed to running now. */ past: boolean; count: number };
 
 export type OrgAudience = {
   recipients: OrgRecipient[];
@@ -67,6 +82,13 @@ export type OrgAudience = {
     byLocation: Record<string, { matched: number; willSend: number }>;
     /** Current members in each usage group before the usage filter, so the picker can show sizes. */
     tierSizes: Record<UsageTier, number>;
+    /** People the "only" and "leave out" choices took off the list. They are not in `matched`. */
+    narrowedOut: number;
+    /**
+     * How many people in the chosen groups have each value, before any narrowing, so the pickers can
+     * show sizes. "UNKNOWN" is the people with nothing on file.
+     */
+    facets: { cancelled: Record<string, number>; state: Record<string, number>; age: Record<string, number>; league: LeagueOption[] };
   };
 };
 
@@ -91,11 +113,39 @@ export function normalizeAudienceInput(raw: unknown, allowedLocationIds: string[
     windowDays,
     includeFrozen: r.includeFrozen === true,
     channel: r.channel === "SMS" ? "SMS" : "EMAIL",
+    rules: normalizeRules(r.rules),
     excludeIds: list(r.excludeIds).slice(0, 5000),
   };
 }
 
 type Candidate = Omit<OrgRecipient, "reach"> & { optIn: boolean };
+
+/** The address a message would go to, in one comparable form, and whether it is usable. */
+function addressOf(c: { email: string; phone: string }, channel: OrgMessageChannel): { address: string; valid: boolean } {
+  const address = channel === "EMAIL" ? c.email.trim().toLowerCase() : digits(c.phone).slice(-10);
+  return { address, valid: channel === "EMAIL" ? isEmail(address) : address.length === 10 };
+}
+
+const factsOf = (c: Candidate) => ({ isCancelled: c.group === "CANCELLED", cancelledAt: c.cancelledAt, state: c.state, age: c.age, leagues: c.leagues });
+
+/**
+ * Pure: apply the "only" and "leave out" choices. Someone left out on purpose stays out even when
+ * they have a second record with the same address that the rule did not catch (a league player
+ * who also has an old guest record, say).
+ */
+export function applyRules(candidates: Candidate[], rules: AudienceRules, channel: OrgMessageChannel, now: Date): Candidate[] {
+  if (!RULE_KEYS.some((k) => rules[k]?.values.length)) return candidates;
+  const leftOutAddresses = new Set<string>();
+  const kept = candidates.filter((c) => {
+    const verdict = judge(factsOf(c), rules, now);
+    if (verdict === "LEFT_OUT") {
+      const { address, valid } = addressOf(c, channel);
+      if (valid) leftOutAddresses.add(address);
+    }
+    return verdict === "KEEP";
+  });
+  return leftOutAddresses.size ? kept.filter((c) => !leftOutAddresses.has(addressOf(c, channel).address)) : kept;
+}
 
 /** Pure: apply consent, missing addresses, hand removals and one-per-address to the people who matched. */
 export function resolveReach(candidates: Candidate[], channel: OrgMessageChannel, excludeIds: string[] = []): OrgRecipient[] {
@@ -104,8 +154,7 @@ export function resolveReach(candidates: Candidate[], channel: OrgMessageChannel
   // Current members first, so when two records share an address the member keeps the message.
   const ordered = [...candidates].sort((a, b) => GROUP_RANK[a.group] - GROUP_RANK[b.group] || a.name.localeCompare(b.name));
   return ordered.map(({ optIn, ...c }) => {
-    const address = channel === "EMAIL" ? c.email.trim().toLowerCase() : digits(c.phone).slice(-10);
-    const valid = channel === "EMAIL" ? isEmail(address) : address.length === 10;
+    const { address, valid } = addressOf(c, channel);
     let reach: Reach = "OK";
     if (excluded.has(c.id)) reach = "EXCLUDED";
     else if (!valid) reach = "NO_ADDRESS";
@@ -124,6 +173,8 @@ export async function buildOrgAudience(input: OrgAudienceInput, now = new Date()
     byGroup: { MEMBERS: { matched: 0, willSend: 0 }, CANCELLED: { matched: 0, willSend: 0 }, GUESTS: { matched: 0, willSend: 0 } },
     byLocation: Object.fromEntries(input.locationIds.map((id) => [id, { matched: 0, willSend: 0 }])),
     tierSizes: empty(),
+    narrowedOut: 0,
+    facets: { cancelled: {}, state: {}, age: {}, league: [] },
   };
   if (input.locationIds.length === 0) return { recipients: [], counts };
 
@@ -136,11 +187,43 @@ export async function buildOrgAudience(input: OrgAudienceInput, now = new Date()
   const memberIds = input.groups.includes("MEMBERS") ? usage.filter((u) => wantTier.has(usageTier(u.visits, input.windowDays))).map((u) => u.id) : [];
   const otherStatuses = [...(input.groups.includes("CANCELLED") ? ["CANCELLED"] : []), ...(input.groups.includes("GUESTS") ? ["VISITOR"] : [])];
 
-  const select = { id: true, firstName: true, lastName: true, email: true, phone: true, status: true, locationId: true, optInEmailMarketing: true, optInSmsMarketing: true } as const;
-  const [members, others] = await Promise.all([
+  const select = { id: true, firstName: true, lastName: true, email: true, phone: true, status: true, locationId: true, optInEmailMarketing: true, optInSmsMarketing: true, dob: true, state: true } as const;
+  const atLocations = { locationId: { in: input.locationIds } };
+  const [members, others, cancelRows, leagueRows, legacyLines] = await Promise.all([
     memberIds.length ? prisma.member.findMany({ where: { id: { in: memberIds } }, select }) : Promise.resolve([]),
-    otherStatuses.length ? prisma.member.findMany({ where: { locationId: { in: input.locationIds }, status: { in: otherStatuses }, mergedIntoId: null }, select }) : Promise.resolve([]),
+    otherStatuses.length ? prisma.member.findMany({ where: { ...atLocations, status: { in: otherStatuses }, mergedIntoId: null }, select }) : Promise.resolve([]),
+    // When each cancelled member cancelled: the latest cancellation on any of their memberships.
+    input.groups.includes("CANCELLED")
+      ? prisma.membershipSubscription.groupBy({ by: ["memberId"], where: { member: { ...atLocations, status: "CANCELLED", mergedIntoId: null } }, _max: { cancelledAt: true, endDate: true } })
+      : Promise.resolve([]),
+    // Leagues run in the app.
+    prisma.leaguePlayer.findMany({ where: { member: atLocations, league: { status: { not: "DRAFT" } } }, select: { memberId: true, league: { select: { id: true, name: true, status: true } } } }),
+    // League fees paid before leagues were in the app are only on invoices.
+    prisma.invoiceLineItem.findMany({
+      where: { description: { contains: "league", mode: "insensitive" }, invoice: { status: { in: ["PAID", "PARTIALLY_REFUNDED"] }, member: atLocations } },
+      select: { description: true, invoice: { select: { memberId: true, paidAt: true, dueDate: true } } },
+    }),
   ]);
+
+  const cancelledAtById = new Map(cancelRows.map((r) => [r.memberId, r._max.cancelledAt ?? r._max.endDate ?? null]));
+  const leaguesById = new Map<string, Set<string>>();
+  const leagueInfo = new Map<string, { label: string; past: boolean }>();
+  const enrol = (memberId: string, key: string) => leaguesById.set(memberId, (leaguesById.get(memberId) ?? new Set()).add(key));
+  for (const p of leagueRows) {
+    enrol(p.memberId, p.league.id);
+    leagueInfo.set(p.league.id, { label: p.league.name, past: p.league.status === "COMPLETE" });
+  }
+  const legacyDates: number[] = [];
+  for (const line of legacyLines) {
+    if (!isLegacyLeagueLine(line.description)) continue;
+    enrol(line.invoice.memberId, LEGACY_LEAGUE);
+    legacyDates.push((line.invoice.paidAt ?? line.invoice.dueDate).getTime());
+  }
+  if (legacyDates.length) {
+    const month = (t: number) => new Date(t).toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
+    const [from, to] = [month(Math.min(...legacyDates)), month(Math.max(...legacyDates))];
+    leagueInfo.set(LEGACY_LEAGUE, { label: `Earlier league (fee paid ${from === to ? from : `${from} to ${to}`})`, past: true });
+  }
 
   const candidates: Candidate[] = [];
   for (const m of [...members, ...others]) {
@@ -158,11 +241,31 @@ export async function buildOrgAudience(input: OrgAudienceInput, now = new Date()
       tier: u ? usageTier(u.visits, input.windowDays) : null,
       visits: u ? u.visits : null,
       lastVisitAt: u?.lastVisitAt ? new Date(u.lastVisitAt).toISOString() : null,
+      state: normalizeState(m.state),
+      age: ageFromDob(m.dob, now),
+      cancelledAt: group === "CANCELLED" ? cancelledAtById.get(m.id)?.toISOString() ?? null : null,
+      leagues: [...(leaguesById.get(m.id) ?? [])],
       optIn: input.channel === "EMAIL" ? m.optInEmailMarketing : m.optInSmsMarketing,
     });
   }
 
-  const recipients = resolveReach(candidates, input.channel, input.excludeIds);
+  // Sizes for the pickers: everyone in the chosen groups, before the list is narrowed.
+  const leagueCounts = new Map<string, number>();
+  for (const c of candidates) {
+    const facts = factsOf(c);
+    for (const key of ["cancelled", "state", "age"] as const satisfies readonly RuleKey[]) {
+      for (const v of ruleValues(key, facts, now) ?? []) counts.facets[key][v] = (counts.facets[key][v] ?? 0) + 1;
+    }
+    for (const key of c.leagues) leagueCounts.set(key, (leagueCounts.get(key) ?? 0) + 1);
+  }
+  counts.facets.league = [...leagueCounts]
+    .map(([key, count]) => ({ key, label: leagueInfo.get(key)?.label ?? "League", past: leagueInfo.get(key)?.past ?? false, count }))
+    .sort((a, b) => Number(a.past) - Number(b.past) || a.label.localeCompare(b.label));
+
+  const narrowed = applyRules(candidates, input.rules, input.channel, now);
+  counts.narrowedOut = candidates.length - narrowed.length;
+
+  const recipients = resolveReach(narrowed, input.channel, input.excludeIds);
   for (const r of recipients) {
     counts.matched++;
     counts.byGroup[r.group].matched++;
@@ -308,6 +411,7 @@ export async function queueOrgBroadcast(opts: {
   }
 
   const skipped = { optedOut: counts.optedOut, noAddress: counts.noAddress, duplicates: counts.duplicates, excluded: counts.excluded };
+  const leagueName = (key: string) => counts.facets.league.find((l) => l.key === key)?.label ?? "a league";
   await audit({
     organizationId: opts.organizationId,
     actorId: opts.actorId,
@@ -324,6 +428,10 @@ export async function queueOrgBroadcast(opts: {
       windowDays: opts.audience.windowDays,
       includeFrozen: opts.audience.includeFrozen,
       locationIds: opts.audience.locationIds,
+      rules: opts.audience.rules,
+      // In words, with the league names as they were on the day.
+      rulesSummary: describeRules(opts.audience.rules, leagueName),
+      narrowedOut: counts.narrowedOut,
       queued,
       skipped,
       scheduledFor: startsAt.toISOString(),
@@ -343,6 +451,8 @@ export type BroadcastSummary = {
   tiers: UsageTier[];
   windowDays: number | null;
   locationIds: string[];
+  /** The "only" and "leave out" choices the list was narrowed by, in words. */
+  rulesSummary: string[];
   queued: number;
   scheduledFor: string | null;
   sentBy: string | null;
@@ -393,6 +503,7 @@ export async function listOrgBroadcasts(opts: { locationIds: string[]; take?: nu
       tiers: a.tiers ?? [],
       windowDays: a.windowDays ?? null,
       locationIds: a.locationIds ?? [],
+      rulesSummary: Array.isArray(a.rulesSummary) ? a.rulesSummary.filter((x): x is string => typeof x === "string") : [],
       queued: a.queued ?? 0,
       scheduledFor: a.scheduledFor ?? null,
       sentBy: e.actorId ? adminName.get(e.actorId) ?? null : null,

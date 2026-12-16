@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CalendarClock, Download, FlaskConical, Mail, MessageSquare, RefreshCw, Search, Send, Square, UserMinus, Users, UserX } from "lucide-react";
+import { CalendarClock, Download, FlaskConical, ListFilter, Mail, MessageSquare, RefreshCw, Search, Send, Square, UserMinus, Users, UserX } from "lucide-react";
 import { Badge, Button, Card, CardHeader, Input, Modal, Textarea, useToast } from "@/components/ui";
 import { MergeFieldChips, SegmentCounter } from "@/components/admin/marketing/shared";
 import type { BroadcastSummary, OrgAudience, OrgMessageChannel, OrgMessageGroup, OrgRecipient, Reach } from "@/services/org-messaging.service";
 import type { UsageTier } from "@/services/member-usage.service";
+import { AGE_BANDS, CANCEL_BUCKETS, RULE_KEYS, UNKNOWN, US_STATES, describeRules, type AudienceRules, type RuleKey, type RuleMode } from "@/lib/audience-rules";
 import { RemovePeople } from "./RemovePeople";
 
 type Loc = { id: string; name: string; shortName: string; slug: string };
@@ -31,6 +32,12 @@ const REACH_LABEL: Record<Reach, string> = { OK: "Will receive it", OPTED_OUT: "
 const REACH_TONE: Record<Reach, "success" | "warn" | "muted" | "danger"> = { OK: "success", OPTED_OUT: "warn", NO_ADDRESS: "muted", DUPLICATE: "muted", EXCLUDED: "danger" };
 const PAGE = 100;
 
+/** One narrowing choice as it sits on the page: "ANY" means it is not used. */
+type RuleChoice = { mode: RuleMode | "ANY"; values: string[] };
+const NO_RULES: Record<RuleKey, RuleChoice> = { cancelled: { mode: "ANY", values: [] }, state: { mode: "ANY", values: [] }, age: { mode: "ANY", values: [] }, league: { mode: "ANY", values: [] } };
+const RULE_MODES: { key: RuleChoice["mode"]; label: string }[] = [{ key: "ANY", label: "Everyone" }, { key: "ONLY", label: "Only" }, { key: "EXCEPT", label: "Leave out" }];
+type RuleOption = { value: string; label: string; count: number; title?: string };
+
 async function post<T>(path: string, json: unknown, method: "POST" | "GET" = "POST"): Promise<T> {
   const res = await fetch(path, { method, cache: "no-store", headers: method === "POST" ? { "Content-Type": "application/json" } : undefined, body: method === "POST" ? JSON.stringify(json) : undefined });
   const text = await res.text();
@@ -46,6 +53,7 @@ async function post<T>(path: string, json: unknown, method: "POST" | "GET" = "PO
 
 const n = (v: number) => v.toLocaleString("en-US");
 const people = (v: number) => `${n(v)} ${v === 1 ? "person" : "people"}`;
+const monthYear = (iso: string) => new Date(iso).toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
 const when = (iso: string) => new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
 function Chip({ selected, onClick, children, disabled }: { selected: boolean; onClick: () => void; children: React.ReactNode; disabled?: boolean }) {
@@ -53,6 +61,48 @@ function Chip({ selected, onClick, children, disabled }: { selected: boolean; on
     <button type="button" aria-pressed={selected} disabled={disabled} onClick={onClick} className={`rounded-full border px-3 py-1.5 text-apple-xs font-medium transition-colors disabled:opacity-50 ${selected ? "border-apple-blue bg-apple-blue text-white" : "border-apple-border bg-white text-apple-text-secondary hover:bg-apple-fill-secondary"}`}>
       {children}
     </button>
+  );
+}
+
+/** One way to narrow the list: everyone, only the values picked, or everyone but the values picked. */
+function RuleRow({ title, hint, choice, options, emptyText, onMode, onToggle }: { title: string; hint: string; choice: RuleChoice; options: RuleOption[]; emptyText: string; onMode: (m: RuleChoice["mode"]) => void; onToggle: (value: string) => void }) {
+  const on = choice.mode !== "ANY";
+  return (
+    <div className="py-3 first:pt-0 last:pb-0">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <div className="min-w-0">
+          <div className="text-apple-sm font-medium text-apple-text">{title}</div>
+          <div className="text-[11px] text-apple-text-tertiary">{hint}</div>
+        </div>
+        <div className="inline-flex shrink-0 rounded-apple-pill bg-white p-0.5 ring-1 ring-apple-border" role="group" aria-label={title}>
+          {RULE_MODES.map((m) => (
+            <button key={m.key} type="button" aria-pressed={choice.mode === m.key} onClick={() => onMode(m.key)} className={`rounded-apple-pill px-3 py-1.5 text-apple-xs font-medium transition-colors ${choice.mode === m.key ? (m.key === "EXCEPT" ? "bg-apple-orange text-white" : m.key === "ONLY" ? "bg-apple-blue text-white" : "bg-apple-fill-secondary text-apple-text") : "text-apple-text-secondary hover:text-apple-text"}`}>
+              {m.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {on && (
+        <div className="mt-2.5">
+          {options.length === 0 ? (
+            <p className="text-apple-xs text-apple-text-secondary">{emptyText}</p>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {options.map((o) => {
+                const picked = choice.values.includes(o.value);
+                const tone = choice.mode === "EXCEPT" ? "border-apple-orange bg-apple-orange text-white" : "border-apple-blue bg-apple-blue text-white";
+                return (
+                  <button key={o.value} type="button" title={o.title} aria-pressed={picked} onClick={() => onToggle(o.value)} className={`rounded-full border px-3 py-1.5 text-apple-xs font-medium transition-colors ${picked ? tone : "border-apple-border bg-white text-apple-text-secondary hover:bg-apple-fill-secondary"}`}>
+                    {o.label} <span className={`tabular-nums ${picked ? "opacity-80" : "text-apple-text-tertiary"}`}>· {n(o.count)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {options.length > 0 && choice.values.length === 0 && <p className="mt-1.5 text-[11px] text-apple-text-tertiary">Pick one or more to {choice.mode === "ONLY" ? "keep only those people" : "leave those people out"}. Until you do, nothing changes.</p>}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -66,6 +116,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
   const [tierKeys, setTierKeys] = useState<UsageTier[]>(tiers.map((t) => t.key));
   const [windowDays, setWindowDays] = useState<number>(windows[0] ?? 30);
   const [includeFrozen, setIncludeFrozen] = useState(false);
+  const [ruleChoices, setRuleChoices] = useState<Record<RuleKey, RuleChoice>>(NO_RULES);
   const [excludeIds, setExcludeIds] = useState<string[]>([]);
   // Bumped when someone is taken off the list or added back, so the list below is rebuilt.
   const [listVersion, setListVersion] = useState(0);
@@ -90,7 +141,18 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
   const [reachFilter, setReachFilter] = useState<Reach | "ALL">("ALL");
   const [shown, setShown] = useState(PAGE);
 
-  const filter = useMemo(() => ({ locationIds, groups, tiers: tierKeys, windowDays, includeFrozen, channel }), [locationIds, groups, tierKeys, windowDays, includeFrozen, channel]);
+  // The narrowing that is really in force: a choice with nothing picked does nothing, and
+  // "when they cancelled" only exists while cancelled members are on the list.
+  const rules = useMemo(() => {
+    const out: AudienceRules = {};
+    for (const key of RULE_KEYS) {
+      const c = ruleChoices[key];
+      if (c.mode === "ANY" || c.values.length === 0 || (key === "cancelled" && !groups.includes("CANCELLED"))) continue;
+      out[key] = { mode: c.mode, values: c.values };
+    }
+    return out;
+  }, [ruleChoices, groups]);
+  const filter = useMemo(() => ({ locationIds, groups, tiers: tierKeys, windowDays, includeFrozen, channel, rules }), [locationIds, groups, tierKeys, windowDays, includeFrozen, channel, rules]);
   const filterKey = JSON.stringify(filter);
   const excludeKey = excludeIds.join(",");
 
@@ -162,6 +224,30 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
   }, [anyWaiting, refreshBroadcasts]);
 
   const toggle = <T,>(list: T[], v: T) => (list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
+
+  // What can be picked for each way of narrowing, with how many people in the chosen groups have it.
+  const facets = counts?.facets;
+  const leagueOptions = useMemo(() => facets?.league ?? [], [facets]);
+  const leagueName = useCallback((key: string) => leagueOptions.find((l) => l.key === key)?.label ?? "a league", [leagueOptions]);
+  const ruleOptions = useMemo((): Record<RuleKey, RuleOption[]> => {
+    const withUnknown = (list: RuleOption[], counted: Record<string, number> | undefined, label: string) => (counted?.[UNKNOWN] ? [...list, { value: UNKNOWN, label, count: counted[UNKNOWN] }] : list);
+    const states = Object.entries(facets?.state ?? {}).filter(([code]) => code !== UNKNOWN).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    return {
+      cancelled: withUnknown(CANCEL_BUCKETS.map((b) => ({ value: b.key, label: b.label, count: facets?.cancelled[b.key] ?? 0 })), facets?.cancelled, "No date on file"),
+      state: withUnknown(states.map(([code, count]) => ({ value: code, label: code, count, title: US_STATES[code] })), facets?.state, "Not on file"),
+      age: withUnknown(AGE_BANDS.map((b) => ({ value: b.key, label: b.label, count: facets?.age[b.key] ?? 0 })), facets?.age, "Not on file"),
+      league: leagueOptions.map((l) => ({ value: l.key, label: l.past ? l.label : `${l.label} (running now)`, count: l.count })),
+    };
+  }, [facets, leagueOptions]);
+  const setRuleMode = (key: RuleKey, mode: RuleChoice["mode"]) =>
+    setRuleChoices((v) => {
+      // Asking about leagues starts with the past ones picked, which is the usual question.
+      const values = key === "league" && mode !== "ANY" && v.league.values.length === 0 ? leagueOptions.filter((l) => l.past).map((l) => l.key) : v[key].values;
+      return { ...v, [key]: { mode, values } };
+    });
+  const toggleRuleValue = (key: RuleKey, value: string) => setRuleChoices((v) => ({ ...v, [key]: { ...v[key], values: toggle(v[key].values, value) } }));
+  const ruleLines = useMemo(() => describeRules(rules, leagueName), [rules, leagueName]);
+  const rulesInUse = RULE_KEYS.filter((k) => ruleChoices[k].mode !== "ANY" && (k !== "cancelled" || groups.includes("CANCELLED"))).length;
   const locName = (id: string) => locations.find((l) => l.id === id)?.shortName ?? "";
   const isEmail = channel === "EMAIL";
   const channelOff = isEmail ? !comms.emailEnabled : !comms.smsEnabled;
@@ -202,6 +288,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
       setSubject("");
       setBody("");
       setExcludeIds([]);
+      setRuleChoices(NO_RULES);
       setSchedule(false);
       setScheduledFor("");
       await refreshBroadcasts();
@@ -242,8 +329,8 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
 
   function downloadCsv() {
     const cell = (v: string | number | null) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-    const head = ["Name", "Email", "Phone", "Location", "Group", "Usage", `Visits (${windowDays} days)`, "Last visit", "Status"];
-    const lines = recipients.map((r) => [r.name, r.email, r.phone, locName(r.locationId), GROUP_LABEL[r.group], r.tier ? tiers.find((t) => t.key === r.tier)?.label ?? "" : "", r.visits ?? "", r.lastVisitAt ? r.lastVisitAt.slice(0, 10) : "", REACH_LABEL[r.reach]].map(cell).join(","));
+    const head = ["Name", "Email", "Phone", "Location", "Group", "Usage", `Visits (${windowDays} days)`, "Last visit", "Home state", "Age", "Cancelled on", "Leagues", "Status"];
+    const lines = recipients.map((r) => [r.name, r.email, r.phone, locName(r.locationId), GROUP_LABEL[r.group], r.tier ? tiers.find((t) => t.key === r.tier)?.label ?? "" : "", r.visits ?? "", r.lastVisitAt ? r.lastVisitAt.slice(0, 10) : "", r.state ?? "", r.age ?? "", r.cancelledAt ? r.cancelledAt.slice(0, 10) : "", r.leagues.map(leagueName).join("; "), REACH_LABEL[r.reach]].map(cell).join(","));
     const blob = new Blob([[head.map(cell).join(","), ...lines].join("\n")], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -326,6 +413,24 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
                 </div>
               </div>
             )}
+
+            {groups.length > 0 && (
+              <div className="mt-4 rounded-apple bg-apple-fill-secondary p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-apple-xs font-medium text-apple-text-secondary"><ListFilter className="h-3.5 w-3.5" /> Narrow it down (optional)</div>
+                  {rulesInUse > 0 && <button type="button" className="text-apple-xs font-medium text-apple-blue hover:underline" onClick={() => setRuleChoices(NO_RULES)}>Clear all</button>}
+                </div>
+                <p className="mt-1 text-[11px] text-apple-text-tertiary">Choose <strong className="font-semibold">Only</strong> to keep just the people you pick, or <strong className="font-semibold">Leave out</strong> to send to everyone but them. You can use several at once. The numbers are people in the groups above.</p>
+                <div className="mt-3 divide-y divide-apple-divider">
+                  {groups.includes("CANCELLED") && (
+                    <RuleRow title="When they cancelled" hint="Cancelled members only. Current members and guests are not affected." choice={ruleChoices.cancelled} options={ruleOptions.cancelled} emptyText="No cancelled members here." onMode={(m) => setRuleMode("cancelled", m)} onToggle={(v) => toggleRuleValue("cancelled", v)} />
+                  )}
+                  <RuleRow title="Home state" hint="From the address on their account." choice={ruleChoices.state} options={ruleOptions.state} emptyText="Nobody in these groups has a home state on file." onMode={(m) => setRuleMode("state", m)} onToggle={(v) => toggleRuleValue("state", v)} />
+                  <RuleRow title="Age" hint="From their date of birth, as of today." choice={ruleChoices.age} options={ruleOptions.age} emptyText="Nobody in these groups has a date of birth on file." onMode={(m) => setRuleMode("age", m)} onToggle={(v) => toggleRuleValue("age", v)} />
+                  <RuleRow title="Played in a league" hint="People who joined a league, past or running now." choice={ruleChoices.league} options={ruleOptions.league} emptyText="Nobody in these groups has been in a league." onMode={(m) => setRuleMode("league", m)} onToggle={(v) => toggleRuleValue("league", v)} />
+                </div>
+              </div>
+            )}
           </Card>
 
           {/* ── What ── */}
@@ -392,13 +497,19 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
                   {locations.length > 1 && locationIds.map((id) => (
                     <div key={id} className="flex justify-between gap-3"><dt className="text-apple-text-tertiary">at {locName(id)}</dt><dd className="tabular-nums text-apple-text-secondary">{n(counts.byLocation[id]?.willSend ?? 0)}</dd></div>
                   ))}
-                  {(counts.optedOut > 0 || counts.noAddress > 0 || counts.duplicates > 0 || counts.excluded > 0) && <div className="my-2 border-t border-apple-divider" />}
+                  {(counts.narrowedOut > 0 || counts.optedOut > 0 || counts.noAddress > 0 || counts.duplicates > 0 || counts.excluded > 0) && <div className="my-2 border-t border-apple-divider" />}
+                  {counts.narrowedOut > 0 && <div className="flex justify-between gap-3"><dt className="text-apple-text-secondary">Left out: by narrowing it down</dt><dd className="tabular-nums text-apple-text-secondary">{n(counts.narrowedOut)}</dd></div>}
                   {counts.optedOut > 0 && <div className="flex justify-between gap-3"><dt className="text-apple-text-secondary">Left out: taken off {isEmail ? "email" : "texts"}</dt><dd className="tabular-nums text-apple-orange">{n(counts.optedOut)}</dd></div>}
                   {counts.noAddress > 0 && <div className="flex justify-between gap-3"><dt className="text-apple-text-secondary">Left out: no {isEmail ? "email address" : "mobile number"}</dt><dd className="tabular-nums text-apple-text-secondary">{n(counts.noAddress)}</dd></div>}
                   {counts.duplicates > 0 && <div className="flex justify-between gap-3"><dt className="text-apple-text-secondary">Left out: same {isEmail ? "address" : "number"} as someone else</dt><dd className="tabular-nums text-apple-text-secondary">{n(counts.duplicates)}</dd></div>}
                   {counts.excluded > 0 && <div className="flex justify-between gap-3"><dt className="text-apple-text-secondary">Removed by you</dt><dd className="tabular-nums text-apple-text-secondary">{n(counts.excluded)} <button type="button" className="ml-1 font-medium text-apple-blue hover:underline" onClick={() => setExcludeIds([])}>undo</button></dd></div>}
                   {counts.excluded > 0 && <div className="flex justify-end"><button type="button" disabled={removing} className="font-medium text-apple-red hover:underline disabled:opacity-50" onClick={removeForGood}>Take them off {isEmail ? "email" : "texts"} for good</button></div>}
                 </dl>
+              )}
+              {ruleLines.length > 0 && (
+                <ul className="mt-3 space-y-1 rounded-apple-sm bg-apple-fill-secondary p-2 text-[11px] text-apple-text-secondary">
+                  {ruleLines.map((line) => <li key={line}>{line}</li>)}
+                </ul>
               )}
               {!isEmail && counts && counts.matched > 0 && willSend < counts.matched * 0.2 && (
                 <p className="mt-3 rounded-apple-sm bg-apple-orange/10 p-2 text-apple-xs text-apple-text">Only {n(willSend)} of these {n(counts.matched)} people will get a text. The list below shows why each of the others is left out.</p>
@@ -471,6 +582,9 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
                 <th className="px-3 py-2 text-left">{isEmail ? "Email" : "Mobile"}</th>
                 {locations.length > 1 && <th className="px-3 py-2 text-left">Location</th>}
                 <th className="px-3 py-2 text-left">Group</th>
+                {rules.state && <th className="px-3 py-2 text-left">State</th>}
+                {rules.age && <th className="px-3 py-2 text-right">Age</th>}
+                {rules.league && <th className="px-3 py-2 text-left">League</th>}
                 <th className="px-3 py-2 text-right">Visits, {windowDays} days</th>
                 <th className="px-3 py-2 text-left">Status</th>
               </tr>
@@ -486,14 +600,17 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
                     <td className="px-3 py-2 font-medium text-apple-text">{r.name}</td>
                     <td className="px-3 py-2">{(isEmail ? r.email : r.phone) || "—"}</td>
                     {locations.length > 1 && <td className="px-3 py-2">{locName(r.locationId)}</td>}
-                    <td className="px-3 py-2">{GROUP_LABEL[r.group]}{r.tier ? ` · ${tiers.find((t) => t.key === r.tier)?.label.toLowerCase()}` : ""}{r.status === "FROZEN" ? " · frozen" : ""}</td>
+                    <td className="px-3 py-2">{GROUP_LABEL[r.group]}{r.tier ? ` · ${tiers.find((t) => t.key === r.tier)?.label.toLowerCase()}` : ""}{r.status === "FROZEN" ? " · frozen" : ""}{r.cancelledAt ? ` · ${monthYear(r.cancelledAt)}` : ""}</td>
+                    {rules.state && <td className="px-3 py-2">{r.state ?? "—"}</td>}
+                    {rules.age && <td className="px-3 py-2 text-right tabular-nums">{r.age ?? "—"}</td>}
+                    {rules.league && <td className="px-3 py-2">{r.leagues.map(leagueName).join(", ") || "—"}</td>}
                     <td className="px-3 py-2 text-right tabular-nums">{r.visits ?? "—"}</td>
                     <td className="px-3 py-2"><Badge tone={REACH_TONE[r.reach]} size="sm">{REACH_LABEL[r.reach]}</Badge></td>
                   </tr>
                 );
               })}
               {visible.length === 0 && (
-                <tr><td colSpan={7} className="px-5 py-10 text-center text-apple-text-secondary">{loading ? "Loading the list…" : groups.length === 0 ? "Pick a group above to build the list." : "Nobody matches."}</td></tr>
+                <tr><td colSpan={10} className="px-5 py-10 text-center text-apple-text-secondary">{loading ? "Loading the list…" : groups.length === 0 ? "Pick a group above to build the list." : ruleLines.length > 0 ? "Nobody matches. Try loosening what you narrowed it down by." : "Nobody matches."}</td></tr>
               )}
             </tbody>
           </table>
@@ -528,6 +645,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
                       <div className="mt-0.5 text-apple-xs text-apple-text-secondary">
                         {when(b.batchAt)}{b.sentBy ? ` · ${b.sentBy}` : ""} · {b.groups.map((g) => GROUP_LABEL[g].toLowerCase()).join(", ") || "list"}{b.tiers.length && b.tiers.length < tiers.length ? ` (${b.tiers.map((k) => tiers.find((t) => t.key === k)?.label.toLowerCase()).join(", ")})` : ""} · {b.locationIds.map(locName).filter(Boolean).join(", ")}
                       </div>
+                      {b.rulesSummary.length > 0 && <div className="mt-0.5 text-apple-xs text-apple-text-tertiary">{b.rulesSummary.join(" · ")}</div>}
                     </div>
                     <div className="flex shrink-0 items-center gap-3 text-apple-xs tabular-nums">
                       <span className="text-apple-green">{n(b.progress.sent)} sent</span>
@@ -560,6 +678,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
       >
         <dl className="space-y-2 text-apple-sm">
           <div className="flex justify-between gap-4"><dt className="text-apple-text-secondary">To</dt><dd className="text-right text-apple-text">{groupSummary || "nobody"} at {locationIds.map(locName).join(" and ")}</dd></div>
+          {ruleLines.length > 0 && <div className="flex justify-between gap-4"><dt className="shrink-0 text-apple-text-secondary">Narrowed to</dt><dd className="space-y-0.5 text-right text-apple-text">{ruleLines.map((line) => <div key={line}>{line}</div>)}</dd></div>}
           {isEmail && <div className="flex justify-between gap-4"><dt className="text-apple-text-secondary">Subject</dt><dd className="text-right text-apple-text">{subject}</dd></div>}
           <div className="flex justify-between gap-4"><dt className="text-apple-text-secondary">When</dt><dd className="text-right text-apple-text">{schedule && scheduledFor ? when(new Date(scheduledFor).toISOString()) : `Starting within ${pace.minutes} minutes, about ${minutes} minutes to finish`}</dd></div>
         </dl>

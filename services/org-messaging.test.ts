@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { emailTemplateHtml, estimateMinutes, normalizeAudienceInput, resolveReach } from "./org-messaging.service";
+import { applyRules, emailTemplateHtml, estimateMinutes, normalizeAudienceInput, resolveReach } from "./org-messaging.service";
 import { isRateLimitError } from "./marketing.service";
 import { countByTier, usageTier } from "./member-usage.service";
 import { buildEmailHtml } from "@/lib/notify";
@@ -7,7 +7,7 @@ import { buildEmailHtml } from "@/lib/notify";
 type Person = Parameters<typeof resolveReach>[0][number];
 const person = (over: Partial<Person>): Person => ({
   id: "m1", name: "Alex Able", email: "alex@example.com", phone: "(502) 555-0101", locationId: "loc1", group: "MEMBERS", status: "ACTIVE",
-  tier: "LIGHT", visits: 2, lastVisitAt: null, optIn: true, ...over,
+  tier: "LIGHT", visits: 2, lastVisitAt: null, state: "KY", age: 40, cancelledAt: null, leagues: [], optIn: true, ...over,
 });
 
 describe("resolveReach", () => {
@@ -68,12 +68,67 @@ describe("resolveReach", () => {
 describe("normalizeAudienceInput", () => {
   it("keeps only the locations this admin may message", () => {
     const input = normalizeAudienceInput({ locationIds: ["mine", "someone-elses"], groups: ["MEMBERS", "EVERYONE"], tiers: ["HEAVY", "MADE_UP"], windowDays: 60, includeFrozen: true, channel: "SMS" }, ["mine"]);
-    expect(input).toEqual({ locationIds: ["mine"], groups: ["MEMBERS"], tiers: ["HEAVY"], windowDays: 60, includeFrozen: true, channel: "SMS", excludeIds: [] });
+    expect(input).toEqual({ locationIds: ["mine"], groups: ["MEMBERS"], tiers: ["HEAVY"], windowDays: 60, includeFrozen: true, channel: "SMS", rules: {}, excludeIds: [] });
   });
 
   it("falls back to safe values for anything missing or malformed", () => {
-    expect(normalizeAudienceInput(null, ["mine"])).toEqual({ locationIds: [], groups: [], tiers: [], windowDays: 30, includeFrozen: false, channel: "EMAIL", excludeIds: [] });
+    expect(normalizeAudienceInput(null, ["mine"])).toEqual({ locationIds: [], groups: [], tiers: [], windowDays: 30, includeFrozen: false, channel: "EMAIL", rules: {}, excludeIds: [] });
     expect(normalizeAudienceInput({ windowDays: 7, channel: "PUSH", includeFrozen: "yes", locationIds: "mine" }, ["mine"]).windowDays).toBe(30);
+  });
+});
+
+describe("applyRules", () => {
+  const now = new Date("2026-12-16T12:00:00Z");
+  const ids = (list: Person[]) => list.map((c) => c.id).sort();
+  const crowd = [
+    person({ id: "member-ky", email: "a@example.com", state: "KY", age: 40 }),
+    person({ id: "member-in-teen", email: "b@example.com", state: "IN", age: 16 }),
+    person({ id: "member-no-state", email: "c@example.com", state: null, age: null }),
+    person({ id: "left-last-week", email: "d@example.com", group: "CANCELLED", status: "CANCELLED", state: "KY", age: 30, cancelledAt: "2026-12-09T00:00:00Z" }),
+    person({ id: "left-last-year", email: "e@example.com", group: "CANCELLED", status: "CANCELLED", state: "IN", age: 52, cancelledAt: "2025-11-01T00:00:00Z", leagues: ["LEGACY"] }),
+    person({ id: "guest-league", email: "f@example.com", group: "GUESTS", status: "VISITOR", state: "IN", age: 28, leagues: ["league1"] }),
+  ];
+
+  it("changes nothing when no rule is set", () => {
+    expect(applyRules(crowd, {}, "EMAIL", now)).toBe(crowd);
+    expect(applyRules(crowd, normalizeAudienceInput({ rules: { state: { mode: "ONLY", values: [] } } }, []).rules, "EMAIL", now)).toBe(crowd);
+  });
+
+  it("keeps only the home states picked, and can keep the people with no state on file", () => {
+    expect(ids(applyRules(crowd, { state: { mode: "ONLY", values: ["KY"] } }, "EMAIL", now))).toEqual(["left-last-week", "member-ky"]);
+    expect(ids(applyRules(crowd, { state: { mode: "ONLY", values: ["KY", "UNKNOWN"] } }, "EMAIL", now))).toEqual(["left-last-week", "member-ky", "member-no-state"]);
+  });
+
+  it("leaves out an age group without dropping people whose age is not on file", () => {
+    expect(ids(applyRules(crowd, { age: { mode: "EXCEPT", values: ["U18"] } }, "EMAIL", now))).toEqual(["guest-league", "left-last-week", "left-last-year", "member-ky", "member-no-state"]);
+  });
+
+  it("applies how long ago they cancelled to cancelled members only", () => {
+    // Only recent cancellations: current members and guests are untouched by this rule.
+    expect(ids(applyRules(crowd, { cancelled: { mode: "ONLY", values: ["D30"] } }, "EMAIL", now))).toEqual(["guest-league", "left-last-week", "member-in-teen", "member-ky", "member-no-state"]);
+    expect(ids(applyRules(crowd, { cancelled: { mode: "EXCEPT", values: ["D30", "M1_3"] } }, "EMAIL", now))).toEqual(["guest-league", "left-last-year", "member-in-teen", "member-ky", "member-no-state"]);
+  });
+
+  it("picks people by the leagues they were in, either way round", () => {
+    expect(ids(applyRules(crowd, { league: { mode: "ONLY", values: ["LEGACY", "league1"] } }, "EMAIL", now))).toEqual(["guest-league", "left-last-year"]);
+    expect(ids(applyRules(crowd, { league: { mode: "ONLY", values: ["LEGACY"] } }, "EMAIL", now))).toEqual(["left-last-year"]);
+    expect(ids(applyRules(crowd, { league: { mode: "EXCEPT", values: ["league1"] } }, "EMAIL", now))).not.toContain("guest-league");
+  });
+
+  it("combines rules: every one of them has to agree", () => {
+    const out = applyRules(crowd, { state: { mode: "ONLY", values: ["IN"] }, age: { mode: "EXCEPT", values: ["U18"] }, league: { mode: "EXCEPT", values: ["LEGACY"] } }, "EMAIL", now);
+    expect(ids(out)).toEqual(["guest-league"]);
+  });
+
+  it("keeps someone left out on purpose from coming back through a second record with the same address", () => {
+    const twice = [
+      person({ id: "player", email: "same@example.com", leagues: ["league1"] }),
+      person({ id: "old-guest-record", email: " Same@Example.com", group: "GUESTS", status: "VISITOR" }),
+      person({ id: "someone-else", email: "other@example.com" }),
+    ];
+    expect(ids(applyRules(twice, { league: { mode: "EXCEPT", values: ["league1"] } }, "EMAIL", now))).toEqual(["someone-else"]);
+    // "Only" does not spread that way: the second record simply is not a match.
+    expect(ids(applyRules(twice, { league: { mode: "ONLY", values: ["league1"] } }, "EMAIL", now))).toEqual(["player"]);
   });
 });
 
