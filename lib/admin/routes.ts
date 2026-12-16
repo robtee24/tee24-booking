@@ -168,184 +168,260 @@ export const adminRoutes = {
 export type NavIcon =
   | "dashboard" | "calendar" | "users" | "card" | "megaphone" | "settings"
   | "building" | "map-pin" | "shield" | "app-window" | "bell" | "check-square" | "wrench"
-  | "door-open" | "log-in" | "inbox" | "smartphone" | "trophy" | "user-x" | "alert";
+  | "door-open" | "log-in" | "inbox" | "smartphone" | "trophy" | "user-x" | "alert" | "shopping-bag";
 
 export type NavLeaf = {
   label: string;
   href: (slug: string) => string;
   /** Highlight only on exact match (for section "overview" pages) */
   exact?: boolean;
+  /** Other words people look for this page by (menu search only; never shown). */
+  keywords?: string;
 };
+
+/** The menu is read in short groups rather than one long list. */
+export type NavGroupKey = string;
+export type NavGroup = { key: NavGroupKey; label: string };
 
 export type NavSection = {
   key: string;
   label: string;
   icon: NavIcon;
+  /** Which group of the location menu the section sits in (see LOCATION_NAV_GROUPS). */
+  group: NavGroupKey;
   /** Landing page for the section (used by the mobile tab bar) */
   href: (slug: string) => string;
+  /** Any page under this path belongs to the section, even one with no menu entry of its own. */
+  root?: (slug: string) => string;
   items: NavLeaf[];
+  keywords?: string;
 };
 
-/** Per-location information architecture. */
+/** Groups of the location menu, in the order they are shown. */
+export const LOCATION_NAV_GROUPS: NavGroup[] = [
+  { key: "daily", label: "Daily" },
+  { key: "members", label: "Members" },
+  { key: "business", label: "Business" },
+  { key: "setup", label: "Support & setup" },
+];
+
+/**
+ * Per-location information architecture.
+ *
+ * Labels are sentence case. Inside a section the pages used most come first and
+ * its settings page comes last.
+ */
 export const LOCATION_NAV: NavSection[] = [
+  // ── Daily ───────────────────────────────────────────────────────────────
   {
     key: "dashboard",
     label: "Dashboard",
     icon: "dashboard",
+    group: "daily",
     href: adminRoutes.loc.dashboard,
     items: [],
+    keywords: "home today",
   },
   {
     key: "check-ins",
-    label: "Check Ins",
+    label: "Check-ins",
     icon: "log-in",
+    group: "daily",
     href: adminRoutes.loc.checkIns,
     items: [],
+    keywords: "check ins visits door unlock",
   },
   {
     key: "scheduling",
     label: "Scheduling",
     icon: "calendar",
+    group: "daily",
     href: adminRoutes.loc.scheduling.bookings,
+    root: adminRoutes.loc.scheduling.root,
     items: [
-      { label: "Bookings", href: adminRoutes.loc.scheduling.bookings },
-      { label: "Bays", href: adminRoutes.loc.scheduling.bays },
-      { label: "Booking settings", href: adminRoutes.loc.scheduling.settings },
-      { label: "Notifications", href: adminRoutes.loc.scheduling.notifications },
-      { label: "Maintenance", href: adminRoutes.loc.scheduling.maintenance },
+      { label: "Bookings", href: adminRoutes.loc.scheduling.bookings, keywords: "reservations calendar tee times" },
+      { label: "Bays", href: adminRoutes.loc.scheduling.bays, keywords: "simulators" },
       { label: "Events", href: adminRoutes.loc.scheduling.events },
+      { label: "Maintenance", href: adminRoutes.loc.scheduling.maintenance, keywords: "block bay closed" },
+      { label: "Notifications", href: adminRoutes.loc.scheduling.notifications, keywords: "reminders confirmation texts emails" },
+      { label: "Booking settings", href: adminRoutes.loc.scheduling.settings, keywords: "rules limits duration" },
     ],
   },
+
+  // ── Members ─────────────────────────────────────────────────────────────
   {
     key: "members",
     label: "Members",
     icon: "users",
+    group: "members",
     href: adminRoutes.loc.members.list,
+    root: adminRoutes.loc.members.root,
     items: [
-      { label: "List", href: adminRoutes.loc.members.list },
+      { label: "All members", href: adminRoutes.loc.members.list, keywords: "list people find search" },
       { label: "Alerts", href: adminRoutes.loc.members.alerts },
-      { label: "Memberships", href: adminRoutes.loc.members.memberships },
-      { label: "Documents", href: adminRoutes.loc.members.documents },
-      { label: "Attendance", href: adminRoutes.loc.members.attendance },
+      { label: "Memberships", href: adminRoutes.loc.members.memberships, keywords: "plans pricing" },
+      { label: "Documents", href: adminRoutes.loc.members.documents, keywords: "waivers agreements signatures" },
+      { label: "Attendance", href: adminRoutes.loc.members.attendance, keywords: "visits heatmap" },
       { label: "Tags", href: adminRoutes.loc.members.tags },
-      { label: "Custom Fields", href: adminRoutes.loc.members.customFields },
-      { label: "Member Settings", href: adminRoutes.loc.members.settings },
+      { label: "Custom fields", href: adminRoutes.loc.members.customFields },
+      { label: "Member settings", href: adminRoutes.loc.members.settings, keywords: "import merge duplicates" },
     ],
   },
   {
     key: "cancellations",
-    label: "Cancellation Requests",
+    label: "Cancellation requests",
     icon: "user-x",
+    group: "members",
     href: adminRoutes.loc.cancellations,
     items: [],
+    keywords: "cancel quit leaving",
   },
+
+  // ── Business ────────────────────────────────────────────────────────────
   {
     key: "billing",
     label: "Billing",
     icon: "card",
+    group: "business",
     href: adminRoutes.loc.billing.root,
+    root: adminRoutes.loc.billing.root,
     items: [
-      { label: "Overview", href: adminRoutes.loc.billing.root, exact: true },
+      { label: "Overview", href: adminRoutes.loc.billing.root, exact: true, keywords: "revenue" },
       { label: "Today", href: adminRoutes.loc.billing.today },
       { label: "This month", href: adminRoutes.loc.billing.month },
-      { label: "Payments", href: adminRoutes.loc.billing.payments },
-      { label: "Recurring", href: adminRoutes.loc.billing.recurring },
-      { label: "Discounts", href: adminRoutes.loc.billing.discounts },
-      { label: "Accounting", href: adminRoutes.loc.billing.accounting },
-      { label: "Card accounts", href: adminRoutes.loc.billing.cardAccounts },
-      { label: "Settings", href: adminRoutes.loc.billing.settings },
+      { label: "Payments", href: adminRoutes.loc.billing.payments, keywords: "invoices charges refunds" },
+      { label: "Recurring", href: adminRoutes.loc.billing.recurring, keywords: "subscriptions renewals" },
+      { label: "Discounts", href: adminRoutes.loc.billing.discounts, keywords: "promo codes coupons" },
+      { label: "Accounting", href: adminRoutes.loc.billing.accounting, keywords: "export quickbooks" },
+      { label: "Card accounts", href: adminRoutes.loc.billing.cardAccounts, keywords: "square" },
+      { label: "Billing settings", href: adminRoutes.loc.billing.settings, keywords: "dunning retries square" },
     ],
   },
   {
     key: "sales",
     label: "Sales",
-    icon: "card",
+    icon: "shopping-bag",
+    group: "business",
     href: adminRoutes.loc.sales.root,
+    root: adminRoutes.loc.sales.root,
     items: [
-      { label: "New Sale", href: adminRoutes.loc.sales.root, exact: true },
-      { label: "Sales", href: adminRoutes.loc.sales.list },
-      { label: "Products", href: adminRoutes.loc.sales.products },
-      { label: "Gift Cards", href: adminRoutes.loc.sales.giftCards },
-      { label: "Report", href: adminRoutes.loc.sales.report },
+      { label: "New sale", href: adminRoutes.loc.sales.root, exact: true, keywords: "sell checkout register" },
+      { label: "Sales history", href: adminRoutes.loc.sales.list },
+      { label: "Products", href: adminRoutes.loc.sales.products, keywords: "inventory items" },
+      { label: "Gift cards", href: adminRoutes.loc.sales.giftCards },
+      { label: "Sales report", href: adminRoutes.loc.sales.report },
     ],
   },
   {
     key: "marketing",
     label: "Marketing",
     icon: "megaphone",
+    group: "business",
     href: adminRoutes.loc.marketing.root,
+    root: adminRoutes.loc.marketing.root,
     items: [
-      { label: "Dashboard", href: adminRoutes.loc.marketing.root, exact: true },
-      { label: "Visitors", href: adminRoutes.loc.marketing.visitors },
-      { label: "Messaging", href: adminRoutes.loc.marketing.messaging },
-      { label: "Inbox", href: adminRoutes.loc.marketing.inbox },
-      { label: "Templates", href: adminRoutes.loc.marketing.templates },
-      { label: "Automations", href: adminRoutes.loc.marketing.automations },
+      { label: "Overview", href: adminRoutes.loc.marketing.root, exact: true },
+      { label: "Visitors", href: adminRoutes.loc.marketing.visitors, keywords: "leads prospects" },
+      { label: "Messaging", href: adminRoutes.loc.marketing.messaging, keywords: "send email text sms campaign" },
+      { label: "Inbox", href: adminRoutes.loc.marketing.inbox, keywords: "replies conversations" },
+      { label: "Templates", href: adminRoutes.loc.marketing.templates, keywords: "welcome system messages wording" },
+      { label: "Automations", href: adminRoutes.loc.marketing.automations, keywords: "flows drip" },
       { label: "Referrals", href: adminRoutes.loc.marketing.referrals },
-      { label: "Signup Forms", href: adminRoutes.loc.marketing.signupForms },
-      { label: "Settings", href: adminRoutes.loc.marketing.settings },
+      { label: "Signup forms", href: adminRoutes.loc.marketing.signupForms, keywords: "join enroll" },
+      { label: "Marketing settings", href: adminRoutes.loc.marketing.settings, keywords: "quo phone number sender" },
     ],
   },
+
+  // ── Support & setup ─────────────────────────────────────────────────────
   {
     key: "troubleshoot",
     label: "Troubleshoot",
     icon: "wrench",
+    group: "setup",
     href: adminRoutes.loc.troubleshoot,
     items: [
-      { label: "Bays & remote", href: adminRoutes.loc.troubleshoot, exact: true },
-      { label: "Bay Alerts", href: adminRoutes.loc.bayAlerts },
+      { label: "Bays & remote", href: adminRoutes.loc.troubleshoot, exact: true, keywords: "restart pc simulator fix" },
+      { label: "Bay alerts", href: adminRoutes.loc.bayAlerts },
     ],
+    keywords: "help fix",
   },
   {
     key: "settings",
-    label: "Location Settings",
+    label: "Location settings",
     icon: "settings",
+    group: "setup",
     href: adminRoutes.loc.settings.details,
+    root: (slug: string) => `${adminRoutes.loc.root(slug)}/settings`,
     items: [
-      { label: "Details", href: adminRoutes.loc.settings.details, exact: true },
-      { label: "Hours", href: adminRoutes.loc.settings.hours },
-      { label: "Bay Kiosk", href: adminRoutes.loc.settings.bayApp },
-      { label: "Kisi Doors", href: adminRoutes.loc.settings.kisi },
-      { label: "Communications", href: adminRoutes.loc.settings.comms },
-      { label: "Tax", href: adminRoutes.loc.settings.tax },
-      { label: "Admins", href: adminRoutes.loc.settings.admins },
+      { label: "Details", href: adminRoutes.loc.settings.details, exact: true, keywords: "address name" },
+      { label: "Hours", href: adminRoutes.loc.settings.hours, keywords: "open close" },
+      { label: "Bay kiosk", href: adminRoutes.loc.settings.bayApp, keywords: "tablet" },
+      { label: "Kisi doors", href: adminRoutes.loc.settings.kisi, keywords: "door access lock" },
+      { label: "Communications", href: adminRoutes.loc.settings.comms, keywords: "email sms sender" },
+      { label: "Tax", href: adminRoutes.loc.settings.tax, keywords: "sales tax surcharge" },
+      { label: "Admins", href: adminRoutes.loc.settings.admins, keywords: "staff team" },
     ],
   },
 ];
 
-/** Which count a menu item shows next to its name (components/admin/AdminShell, services/admin-alerts.service). */
+/** Which count a menu item shows next to its name (components/admin/AdminSidebar, services/admin-alerts.service). */
 export type OrgNavAlert = "general" | "surveys" | "cancellations" | "unauthorizedPlayers";
-export type OrgNavSubItem = { label: string; href: string; exact?: boolean; alert?: OrgNavAlert };
-/** With `items`, the row opens a group in the menu and `href` is its first page. */
-export type OrgNavItem = { label: string; href: string; icon: NavIcon; exact?: boolean; items?: OrgNavSubItem[] };
+export type OrgNavSubItem = { label: string; href: string; exact?: boolean; alert?: OrgNavAlert; keywords?: string };
+export type OrgNavItem = {
+  label: string;
+  /** With `items`, the page the row's section opens on (its first page). */
+  href: string;
+  icon: NavIcon;
+  /** Which group of the company menu the page sits in (see ORG_NAV_GROUPS). */
+  group: NavGroupKey;
+  exact?: boolean;
+  /** With `items`, the row opens a section in the menu instead of a page. */
+  items?: OrgNavSubItem[];
+  keywords?: string;
+};
 
-/** Organization-level navigation (not tied to a location). */
+/** Groups of the company menu, in the order they are shown. */
+export const ORG_NAV_GROUPS: NavGroup[] = [
+  { key: "home", label: "" },
+  { key: "activity", label: "Activity" },
+  { key: "members", label: "Members" },
+  { key: "programs", label: "Programs" },
+  { key: "setup", label: "Setup" },
+];
+
+/** Company-level navigation (every location together; not tied to one). */
 export const ORG_NAV: OrgNavItem[] = [
-  { label: "Overview", href: adminRoutes.home(), icon: "dashboard", exact: true },
-  { label: "Members", href: adminRoutes.members(), icon: "users" },
-  { label: "Messaging", href: adminRoutes.messaging(), icon: "megaphone" },
-  { label: "Locations", href: adminRoutes.locations(), icon: "map-pin", exact: true },
-  { label: "Check Ins", href: adminRoutes.checkIns(), icon: "log-in" },
-  { label: "Door Access", href: adminRoutes.doorAccess(), icon: "door-open" },
-  { label: "Inbox", href: adminRoutes.inbox(), icon: "inbox" },
-  { label: "Mobile App", href: adminRoutes.mobileApp(), icon: "smartphone" },
-  { label: "League", href: adminRoutes.league(), icon: "trophy" },
-  { label: "Admins", href: adminRoutes.admins(), icon: "shield" },
-  { label: "Tasks", href: adminRoutes.tasks(), icon: "check-square" },
+  { label: "Overview", href: adminRoutes.home(), icon: "dashboard", group: "home", exact: true, keywords: "home summary revenue" },
+
   {
     label: "Notifications",
     href: adminRoutes.notifications(),
     icon: "bell",
+    group: "activity",
     // Everything that asks for someone's attention. Each page counts what is still waiting on it.
     items: [
-      { label: "General", href: adminRoutes.notifications(), exact: true, alert: "general" },
-      { label: "Surveys", href: adminRoutes.surveys(), alert: "surveys" },
-      { label: "Cancellation Requests", href: adminRoutes.cancellations(), alert: "cancellations" },
-      { label: "Unauthorized Players", href: adminRoutes.unauthorizedPlayers(), alert: "unauthorizedPlayers" },
+      { label: "General", href: adminRoutes.notifications(), exact: true, alert: "general", keywords: "alerts unread clear" },
+      { label: "Surveys", href: adminRoutes.surveys(), alert: "surveys", keywords: "bay kiosk cleaning left behind damage feedback" },
+      { label: "Cancellation requests", href: adminRoutes.cancellations(), alert: "cancellations", keywords: "cancel quit leaving" },
+      { label: "Unauthorized players", href: adminRoutes.unauthorizedPlayers(), alert: "unauthorizedPlayers", keywords: "guests not paid" },
     ],
+    keywords: "alerts waiting",
   },
-  { label: "Bay Kiosk App", href: adminRoutes.bayApp(), icon: "app-window" },
-  { label: "Settings", href: adminRoutes.settings(), icon: "settings" },
+  { label: "Tasks", href: adminRoutes.tasks(), icon: "check-square", group: "activity", keywords: "to do" },
+  { label: "Inbox", href: adminRoutes.inbox(), icon: "inbox", group: "activity", keywords: "replies texts conversations" },
+
+  { label: "Members", href: adminRoutes.members(), icon: "users", group: "members", keywords: "find search people all locations" },
+  { label: "Check-ins", href: adminRoutes.checkIns(), icon: "log-in", group: "members", keywords: "check ins visits door unlock" },
+  { label: "Door access", href: adminRoutes.doorAccess(), icon: "door-open", group: "members", keywords: "kisi lock" },
+
+  { label: "Messaging", href: adminRoutes.messaging(), icon: "megaphone", group: "programs", keywords: "send email text sms opt out" },
+  { label: "League", href: adminRoutes.league(), icon: "trophy", group: "programs", keywords: "scores standings" },
+  { label: "Mobile app", href: adminRoutes.mobileApp(), icon: "smartphone", group: "programs", keywords: "ios android push" },
+
+  { label: "Locations", href: adminRoutes.locations(), icon: "map-pin", group: "setup", exact: true, keywords: "clubs sites" },
+  { label: "Admins", href: adminRoutes.admins(), icon: "shield", group: "setup", keywords: "staff team roles permissions" },
+  { label: "Bay kiosk app", href: adminRoutes.bayApp(), icon: "app-window", group: "setup", keywords: "tablet installer" },
+  { label: "Settings", href: adminRoutes.settings(), icon: "settings", group: "setup", keywords: "organization email sms audit log health" },
 ];
 
 /** Sections shown in the mobile bottom tab bar when inside a location. */
@@ -372,13 +448,25 @@ export function isPathActive(pathname: string | null, href: string, exact = fals
   return pathname === href || pathname.startsWith(href + "/");
 }
 
+/** Is the page somewhere inside this section of the location menu? */
+export function isSectionActive(pathname: string | null, section: NavSection, slug: string): boolean {
+  if (!section.items.length) return isPathActive(pathname, section.href(slug));
+  if (section.items.some((i) => isPathActive(pathname, i.href(slug), i.exact))) return true;
+  return section.root ? isPathActive(pathname, section.root(slug)) : false;
+}
+
+/** The section of the location menu the page is in, if any. */
+export function activeSectionKey(pathname: string | null, slug: string): string | null {
+  return LOCATION_NAV.find((s) => isSectionActive(pathname, s, slug))?.key ?? null;
+}
+
 /** Human-readable labels for URL segments (used by breadcrumbs). */
 export const SEGMENT_LABELS: Record<string, string> = {
   admin: "Admin",
   locations: "Locations",
   dashboard: "Dashboard",
   troubleshoot: "Troubleshoot",
-  "bay-alerts": "Bay Alerts",
+  "bay-alerts": "Bay alerts",
   scheduling: "Scheduling",
   bookings: "Bookings",
   bays: "Bays",
@@ -392,7 +480,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   documents: "Documents",
   attendance: "Attendance",
   tags: "Tags",
-  "custom-fields": "Custom Fields",
+  "custom-fields": "Custom fields",
   billing: "Billing",
   today: "Today",
   payments: "Payments",
@@ -406,34 +494,34 @@ export const SEGMENT_LABELS: Record<string, string> = {
   templates: "Templates",
   automations: "Automations",
   referrals: "Referrals",
-  "signup-forms": "Signup Forms",
+  "signup-forms": "Signup forms",
   settings: "Settings",
   hours: "Hours",
-  "bay-app": "Bay Kiosk",
-  kisi: "Kisi Doors",
+  "bay-app": "Bay kiosk",
+  kisi: "Kisi doors",
   comms: "Communications",
   tax: "Tax",
   admins: "Admins",
   franchise: "Franchise",
   tasks: "Tasks",
-  "audit-log": "Audit Log",
-  health: "Integration Health",
+  "audit-log": "Audit log",
+  health: "Integration health",
   migration: "Migration",
-  "churn-model": "Churn Model",
-  "check-ins": "Check Ins",
-  "unauthorized-players": "Unauthorized Players",
+  "churn-model": "Churn model",
+  "check-ins": "Check-ins",
+  "unauthorized-players": "Unauthorized players",
   surveys: "Surveys",
-  cancellations: "Cancellation Requests",
+  cancellations: "Cancellation requests",
   analytics: "Analytics",
-  "door-access": "Door Access",
+  "door-access": "Door access",
   sales: "Sales",
   products: "Products",
-  "gift-cards": "Gift Cards",
+  "gift-cards": "Gift cards",
   report: "Report",
   inbox: "Inbox",
   invoices: "Invoices",
   import: "Import",
-  merge: "Merge Duplicates",
+  merge: "Merge duplicates",
   email: "Email",
   family: "Family",
   notes: "Notes",

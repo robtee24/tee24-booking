@@ -19,6 +19,7 @@ import {
   Trophy,
   UserX,
   TriangleAlert,
+  ShoppingBag,
 } from "lucide-react";
 import type { NavIcon as NavIconName } from "@/lib/admin/routes";
 
@@ -43,6 +44,7 @@ const ICONS = {
   trophy: Trophy,
   "user-x": UserX,
   alert: TriangleAlert,
+  "shopping-bag": ShoppingBag,
 } as const;
 
 export function NavIcon({ name, className = "h-4 w-4" }: { name: NavIconName; className?: string }) {
