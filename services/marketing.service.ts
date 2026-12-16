@@ -11,6 +11,7 @@ import { buildMemberVars } from "./system-messages.service";
 import { ALL_LEAD_STAGES, type LeadStage } from "@/lib/chart-data";
 import { isSafeOutboundUrl } from "@/lib/outbound-url";
 import { unsubscribeUrl } from "@/lib/unsubscribe-link";
+import { isQuoOutOfCredits } from "@/lib/sms-errors";
 
 export type AudienceFilter = {
   locationId?: string;
@@ -314,6 +315,9 @@ function attachmentsFromUrls(urls?: string[]): EmailAttachment[] | undefined {
     .map((u) => ({ filename: decodeURIComponent(u.split("/").pop()?.split("?")[0] || "attachment"), path: u }));
 }
 
+/** How long a "send now" may keep sending while the browser waits; the rest of a long list is queued. */
+const BULK_INLINE_BUDGET_MS = 45_000;
+
 export async function sendBulk(input: SendBulkInput) {
   const prisma = getPrisma();
   const memberIds = await computeAudience({ ...input.audience, channel: input.channel });
@@ -355,6 +359,8 @@ export async function sendBulk(input: SendBulkInput) {
   let viaSms = 0;
   const now = new Date();
   const isScheduled = !!input.scheduledFor && input.scheduledFor > now;
+  const startedAt = Date.now();
+  let textsBlocked = false;
 
   for (const m of members) {
     try {
@@ -370,6 +376,9 @@ export async function sendBulk(input: SendBulkInput) {
       if (!scheduledFor && input.channel !== "EMAIL" && isQuietHours(now, m.location?.timezone)) {
         scheduledFor = nextQuietHoursEnd(now, m.location?.timezone);
       }
+      // A long list cannot all be sent while the browser waits: past the budget, the rest is queued and goes out
+      // on the five-minute run instead of being cut off part-way. The same when Quo has just refused a text for lack of credits.
+      if (!scheduledFor && (Date.now() - startedAt > BULK_INLINE_BUDGET_MS || (textsBlocked && input.channel !== "EMAIL"))) scheduledFor = now;
 
       const msg = await prisma.message.create({
         data: {
@@ -408,6 +417,14 @@ export async function sendBulk(input: SendBulkInput) {
 
       if (res.deferredUntil) {
         await prisma.message.update({ where: { id: msg.id }, data: { ...channelPatch, scheduledFor: res.deferredUntil } });
+        queued++;
+        continue;
+      }
+      // Refused for a reason that passes (out of credits, or sending too fast): keep it queued to be tried again, not failed.
+      const outOfCredits = !res.ok && input.channel !== "EMAIL" && isQuoOutOfCredits(res.error);
+      if (outOfCredits || (!res.ok && isRateLimitError(res.error))) {
+        await prisma.message.update({ where: { id: msg.id }, data: { ...channelPatch, scheduledFor: new Date(Date.now() + (outOfCredits ? NO_CREDIT_RETRY_MS : 60_000)), providerError: res.error ?? null } });
+        if (outOfCredits) textsBlocked = true;
         queued++;
         continue;
       }
@@ -501,14 +518,33 @@ export function isRateLimitError(error: string | null | undefined): boolean {
   return !!error && /rate.?limit|too many requests|\b429\b/i.test(error);
 }
 
+/** How long one sender holds a message while it is being sent, so a second sender running at the same time leaves it alone. */
+const SEND_LEASE_MS = 10 * 60_000;
+/** While Quo has no credits: how often a held text is tried again, and how long it is held before it is given up on. */
+const NO_CREDIT_RETRY_MS = 15 * 60_000;
+const NO_CREDIT_HOLD_MS = 24 * 3_600_000;
+
+type QueueChannel = "EMAIL" | "SMS" | "PUSH";
+
 /**
  * Cron: deliver QUEUED outbound messages whose scheduledFor has passed.
- * Suggested schedule: every 5 minutes. Returns number of messages processed.
+ * Runs every 5 minutes, and once straight after a mass message is queued. Returns the number of messages processed.
+ *
+ * `budgetMs` is how long this run may keep sending; whatever is left goes out on the next run.
  */
-export async function sendDueScheduledMessages(now = new Date()): Promise<number> {
+export async function sendDueScheduledMessages(now = new Date(), opts: { budgetMs?: number } = {}): Promise<number> {
+  const deadline = Date.now() + (opts.budgetMs ?? RUN_BUDGET_MS);
+  const first = await sendDueBatch(now, deadline, ["EMAIL", "SMS", "PUSH"]);
+  if (!first.textsBlocked) return first.processed;
+  // Texts are being refused for lack of credits. Emails do not go through Quo, so do not leave them stuck behind the texts.
+  const emails = await sendDueBatch(now, deadline, ["EMAIL"]);
+  return first.processed + emails.processed;
+}
+
+async function sendDueBatch(now: Date, deadline: number, channels: QueueChannel[]): Promise<{ processed: number; textsBlocked: boolean }> {
   const prisma = getPrisma();
   const due = await prisma.message.findMany({
-    where: { status: "QUEUED", direction: "OUTBOUND", scheduledFor: { lte: now }, channel: { in: ["EMAIL", "SMS", "PUSH"] } },
+    where: { status: "QUEUED", direction: "OUTBOUND", scheduledFor: { lte: now }, channel: { in: channels } },
     orderBy: { scheduledFor: "asc" },
     take: 200,
     include: { member: { select: { id: true, organizationId: true, optInEmailMarketing: true, optInSmsMarketing: true, location: { select: { timezone: true } } } } },
@@ -516,11 +552,21 @@ export async function sendDueScheduledMessages(now = new Date()): Promise<number
 
   let processed = 0;
   let lastEmailAt = 0;
-  const startedAt = Date.now();
+  let textsBlocked = false;
   for (const m of due) {
     // Leave time to finish cleanly before the run is cut off; whatever is left goes out on the next run.
-    if (Date.now() - startedAt > RUN_BUDGET_MS) break;
+    if (Date.now() > deadline) break;
+    // Quo has just refused a text for lack of credits: leave the other texts queued rather than have each one refused.
+    if (textsBlocked && m.channel !== "EMAIL") continue;
     try {
+      // Claim it. Two senders can be running at once (the five-minute run, and the run started when a mass
+      // message is queued); only the one whose claim lands sends the message, so nobody is sent it twice.
+      const claim = await prisma.message.updateMany({
+        where: { id: m.id, status: "QUEUED", scheduledFor: m.scheduledFor },
+        data: { scheduledFor: new Date(Date.now() + SEND_LEASE_MS) },
+      });
+      if (claim.count !== 1) continue;
+
       const category = (m.category as "MARKETING" | "SYSTEM" | "TRANSACTIONAL") ?? "MARKETING";
       // Opt-out may have changed since scheduling — re-check for marketing.
       if (category === "MARKETING" && m.member) {
@@ -567,6 +613,12 @@ export async function sendDueScheduledMessages(now = new Date()): Promise<number
       } else if (!res.ok && isRateLimitError(res.error)) {
         // The provider asked us to slow down: keep it queued and try again on the next run instead of failing it.
         await prisma.message.update({ where: { id: m.id }, data: { ...channelPatch, scheduledFor: new Date(Date.now() + 60_000), providerError: res.error ?? null } });
+      } else if (!res.ok && m.channel !== "EMAIL" && isQuoOutOfCredits(res.error) && now.getTime() - m.createdAt.getTime() < NO_CREDIT_HOLD_MS) {
+        // Quo is out of credits. Failing the message here would lose it for good; hold it and try again shortly,
+        // so the rest of a mass text goes out by itself once credits are added. (The team is alerted where the text is refused.)
+        await prisma.message.update({ where: { id: m.id }, data: { ...channelPatch, scheduledFor: new Date(Date.now() + NO_CREDIT_RETRY_MS), providerError: res.error ?? null } });
+        textsBlocked = true;
+        continue;
       } else {
         await prisma.message.update({
           where: { id: m.id },
@@ -579,7 +631,7 @@ export async function sendDueScheduledMessages(now = new Date()): Promise<number
       await prisma.message.update({ where: { id: m.id }, data: { status: "FAILED", providerError: (err instanceof Error ? err.message : String(err)) } }).catch(() => {});
     }
   }
-  return processed;
+  return { processed, textsBlocked };
 }
 
 /** Message history for a location, per channel, with open/click stats. */

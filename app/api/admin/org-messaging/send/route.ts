@@ -1,9 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { normalizeAudienceInput, queueOrgBroadcast } from "@/services/org-messaging.service";
+import { sendDueScheduledMessages } from "@/services/marketing.service";
+import { keepAlive } from "@/lib/background";
 import { apiError, guardOrgMessaging, readJson } from "../_shared";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 120;
+// Long enough to queue the list and then send the first batch before the function is stopped.
+export const maxDuration = 300;
+/** How long the first batch may keep sending after the answer has gone back to the browser. */
+const FIRST_BATCH_BUDGET_MS = 200_000;
 
 /**
  * POST { audience, subject, body, scheduledFor?, expected } → queues one message per person on the list.
@@ -30,6 +35,11 @@ export async function POST(req: NextRequest) {
       organizationId: g.access.organizationId,
       expected: typeof body.expected === "number" ? body.expected : null,
     });
+    // Start sending now rather than waiting for the next five-minute run (which then carries on with the rest).
+    // Not for a scheduled send: its messages are not due yet.
+    if (new Date(result.startsAt).getTime() <= Date.now()) {
+      void keepAlive(sendDueScheduledMessages(new Date(), { budgetMs: FIRST_BATCH_BUDGET_MS }).catch((err) => console.error("[org-messaging] first batch failed; the five-minute run will send it", err)));
+    }
     return NextResponse.json({ ok: true, ...result });
   } catch (e) {
     return apiError(e);

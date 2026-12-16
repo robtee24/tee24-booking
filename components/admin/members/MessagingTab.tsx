@@ -6,6 +6,7 @@ import { Mail, MessageSquare, Send } from "lucide-react";
 import { adminRoutes } from "@/lib/admin/routes";
 import { Badge, Button, Card, EmptyState, Input, Select, StatusBadge, Textarea, useToast } from "@/components/ui";
 import { ErrorBanner, LoadingRows, api, errMsg, fmtDateTime } from "./shared";
+import { describeSmsError } from "@/lib/sms-errors";
 
 type Msg = { id: string; channel: string; direction: string; status: string; category: string; subject: string | null; body: string; toAddress: string | null; fromAddress: string | null; providerError: string | null; createdAt: string; sentByAdminName: string | null; sentByAutomationId: string | null; openedAt: string | null };
 type Data = { messages: Msg[]; canEmail: boolean; canSms: boolean };
@@ -32,10 +33,13 @@ export function MessagingTab({ slug, memberId }: { slug: string; memberId: strin
     if (!body.trim()) return;
     setSending(true);
     try {
-      const r = await api<{ ok: boolean; message: Msg }>(`/api/admin/members/${memberId}/messages`, { method: "POST", json: { channel, subject: channel === "EMAIL" ? subject : undefined, body } });
-      toast({ tone: r.ok ? "success" : "error", title: r.ok ? "Message sent" : "Message failed", description: r.ok ? undefined : r.message.providerError ?? undefined });
-      setBody("");
-      setSubject("");
+      const r = await api<{ ok: boolean; error?: string | null; message: Msg }>(`/api/admin/members/${memberId}/messages`, { method: "POST", json: { channel, subject: channel === "EMAIL" ? subject : undefined, body } });
+      toast({ tone: r.ok ? "success" : "error", title: r.ok ? "Message sent" : "Message not sent", description: r.ok ? undefined : r.error ?? r.message.providerError ?? undefined });
+      // Keep what was typed when it did not go out, so it can be sent again.
+      if (r.ok) {
+        setBody("");
+        setSubject("");
+      }
       load();
     } catch (e) {
       toast({ tone: "error", title: "Couldn't send", description: errMsg(e) });
@@ -86,7 +90,7 @@ export function MessagingTab({ slug, memberId }: { slug: string; memberId: strin
                     <div className={`mt-1 flex items-center gap-2 text-[11px] ${out ? "text-white/70" : "text-apple-text-tertiary"}`}>
                       {out && <StatusBadge status={m.status} size="sm" />}
                       {m.openedAt && <span>Opened {fmtDateTime(m.openedAt)}</span>}
-                      {m.providerError && <span className="text-apple-red">{m.providerError}</span>}
+                      {m.providerError && <span className={out ? "font-semibold text-white" : "text-apple-red"}>{m.channel === "SMS" ? describeSmsError(m.providerError) : m.providerError}</span>}
                     </div>
                   </div>
                 </div>

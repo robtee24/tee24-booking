@@ -284,7 +284,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
         expected: willSend,
       });
       setConfirming(false);
-      toast({ tone: "success", title: `${n(res.queued)} ${noun}${res.queued === 1 ? "" : "s"} on the way`, description: schedule ? `Sending starts ${when(res.startsAt)}.` : `Sending starts within ${pace.minutes} minutes and should finish in about ${res.estimateMinutes} minutes.` });
+      toast({ tone: "success", title: `${n(res.queued)} ${noun}${res.queued === 1 ? "" : "s"} on the way`, description: schedule ? `Sending starts ${when(res.startsAt)}.` : `Sending has started and should finish in about ${res.estimateMinutes} minutes. Progress shows under Recent broadcasts.` });
       setSubject("");
       setBody("");
       setExcludeIds([]);
@@ -551,7 +551,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
               <Button className="w-full" iconLeft={<Send className="h-4 w-4" />} onClick={() => setConfirming(true)} disabled={!ready}>
                 {schedule ? "Schedule" : "Send"} to {people(willSend)}
               </Button>
-              {!schedule && willSend > 0 && <p className="text-center text-[11px] text-apple-text-tertiary">Goes out about {n(pace.size)} every {pace.minutes} minutes: roughly {minutes} minutes in all.</p>}
+              {!schedule && willSend > 0 && <p className="text-center text-[11px] text-apple-text-tertiary">Starts straight away and goes out about {n(pace.size)} every {pace.minutes} minutes: roughly {minutes} minutes in all.</p>}
             </div>
           </Card>
         </div>
@@ -680,7 +680,7 @@ export function OrgMessagingClient({ locations, tiers, windows, mergeFields, adm
           <div className="flex justify-between gap-4"><dt className="text-apple-text-secondary">To</dt><dd className="text-right text-apple-text">{groupSummary || "nobody"} at {locationIds.map(locName).join(" and ")}</dd></div>
           {ruleLines.length > 0 && <div className="flex justify-between gap-4"><dt className="shrink-0 text-apple-text-secondary">Narrowed to</dt><dd className="space-y-0.5 text-right text-apple-text">{ruleLines.map((line) => <div key={line}>{line}</div>)}</dd></div>}
           {isEmail && <div className="flex justify-between gap-4"><dt className="text-apple-text-secondary">Subject</dt><dd className="text-right text-apple-text">{subject}</dd></div>}
-          <div className="flex justify-between gap-4"><dt className="text-apple-text-secondary">When</dt><dd className="text-right text-apple-text">{schedule && scheduledFor ? when(new Date(scheduledFor).toISOString()) : `Starting within ${pace.minutes} minutes, about ${minutes} minutes to finish`}</dd></div>
+          <div className="flex justify-between gap-4"><dt className="text-apple-text-secondary">When</dt><dd className="text-right text-apple-text">{schedule && scheduledFor ? when(new Date(scheduledFor).toISOString()) : `Starting straight away, about ${minutes} minutes to finish`}</dd></div>
         </dl>
         <p className="mt-4 text-apple-xs text-apple-text-secondary">A message that has gone out cannot be taken back. You can stop the ones still waiting from Recent broadcasts below.</p>
       </Modal>

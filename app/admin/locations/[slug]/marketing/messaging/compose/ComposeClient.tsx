@@ -149,7 +149,7 @@ export function ComposeClient({ location, tags, plans, templates, mergeFields, a
       const parts = [
         res.sent ? `${res.sent} sent` : null,
         channel === "PUSH" && (res.viaPush || res.viaSms) ? `${res.viaPush ?? 0} push · ${res.viaSms ?? 0} text` : null,
-        res.queued ? `${res.queued} scheduled` : null,
+        res.queued ? `${res.queued} ${schedule ? "scheduled" : "queued to go out shortly"}` : null,
         res.failed ? `${res.failed} failed` : null,
         res.deduped ? `${res.deduped} duplicate address${res.deduped === 1 ? "" : "es"} skipped` : null,
       ].filter(Boolean);

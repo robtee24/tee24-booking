@@ -3,6 +3,8 @@ import { apiError, guardMarketing, readJson } from "../_shared";
 import { sendBulk, computeAudience, audienceChannelPreview } from "@/services/marketing.service";
 
 export const dynamic = "force-dynamic";
+// Sends for up to 45 seconds while the browser waits (the rest is queued), plus time to build the list.
+export const maxDuration = 120;
 
 /** GET ?slug=&audience=<json> computes the audience size without sending. */
 export async function GET(req: NextRequest) {

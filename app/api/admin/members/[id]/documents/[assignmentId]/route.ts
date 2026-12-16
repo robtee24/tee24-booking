@@ -3,6 +3,7 @@ import { getPrisma } from "@/lib/db";
 import { assertCan } from "@/lib/permissions";
 import { audit } from "@/lib/audit";
 import { sendEmail, sendSMS } from "@/lib/notify";
+import { describeSmsError } from "@/lib/sms-errors";
 import { voidAssignment } from "@/services/document.service";
 import { apiError, readJson, requireMemberApi } from "../../../_shared";
 import { memberBaseUrl } from "@/lib/public-url";
@@ -30,20 +31,30 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
 
     const link = signingUrl(a.signingToken);
     const channel = body.channel === "SMS" ? "SMS" : body.channel === "BOTH" ? "BOTH" : "EMAIL";
+    const sent: string[] = [];
+    const problems: string[] = [];
     if ((channel === "EMAIL" || channel === "BOTH") && g.member.email) {
-      await sendEmail({
+      const r = await sendEmail({
         to: g.member.email,
         subject: `Reminder: please sign ${a.document.name}`,
         ledger: { memberId: id, source: "document.request" },
         html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Helvetica,sans-serif;padding:24px;color:#0f172a;max-width:560px;margin:auto;"><h1 style="font-size:20px;margin:0 0 16px;">Signature requested</h1><p style="margin:0 0 16px;color:#475569;">Hi ${g.member.firstName}, please review and sign <strong>${a.document.name}</strong>.</p><a href="${link}" style="display:inline-block;background:#16a34a;color:#fff;padding:12px 24px;border-radius:999px;text-decoration:none;font-weight:600;">Open &amp; sign</a><p style="margin-top:16px;font-size:12px;color:#94a3b8;">Link: ${link}</p></div>`,
       });
+      if (r.ok) sent.push("email");
+      else problems.push(`Email not sent: ${r.error}`);
     }
     if ((channel === "SMS" || channel === "BOTH") && g.member.phone) {
-      await sendSMS({ to: g.member.phone, text: `Hi ${g.member.firstName}, please sign your ${a.document.name}: ${link}`, ledger: { memberId: id, source: "document.request" } });
+      const r = await sendSMS({ to: g.member.phone, text: `Hi ${g.member.firstName}, please sign your ${a.document.name}: ${link}`, ledger: { memberId: id, source: "document.request" } });
+      if (r.ok) sent.push("text");
+      else problems.push(`Text not sent: ${describeSmsError(r.error)}`);
+    }
+    // Nothing went out: say so rather than reporting the link as resent.
+    if (!sent.length) {
+      return NextResponse.json({ error: problems.join(" ") || `No ${channel === "SMS" ? "phone number" : channel === "EMAIL" ? "email address" : "email address or phone number"} on file for this member.`, signingUrl: link }, { status: 502 });
     }
     await prisma.signatureEvent.create({ data: { assignmentId, memberId: id, kind: "RESENT", signedOnBehalfBy: g.admin.id } });
-    void audit({ organizationId: g.member.organizationId, actorId: g.admin.id, actorRole: g.admin.role, action: "document.resend", entityType: "DocumentAssignment", entityId: assignmentId, metadata: { channel } });
-    return NextResponse.json({ ok: true, signingUrl: link });
+    void audit({ organizationId: g.member.organizationId, actorId: g.admin.id, actorRole: g.admin.role, action: "document.resend", entityType: "DocumentAssignment", entityId: assignmentId, metadata: { channel, sent, problems } });
+    return NextResponse.json({ ok: true, signingUrl: link, sent, warnings: problems });
   } catch (e) {
     return apiError(e);
   }

@@ -30,17 +30,23 @@ type EmailArgs = { to: string; subject: string; html: string; ledger?: LedgerOpt
 type SMSArgs = { to: string; text: string; ledger?: LedgerOption };
 
 // ---------- Legacy wrappers (kept for compatibility) ----------
-export async function sendEmail({ to, subject, html, ledger, replyTo }: EmailArgs): Promise<void> {
+// These never throw. They return what the provider said, so a caller that tells staff
+// "sent" can check first — ignoring the result is how refused texts came to be shown as sent.
+export type SendOutcome = { ok: boolean; providerId: string | null; error: string | null };
+
+export async function sendEmail({ to, subject, html, ledger, replyTo }: EmailArgs): Promise<SendOutcome> {
   const res = await resendSend({ to, subject, html, ledger, replyTo: replyTo ?? undefined });
   if (!res.ok) console.error("[notify] Resend email failed:", res.error);
+  return { ok: res.ok, providerId: res.id ?? null, error: res.ok ? null : res.error ?? "The email could not be sent." };
 }
 
-export async function sendSMS(to: string, text: string): Promise<void>;
-export async function sendSMS(args: SMSArgs): Promise<void>;
-export async function sendSMS(a: string | SMSArgs, b?: string): Promise<void> {
+export async function sendSMS(to: string, text: string): Promise<SendOutcome>;
+export async function sendSMS(args: SMSArgs): Promise<SendOutcome>;
+export async function sendSMS(a: string | SMSArgs, b?: string): Promise<SendOutcome> {
   const payload: SMSArgs = typeof a === "string" ? { to: a, text: b ?? "" } : a;
   const res = await sendQuoSms({ to: payload.to, text: payload.text, ledger: payload.ledger });
   if (!res.ok) console.error("[notify] SMS failed:", res.error);
+  return { ok: res.ok, providerId: res.providerId ?? null, error: res.ok ? null : res.error ?? "The text could not be sent." };
 }
 
 // ---------- Organization comms settings ----------

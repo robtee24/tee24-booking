@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { getPrisma } from "@/lib/db";
 import { assertCan } from "@/lib/permissions";
 import { audit } from "@/lib/audit";
-import { sendEmail, sendSMS } from "@/lib/notify";
+import { deliverEmail, deliverSms } from "@/lib/notify";
+import { describeSmsError } from "@/lib/sms-errors";
 import { threadReplyTo } from "@/lib/inbound-email";
 import { apiError, readJson, requireMemberApi } from "../../_shared";
 
@@ -58,37 +59,41 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       convo = await prisma.conversation.create({ data: { memberId: id, locationId: g.member.locationId, status: "OPEN", subject: subject ?? "Front desk message" } });
     }
 
-    let status = "SENT";
-    let providerError: string | null = null;
-    try {
-      if (channel === "SMS") await sendSMS({ to: g.member.phone, text, ledger: false });
-      else {
-        const html = `<div style="font-family:-apple-system,BlinkMacSystemFont,Helvetica,sans-serif;padding:24px;color:#0f172a;max-width:560px;margin:auto;white-space:pre-wrap;">${escapeHtml(text)}</div>`;
-        await sendEmail({ to: g.member.email, subject: subject!, html, ledger: false, replyTo: threadReplyTo(convo.id) });
-      }
-    } catch (e) {
-      status = "FAILED";
-      providerError = e instanceof Error ? e.message : "send failed";
-    }
-
-    const message = await prisma.message.create({
+    // Log first, then record what the provider actually said. The old version used helpers that never
+    // report a failure, so a text Quo refused still showed as sent and carried no Quo id to track delivery by.
+    const queued = await prisma.message.create({
       data: {
         conversationId: convo.id,
         memberId: id,
         channel,
         direction: "OUTBOUND",
-        status,
+        status: "QUEUED",
         category: "TRANSACTIONAL",
         subject,
         body: text,
         toAddress: channel === "SMS" ? g.member.phone : g.member.email,
         sentByAdminId: g.admin.id,
-        providerError,
       },
     });
+    let res: { ok: boolean; providerId?: string | null; error?: string };
+    try {
+      if (channel === "SMS") {
+        res = await deliverSms({ to: g.member.phone, text, category: "TRANSACTIONAL", organizationId: g.member.organizationId, ledger: false });
+      } else {
+        const html = `<div style="font-family:-apple-system,BlinkMacSystemFont,Helvetica,sans-serif;padding:24px;color:#0f172a;max-width:560px;margin:auto;white-space:pre-wrap;">${escapeHtml(text)}</div>`;
+        res = await deliverEmail({ to: g.member.email, subject: subject!, html, category: "TRANSACTIONAL", organizationId: g.member.organizationId, ledger: false, replyTo: threadReplyTo(convo.id) });
+      }
+    } catch (e) {
+      res = { ok: false, error: e instanceof Error ? e.message : "send failed" };
+    }
+    const message = await prisma.message.update({
+      where: { id: queued.id },
+      data: { status: res.ok ? "SENT" : "FAILED", providerId: res.providerId ?? null, providerError: res.ok ? null : res.error ?? "send failed" },
+    });
+    const failure = res.ok ? null : channel === "SMS" ? describeSmsError(res.error) : res.error ?? "The email could not be sent.";
     await prisma.conversation.update({ where: { id: convo.id }, data: { lastMessageAt: new Date() } });
-    void audit({ organizationId: g.member.organizationId, actorId: g.admin.id, actorRole: g.admin.role, action: "message.send", entityType: "Message", entityId: message.id, metadata: { channel, memberId: id } });
-    return NextResponse.json({ ok: status === "SENT", message: { ...message, sentByAdminName: g.admin.name } });
+    void audit({ organizationId: g.member.organizationId, actorId: g.admin.id, actorRole: g.admin.role, action: "message.send", entityType: "Message", entityId: message.id, metadata: { channel, memberId: id, ok: res.ok, error: res.ok ? undefined : res.error } });
+    return NextResponse.json({ ok: res.ok, error: failure, message: { ...message, sentByAdminName: g.admin.name } });
   } catch (e) {
     return apiError(e);
   }

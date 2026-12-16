@@ -5,6 +5,7 @@ import { getActorContext } from "@/lib/actor";
 import { assertCan } from "@/lib/permissions";
 import { audit } from "@/lib/audit";
 import { sendEmail, sendSMS } from "@/lib/notify";
+import { describeSmsError } from "@/lib/sms-errors";
 import { apiError, readJson } from "../_shared";
 import { memberBaseUrl } from "@/lib/public-url";
 
@@ -58,15 +59,21 @@ export async function POST(req: NextRequest) {
     const greeting = name ? `Hi ${name},` : "Hi,";
     const intro = custom || `You're invited to join ${guard.location.name}. Use the link below to sign up.`;
 
+    let outcome;
     if (channel === "SMS") {
-      await sendSMS({ to, text: `${greeting} ${intro} ${link}`, ledger: { locationId: guard.location.id, source: "member.invite" } });
+      outcome = await sendSMS({ to, text: `${greeting} ${intro} ${link}`, ledger: { locationId: guard.location.id, source: "member.invite" } });
     } else {
-      await sendEmail({
+      outcome = await sendEmail({
         to,
         subject: `You're invited to join ${guard.location.name}`,
         ledger: { locationId: guard.location.id, source: "member.invite" },
         html: `<div style="font-family:-apple-system,BlinkMacSystemFont,Helvetica,sans-serif;padding:24px;color:#0f172a;max-width:560px;margin:auto;"><p style="margin:0 0 16px;">${escapeHtml(greeting)}</p><p style="margin:0 0 16px;color:#475569;white-space:pre-wrap;">${escapeHtml(intro)}</p><a href="${link}" style="display:inline-block;background:#16a34a;color:#fff;padding:12px 24px;border-radius:999px;text-decoration:none;font-weight:600;">Sign up</a><p style="margin-top:16px;font-size:12px;color:#94a3b8;">Link: ${link}</p></div>`,
       });
+    }
+
+    // Not sent: say so, and do not log a contact that never happened.
+    if (!outcome.ok) {
+      return NextResponse.json({ error: `Invite not sent. ${channel === "SMS" ? describeSmsError(outcome.error) : outcome.error ?? ""}`.trim(), link }, { status: 502 });
     }
 
     // Track as a lead in the visitors funnel

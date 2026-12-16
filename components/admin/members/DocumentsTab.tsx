@@ -32,8 +32,11 @@ export function DocumentsTab({ memberId }: { slug: string; memberId: string }) {
   async function run(label: string, fn: () => Promise<unknown>, success: string) {
     setBusy(label);
     try {
-      await fn();
-      toast({ tone: "success", title: success });
+      const r = (await fn()) as { warnings?: string[] } | null;
+      const warnings = Array.isArray(r?.warnings) ? r.warnings : [];
+      // e.g. "email and text" where the email went but the text was refused
+      if (warnings.length) toast({ tone: "error", title: "Only partly sent", description: warnings.join(" ") });
+      else toast({ tone: "success", title: success });
       setAssignOpen(false);
       setResend(null);
       load();

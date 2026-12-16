@@ -1,6 +1,7 @@
 // Build + email a portal magic link for a member (mirrors app/api/portal/auth/magic/route.ts).
 import { getPrisma } from "@/lib/db";
-import { sendEmail, sendSMS } from "@/lib/notify";
+import { sendEmail, sendSMS, type SendOutcome } from "@/lib/notify";
+import { describeSmsError } from "@/lib/sms-errors";
 import { buildMagicLink } from "@/lib/magic-link";
 
 export { buildMagicLink };
@@ -11,12 +12,13 @@ export async function sendAccessLink(memberId: string, _req?: Request, opts: { c
   if (!member) throw new Error("Member not found");
   const link = await buildMagicLink(member.id);
   const channel = opts.channel ?? "EMAIL";
+  let outcome: SendOutcome;
   if (channel === "SMS") {
     if (!member.phone) throw new Error("Member has no phone number");
-    await sendSMS({ to: member.phone, text: `Hi ${member.firstName}, here's your Tee24 account sign-in link (expires in 15 min): ${link}`, ledger: false });
+    outcome = await sendSMS({ to: member.phone, text: `Hi ${member.firstName}, here's your Tee24 account sign-in link (expires in 15 min): ${link}`, ledger: false });
   } else {
     if (!member.email) throw new Error("Member has no email address");
-    await sendEmail({
+    outcome = await sendEmail({
       to: member.email,
       subject: "Your Tee24 account access",
       ledger: false,
@@ -29,19 +31,23 @@ export async function sendAccessLink(memberId: string, _req?: Request, opts: { c
 </div>`,
     });
   }
-  await prisma.member.update({ where: { id: member.id }, data: { magicLinkLastSentAt: new Date() } });
+  // Logged either way, with the provider's id so delivery can be followed, and its reason when it was refused.
   await prisma.message.create({
     data: {
       memberId: member.id,
       channel,
       direction: "OUTBOUND",
-      status: "SENT",
+      status: outcome.ok ? "SENT" : "FAILED",
       category: "TRANSACTIONAL",
       subject: channel === "EMAIL" ? "Your Tee24 account access" : null,
-      body: `Account access link sent (${channel.toLowerCase()}).`,
+      body: outcome.ok ? `Account access link sent (${channel.toLowerCase()}).` : `Account access link (${channel.toLowerCase()}) — not sent.`,
       toAddress: channel === "EMAIL" ? member.email : member.phone,
+      providerId: outcome.providerId,
+      providerError: outcome.error,
     },
   }).catch(() => undefined);
+  if (!outcome.ok) throw new Error(channel === "SMS" ? describeSmsError(outcome.error) : outcome.error ?? "The email could not be sent.");
+  await prisma.member.update({ where: { id: member.id }, data: { magicLinkLastSentAt: new Date() } });
   return { channel };
 }
 

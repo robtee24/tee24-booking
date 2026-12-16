@@ -1,6 +1,7 @@
 // lib/openphone.ts
 import { ENV } from "@/lib/env";
 import { recordOutbound, type LedgerOption } from "@/lib/message-ledger";
+import { reportQuoOutOfCredits } from "@/lib/quo-alert";
 
 /**
  * Quo (OpenPhone) API helpers.
@@ -16,12 +17,6 @@ function assertEnv() {
     throw new Error("OPENPHONE_API_KEY is missing");
   }
   return ENV.OPENPHONE_API_KEY.trim();
-}
-
-function maskKey(k: string) {
-  if (!k) return "";
-  if (k.length <= 6) return "***";
-  return `${k.slice(0, 3)}***${k.slice(-3)}`;
 }
 
 function isE164(n: string) {
@@ -53,9 +48,9 @@ async function openphoneFetch(path: string, init: OpenPhoneInit = {}) {
 
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(
-      `OpenPhone ${init.method ?? "GET"} ${path} failed: ${res.status} ${text} (key:${maskKey(key)})`
-    );
+    // Out of prepaid credits: nothing goes out, sign-in codes included, until credits are added. Tell the team.
+    if (res.status === 402) void reportQuoOutOfCredits();
+    throw new Error(`OpenPhone ${init.method ?? "GET"} ${path} failed: ${res.status} ${text}`);
   }
   return res;
 }

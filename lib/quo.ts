@@ -14,6 +14,8 @@
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { recordOutbound, type LedgerOption } from "@/lib/message-ledger";
+import { reportQuoOutOfCredits } from "@/lib/quo-alert";
+import { isQuoOutOfCredits, quoRecipient } from "@/lib/sms-errors";
 
 type SendArgs = {
   to: string;
@@ -66,6 +68,7 @@ export async function sendQuoSms({ to, text, category = "TRANSACTIONAL", ledger 
     return { ok: false, error: "Missing 'to' or 'text'" };
   }
   const result = await sendQuoSmsInner({ to, text, category });
+  if (!result.ok && isQuoOutOfCredits(result.error)) void reportQuoOutOfCredits();
   if (ledger !== false) {
     await recordOutbound({
       channel: "SMS",
@@ -101,7 +104,7 @@ async function sendQuoSmsInner({ to, text, category = "TRANSACTIONAL" }: Omit<Se
       },
       body: JSON.stringify({
         from,
-        to: [to],         // must be an array
+        to: [quoRecipient(to)], // must be an array
         content: text,    // field is "content", not "text"
       }),
     });

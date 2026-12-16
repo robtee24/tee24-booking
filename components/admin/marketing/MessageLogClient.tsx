@@ -6,6 +6,7 @@ import { ArrowDownLeft, ArrowUpRight, Mail, MessageSquare, Search } from "lucide
 import { Badge, Button, Card, Input, Select, StatusBadge } from "@/components/ui";
 import { adminRoutes } from "@/lib/admin/routes";
 import { fmtDate, useErrorToast } from "./shared";
+import { describeSmsError } from "@/lib/sms-errors";
 import { stripHtml, useInboxApi, type InboxLocation, type InboxScope } from "./InboxClient";
 
 type Row = {
@@ -209,7 +210,7 @@ export function MessageLogClient({ scope, locations }: { scope: InboxScope; loca
                       <span className="block truncate text-apple-xs text-apple-text-tertiary">
                         {inbound ? `from ${m.fromAddress ?? "?"}` : `to ${m.toAddress ?? "?"}`}
                         {!inbound ? ` · ${m.sentByAdminName ?? (m.automation ? "Automation" : "System")}` : ""}
-                        {m.providerError ? <span className="text-apple-red"> · {m.providerError}</span> : null}
+                        {m.providerError ? <span className="text-apple-red"> · {m.channel === "SMS" ? describeSmsError(m.providerError) : m.providerError}</span> : null}
                       </span>
                     </span>
                     <span className="flex shrink-0 flex-col items-end gap-1">
