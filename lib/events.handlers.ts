@@ -15,7 +15,7 @@ import { getPrisma } from "./db";
 onMemberEvent(async (event) => {
   if (!event.memberId) return;
   const { sendSystemMessage } = await import("@/services/system-messages.service");
-  await sendSystemMessage(event.kind, event.memberId, event.vars ?? {}, { actorAdminId: event.actorAdminId ?? null, emailBlocks: event.emailBlocks, resend: event.resend });
+  await sendSystemMessage(event.kind, event.memberId, event.vars ?? {}, { actorAdminId: event.actorAdminId ?? null, emailBlocks: event.emailBlocks, resend: event.resend, channels: event.channels });
 });
 
 // ── 2. Automations ───────────────────────────────────────────────────────────

@@ -213,6 +213,8 @@ export async function sendSystemMessage(
     emailBlocks?: Record<string, string>;
     /** Someone pressed "send again": goes out even if the same message has just been sent. */
     resend?: boolean;
+    /** See MemberEventPayload.channels. */
+    channels?: { email?: boolean; sms?: boolean };
   },
 ): Promise<SendSystemMessageResult> {
   const result: SendSystemMessageResult = {};
@@ -235,7 +237,7 @@ export async function sendSystemMessage(
 
   // Email — use seeded row if present, else catalog default (respecting defaultOn)
   const emailActive = emailTpl ? emailTpl.active : def.email.defaultOn;
-  if (emailActive && member.email && !isPlaceholderEmail(member.email)) {
+  if (emailActive && opts?.channels?.email !== false && member.email && !isPlaceholderEmail(member.email)) {
     const subject = renderSystemTemplate(emailTpl?.subject ?? def.email.subject, merged);
     const html = renderSystemTemplate(emailTpl?.body ?? def.email.body, merged, { html: true, blocks: opts?.emailBlocks });
     result.email = await logAndDeliver({
@@ -255,7 +257,7 @@ export async function sendSystemMessage(
   // Text channel: delivered as an app push when the member has the app with
   // notifications on, otherwise as SMS (see deliverMemberMessage).
   const smsActive = smsTpl ? smsTpl.active : def.sms.defaultOn;
-  if (smsActive && (member.phone || (await memberHasPush(memberId)))) {
+  if (smsActive && opts?.channels?.sms !== false && (member.phone || (await memberHasPush(memberId)))) {
     const text = renderSystemTemplate(smsTpl?.body ?? def.sms.body, merged);
     result.sms = await logAndDeliver({
       channel: "SMS",

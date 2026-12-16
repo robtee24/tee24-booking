@@ -164,9 +164,9 @@ export async function POST(req: NextRequest) {
     if (body.assignRequiredDocuments !== false) {
       for (const d of requiredDocs) {
         try {
-          const a = await assignDocument({ documentId: d.id, memberId: member.id, notify: { email: sendSigning, sms: sendSigning && !!body.smsConsent }, actorId: guard.admin.id });
+          // "Send signing link now": one email and one text asking them to sign (assignDocument sends them).
+          await assignDocument({ documentId: d.id, memberId: member.id, notify: { email: sendSigning, sms: sendSigning }, actorId: guard.admin.id });
           assigned.push(d.name);
-          void emitMemberEvent("document.assigned", { memberId: member.id, locationId: location.id, organizationId: location.organizationId, actorAdminId: guard.admin.id, refs: { assignmentId: a.id }, vars: { documentName: d.name } });
         } catch (e) {
           warnings.push(`Document "${d.name}" not assigned: ${e instanceof Error ? e.message : "error"}`);
         }

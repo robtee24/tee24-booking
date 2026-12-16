@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getPrisma } from "@/lib/db";
 import { assertCan, can } from "@/lib/permissions";
-import { emitMemberEvent } from "@/lib/events";
 import { assignDocument } from "@/services/document.service";
 import { apiError, parseDate, readJson, requireMemberApi } from "../../_shared";
 import { memberBaseUrl } from "@/lib/public-url";
@@ -63,11 +62,6 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
       expiresAt: parseDate(body.expiresAt) ?? null,
       notify: { email: body.notifyEmail !== false, sms: !!body.notifySms },
       actorId: g.admin.id,
-    });
-    const doc = await getPrisma().document.findUnique({ where: { id: String(body.documentId) }, select: { name: true } });
-    void emitMemberEvent("document.assigned", {
-      memberId: id, locationId: g.member.locationId, organizationId: g.member.organizationId, actorAdminId: g.admin.id,
-      refs: { assignmentId: assignment.id }, vars: { documentName: doc?.name ?? "", signingUrl: signingUrl(assignment.signingToken) },
     });
     return NextResponse.json({ ok: true, assignment: { ...assignment, signingUrl: signingUrl(assignment.signingToken), signingToken: undefined } });
   } catch (e) {

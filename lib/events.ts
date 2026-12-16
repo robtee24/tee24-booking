@@ -60,6 +60,12 @@ export type MemberEventPayload = {
    */
   emailBlocks?: Record<string, string>;
   /**
+   * Which of the member's messages this event sends. Left out, both go (when the
+   * template is switched on). Staff choosing "email the link" but not "text the
+   * link" is `{ email: true, sms: false }`.
+   */
+  channels?: { email?: boolean; sms?: boolean };
+  /**
    * Someone pressed "send again" (an access link, an invite): the message goes
    * out even though the same wording was sent moments ago. Everything else is
    * sent once (services/system-messages.service.ts).

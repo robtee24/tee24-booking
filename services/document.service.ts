@@ -13,8 +13,6 @@
 import crypto from "crypto";
 import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
-import { sendEmail } from "@/lib/notify";
-import { sendQuoSms } from "@/lib/quo";
 import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
 import { memberBaseUrl } from "@/lib/public-url";
 import { emitMemberEvent } from "@/lib/events";
@@ -141,6 +139,7 @@ export type AssignDocumentInput = {
   documentId: string;
   memberId: string;
   expiresAt?: Date | null;
+  /** How the member is asked to sign. Email unless switched off; a text only when asked for. */
   notify?: { email?: boolean; sms?: boolean };
   actorId?: string;
 };
@@ -172,24 +171,19 @@ export async function assignDocument(input: AssignDocumentInput) {
     },
   });
 
-  // Notify the member
-  if (input.notify?.email !== false && member.email) {
-    const link = buildSigningUrl(signingToken);
-    await sendEmail({
-      to: member.email,
-      subject: `Action required: please sign ${doc.name}`,
-      html: signingEmailHtml({ memberName: member.firstName, docName: doc.name, link }),
-      ledger: { memberId: member.id, source: "document.request" },
-    }).catch(() => {});
-  }
-  if (input.notify?.sms && member.phone) {
-    const link = buildSigningUrl(signingToken);
-    await sendQuoSms({
-      to: member.phone,
-      text: `Hi ${member.firstName}, please sign your ${doc.name}: ${link}`,
-      ledger: { memberId: member.id, source: "document.request" },
-    }).catch(() => {});
-  }
+  // Ask the member to sign: one email and/or one text, the "Document to sign" message
+  // (Messages → System messages), carrying their own signing link. This used to send
+  // its own email and text here while the caller announced the event as well, so one
+  // assignment reached the member two or three times.
+  void emitMemberEvent("document.assigned", {
+    memberId: member.id,
+    locationId: member.locationId,
+    organizationId: member.organizationId,
+    actorAdminId: input.actorId ?? null,
+    refs: { assignmentId: assignment.id },
+    vars: { documentName: doc.name, signUrl: buildSigningUrl(signingToken) },
+    channels: { email: input.notify?.email !== false, sms: !!input.notify?.sms },
+  });
 
   void audit({
     organizationId: doc.organizationId,
@@ -311,20 +305,6 @@ export async function voidAssignment(assignmentId: string, actorId?: string) {
 
 function buildSigningUrl(token: string): string {
   return `${memberBaseUrl()}/sign/${encodeURIComponent(token)}`;
-}
-
-function signingEmailHtml(opts: { memberName: string; docName: string; link: string }): string {
-  return `
-<div style="font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text',Helvetica,sans-serif;padding:24px;color:#0f172a;max-width:560px;margin:auto;">
-  <h1 style="font-size:20px;margin:0 0 16px;">Signature requested</h1>
-  <p style="margin:0 0 16px;color:#475569;">Hi ${escapeHtml(opts.memberName)}, please review and sign <strong>${escapeHtml(opts.docName)}</strong>.</p>
-  <a href="${opts.link}" style="display:inline-block;background:#16a34a;color:#fff;padding:12px 24px;border-radius:999px;text-decoration:none;font-weight:600;">Open & sign</a>
-  <p style="margin-top:16px;font-size:12px;color:#94a3b8;">If the button doesn't work, copy this link: ${opts.link}</p>
-</div>`;
-}
-
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
 }
 
 /**

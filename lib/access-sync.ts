@@ -48,6 +48,7 @@ export type AccessReason =
   | "payment_failed"
   | "freeze_start"
   | "doc_expired"
+  | "doc_unsigned"
   | "membership_cancelled"
   | "chargeback"
   | "visit_quota"
@@ -295,7 +296,7 @@ async function persistMirror(memberId: string, enabled: boolean, reason: AccessR
   return { enabled, reason: reasonText, flipped };
 }
 
-function humanizeReason(reason: AccessReason): string {
+export function humanizeReason(reason: AccessReason): string {
   switch (reason) {
     case "signup_success": return "Signup completed";
     case "payment_recovered": return "Payment recovered";
@@ -306,6 +307,7 @@ function humanizeReason(reason: AccessReason): string {
     case "payment_failed": return "Payment failed past grace";
     case "freeze_start": return "Membership frozen";
     case "doc_expired": return "Required document expired";
+    case "doc_unsigned": return "Waiting for a required document to be signed";
     case "membership_cancelled": return "Membership cancelled";
     case "chargeback": return "Chargeback received";
     case "visit_quota": return "Visit limit reached for this period";
@@ -359,7 +361,7 @@ async function computeDesiredAccessStateNow(memberId: string): Promise<DesiredSt
     (da) => da.document.requiredAtSignup && (da.status !== "SIGNED")
   );
   if (requiredUnsigned) {
-    return { enabled: false, reason: requiredUnsigned.status === "EXPIRED" ? "doc_expired" : "signup_success", desiredGroupIds: [] };
+    return { enabled: false, reason: requiredUnsigned.status === "EXPIRED" ? "doc_expired" : "doc_unsigned", desiredGroupIds: [] };
   }
 
   // Disabled if there's an unresolved past-due invoice past grace (grace logic

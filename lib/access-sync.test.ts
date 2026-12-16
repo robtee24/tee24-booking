@@ -53,7 +53,7 @@ vi.mock("@/lib/audit", () => ({ audit: async () => undefined }));
 vi.mock("@/lib/admin-notify", () => ({ adminNotify: async () => undefined }));
 vi.mock("@/lib/migration-freeze", () => ({ isMigrationFrozen: () => false }));
 
-import { applyAccessState, type DesiredState } from "./access-sync";
+import { applyAccessState, humanizeReason, type DesiredState } from "./access-sync";
 
 const on: DesiredState = { enabled: true, reason: "signup_success", desiredGroupIds: [11] };
 const off: DesiredState = { enabled: false, reason: "membership_cancelled", desiredGroupIds: [] };
@@ -113,5 +113,12 @@ describe("door access messages", () => {
     await applyAccessState("m1", on);
     await tick();
     expect(announced.map((a) => a.kind)).toEqual(["access.enabled"]);
+  });
+});
+
+describe("the reason a member is given", () => {
+  it("says what they are waiting on when a required document is unsigned, not 'Signup completed'", () => {
+    // The message read: "Your door access is now off (Signup completed)".
+    expect(humanizeReason("doc_unsigned")).toBe("Waiting for a required document to be signed");
   });
 });

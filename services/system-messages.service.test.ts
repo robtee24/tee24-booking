@@ -148,3 +148,29 @@ describe("one notification, one message", () => {
     expect(emails()).toHaveLength(2);
   });
 });
+
+describe("asking a member to sign a document", () => {
+  const link = "https://clubhouse.tee24.golf/sign/tok_abc123";
+  const ask = (channels?: { email?: boolean; sms?: boolean }) => sendSystemMessage("document.assigned", "m1", { documentName: "General Waiver", signUrl: link }, { channels });
+
+  it("sends one email and one text, each with the member's own signing link", async () => {
+    await ask({ email: true, sms: true });
+    expect(emails()).toHaveLength(1);
+    expect(texts()).toHaveLength(1);
+    expect(emails()[0].body).toContain(`<a href="${link}">`);
+    expect(texts()[0].body).toBe(`Tee24 Louisville needs your signature on General Waiver: ${link}`);
+  });
+
+  it("emails only when staff did not tick 'Text the signing link'", async () => {
+    await ask({ email: true, sms: false });
+    expect(emails()).toHaveLength(1);
+    expect(texts()).toHaveLength(0);
+  });
+
+  it("sends nothing when staff chose not to send the link now", async () => {
+    await ask({ email: false, sms: false });
+    expect(sent).toHaveLength(0);
+    expect(db.messages).toHaveLength(0);
+  });
+});
+
