@@ -142,7 +142,7 @@ export function leftBehindText(input: { firstName: string | null | undefined; ba
   return `${open} ${wordList(words)} ${words.length === 1 && words[0] === "clothing" ? "was" : "were"} left behind. If that is yours, reply to this text and we will help you get it back.`;
 }
 
-// ---------- What needs an action (Overview -> Survey) ----------
+// ---------- What needs an action (Notifications -> Surveys) ----------
 
 export type SurveyFlagKind = "CLEANING" | "LEFT_BEHIND" | "DAMAGE";
 export type SurveyFlag = {

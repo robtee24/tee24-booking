@@ -12,6 +12,7 @@
  */
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { AlertTriangle, Camera, Check, ClipboardCheck, ExternalLink, LogOut, RefreshCw } from "lucide-react";
 import { Badge, Button, Card, CardHeader, EmptyState, Textarea, useToast } from "@/components/ui";
 import { adminRoutes } from "@/lib/admin/routes";
@@ -113,6 +114,7 @@ export function GuestAlertsClient({
     return initialItems.some((i) => !i.reviewedAt) && !focused?.reviewedAt ? "pending" : "all";
   });
   const { toast } = useToast();
+  const router = useRouter();
   const focusRef = useRef<HTMLLIElement | null>(null);
   const showLocation = !locationSlug && new Set(items.map((i) => i.location.slug)).size > 1;
 
@@ -141,6 +143,8 @@ export function GuestAlertsClient({
       const j = await r.json();
       if (!r.ok) throw new Error(j.error ?? "Failed");
       toast({ tone: "success", title: "Marked reviewed" });
+      // The count next to Unauthorized Players in the menu comes from the server.
+      router.refresh();
       await refresh();
     } catch (e) {
       toast({ tone: "error", title: (e as Error).message });

@@ -1960,7 +1960,7 @@ model BayCheckReport {
   leftText          String?
   leftTextDueAt     DateTime?
   leftTextSentAt    DateTime?
-  /// A report with a problem answer stays flagged in Overview -> Survey until staff mark it handled.
+  /// A report with a problem answer stays flagged in Notifications -> Surveys until staff mark it handled.
   handledAt         DateTime?
   handledById       String?
   handledNote       String?

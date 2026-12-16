@@ -4,7 +4,7 @@ import { getAdminSession } from "@/lib/session.server";
 import { getPrisma } from "@/lib/db";
 import { AdminShell, type ShellAdmin, type ShellLocation, type ShellMeta } from "@/components/admin/AdminShell";
 import { getCommsStatus } from "@/services/location.service";
-import { countUnreadNotifications } from "@/services/staff.service";
+import { getAdminAlertCounts } from "@/services/admin-alerts.service";
 
 export const dynamic = "force-dynamic";
 
@@ -60,13 +60,14 @@ export default async function AdminLayout({ children }: { children: React.ReactN
           .sort((a, b) => a.name.localeCompare(b.name));
       }
 
-      // Cheap extras for the shell: unread count (one indexed COUNT) and the
-      // org comms switches (cached in-process for 30s).
-      const [unreadCount, comms] = await Promise.all([
-        countUnreadNotifications({ role: row.role, locationIds: locations.map((l) => l.id) }).catch(() => 0),
+      // Cheap extras for the shell: what is waiting under Notifications (a few
+      // indexed COUNTs; the menu keeps them fresh afterwards) and the org comms
+      // switches (cached in-process for 30s).
+      const [alerts, comms] = await Promise.all([
+        getAdminAlertCounts({ id: row.id, role: row.role }, locations.map((l) => l.id)),
         getCommsStatus(),
       ]);
-      meta = { unreadCount, comms };
+      meta = { alerts, comms };
     }
   }
 

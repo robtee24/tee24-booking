@@ -46,8 +46,10 @@ export const adminRoutes = {
   checkIns: () => "/admin/check-ins",
   checkInAnalytics: () => "/admin/check-ins/analytics",
   unauthorizedPlayers: () => "/admin/unauthorized-players",
-  /** Overview -> Survey: what groups reported about their bay at the kiosk. `focus` opens on one survey. */
-  survey: (focus?: string) => `/admin?view=survey${focus ? `&focus=${enc(focus)}` : ""}`,
+  /** Notifications -> Surveys: what groups reported about their bay at the kiosk. */
+  surveys: () => "/admin/notifications/surveys",
+  /** The same page, opened on one survey. */
+  survey: (id: string) => `/admin/notifications/surveys?focus=${enc(id)}`,
   doorAccess: () => "/admin/door-access",
   inbox: () => "/admin/inbox",
   messaging: () => "/admin/messaging",
@@ -311,24 +313,37 @@ export const LOCATION_NAV: NavSection[] = [
   },
 ];
 
-export type OrgNavItem = { label: string; href: string; icon: NavIcon; exact?: boolean };
+/** Which count a menu item shows next to its name (components/admin/AdminShell, services/admin-alerts.service). */
+export type OrgNavAlert = "general" | "surveys" | "cancellations" | "unauthorizedPlayers";
+export type OrgNavSubItem = { label: string; href: string; exact?: boolean; alert?: OrgNavAlert };
+/** With `items`, the row opens a group in the menu and `href` is its first page. */
+export type OrgNavItem = { label: string; href: string; icon: NavIcon; exact?: boolean; items?: OrgNavSubItem[] };
 
 /** Organization-level navigation (not tied to a location). */
 export const ORG_NAV: OrgNavItem[] = [
   { label: "Overview", href: adminRoutes.home(), icon: "dashboard", exact: true },
   { label: "Members", href: adminRoutes.members(), icon: "users" },
-  { label: "Cancellation Requests", href: adminRoutes.cancellations(), icon: "user-x" },
   { label: "Messaging", href: adminRoutes.messaging(), icon: "megaphone" },
   { label: "Locations", href: adminRoutes.locations(), icon: "map-pin", exact: true },
   { label: "Check Ins", href: adminRoutes.checkIns(), icon: "log-in" },
-  { label: "Unauthorized Players", href: adminRoutes.unauthorizedPlayers(), icon: "alert" },
   { label: "Door Access", href: adminRoutes.doorAccess(), icon: "door-open" },
   { label: "Inbox", href: adminRoutes.inbox(), icon: "inbox" },
   { label: "Mobile App", href: adminRoutes.mobileApp(), icon: "smartphone" },
   { label: "League", href: adminRoutes.league(), icon: "trophy" },
   { label: "Admins", href: adminRoutes.admins(), icon: "shield" },
   { label: "Tasks", href: adminRoutes.tasks(), icon: "check-square" },
-  { label: "Notifications", href: adminRoutes.notifications(), icon: "bell" },
+  {
+    label: "Notifications",
+    href: adminRoutes.notifications(),
+    icon: "bell",
+    // Everything that asks for someone's attention. Each page counts what is still waiting on it.
+    items: [
+      { label: "General", href: adminRoutes.notifications(), exact: true, alert: "general" },
+      { label: "Surveys", href: adminRoutes.surveys(), alert: "surveys" },
+      { label: "Cancellation Requests", href: adminRoutes.cancellations(), alert: "cancellations" },
+      { label: "Unauthorized Players", href: adminRoutes.unauthorizedPlayers(), alert: "unauthorizedPlayers" },
+    ],
+  },
   { label: "Bay Kiosk App", href: adminRoutes.bayApp(), icon: "app-window" },
   { label: "Settings", href: adminRoutes.settings(), icon: "settings" },
 ];
@@ -407,6 +422,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   "churn-model": "Churn Model",
   "check-ins": "Check Ins",
   "unauthorized-players": "Unauthorized Players",
+  surveys: "Surveys",
   cancellations: "Cancellation Requests",
   analytics: "Analytics",
   "door-access": "Door Access",
@@ -461,7 +477,10 @@ export function enumerateRoutePaths(): string[] {
     out.add(s.href(SLUG));
     for (const i of s.items) out.add(i.href(SLUG));
   }
-  for (const o of ORG_NAV) out.add(o.href);
+  for (const o of ORG_NAV) {
+    out.add(o.href);
+    for (const i of o.items ?? []) out.add(i.href);
+  }
 
   return [...out].sort();
 }

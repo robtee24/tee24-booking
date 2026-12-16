@@ -316,7 +316,7 @@ export async function sendDueBayCheckTexts(now = new Date()): Promise<{ reports:
   return { reports: rows.length, sent };
 }
 
-// ---------- Overview -> Survey ----------
+// ---------- Notifications -> Surveys ----------
 
 /** Any answer that needs an action: the bay was not clean, something was left behind, something is not working. */
 const FLAGGED: Prisma.BayCheckReportWhereInput = { OR: [{ clean: false }, { leftBehind: true }, { workingOrder: false }] };

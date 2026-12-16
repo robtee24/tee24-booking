@@ -420,10 +420,21 @@ function escapeHtml(s: string): string {
 
 export type InboxScope = { role: AdminRole; locationIds: string[] };
 
-/** Visibility filter: ROOT/FULL see everything; SCOPED see rows for their locations. */
+/**
+ * Alerts that have a page of their own under Notifications, where each one stays
+ * until it is dealt with: Surveys, Cancellation Requests, Unauthorized Players.
+ * The general inbox leaves them out, so one event raises one alert in the menu.
+ */
+export const OWN_PAGE_KINDS = ["bay.check-dirty", "bay.check-left-behind", "bay.check-not-working", "membership.cancel_requested", "bay.guest-violation"];
+
+/**
+ * The general inbox. Visibility: ROOT/FULL see everything; SCOPED see rows for
+ * their locations. Kinds with their own page are not part of it.
+ */
 export function inboxWhere(scope: InboxScope) {
-  if (scope.role === "ROOT" || scope.role === "FULL") return {};
-  return { locationId: { in: scope.locationIds } };
+  const general = { kind: { notIn: OWN_PAGE_KINDS } };
+  if (scope.role === "ROOT" || scope.role === "FULL") return general;
+  return { ...general, locationId: { in: scope.locationIds } };
 }
 
 /** Rows that should currently appear as "unread": not read and not snoozed into the future. */

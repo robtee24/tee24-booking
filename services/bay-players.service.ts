@@ -255,6 +255,12 @@ export async function listGuestViolations(locationId: string | string[], take = 
   }));
 }
 
+/** Alerts nobody has reviewed yet. Shown next to Unauthorized Players in the menu. */
+export async function countUnreviewedGuestViolations(locationIds: string[]): Promise<number> {
+  if (!locationIds.length) return 0;
+  return getPrisma().guestViolation.count({ where: { locationId: { in: locationIds }, reviewedAt: null } });
+}
+
 /** The screenshot of one alert, with the location it belongs to (for the access check). */
 export async function getGuestViolationImage(id: string) {
   const v = await getPrisma().guestViolation.findUnique({ where: { id }, select: { locationId: true, image: { select: { mimeType: true, data: true } } } });

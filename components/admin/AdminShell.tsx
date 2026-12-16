@@ -14,22 +14,28 @@ import {
   labelForSegment,
   slugFromPathname,
 } from "@/lib/admin/routes";
+import type { OrgNavAlert, OrgNavItem } from "@/lib/admin/routes";
 import { ToastProvider } from "@/components/ui/Toast";
 import { NavIcon } from "./NavIcon";
 import { cn } from "@/lib/utils";
 
 export type ShellLocation = { id: string; name: string; slug: string; disabled: boolean };
 export type ShellAdmin = { id: string; name: string | null; phone: string; role: "ROOT" | "FULL" | "SCOPED" };
+/** What is waiting on each page under Notifications (services/admin-alerts.service). */
+export type ShellAlerts = Record<OrgNavAlert, number>;
 /** Server-resolved extras (optional so other callers don't break). */
 export type ShellMeta = {
-  /** Unread admin notifications for the badge next to "Notifications". */
-  unreadCount?: number;
+  /** The counts next to the pages under "Notifications". The menu keeps them fresh after the first paint. */
+  alerts?: ShellAlerts;
   /** Org-level delivery switches; a banner shows when either is off. */
   comms?: { emailEnabled: boolean; smsEnabled: boolean };
 };
 
 const OPEN_SECTIONS_KEY = "tee24-admin:open-sections";
 const BARE_PATHS = new Set([adminRoutes.login(), adminRoutes.logout()]);
+const NO_ALERTS: ShellAlerts = { general: 0, surveys: 0, cancellations: 0, unauthorizedPlayers: 0 };
+/** How often the menu asks whether anything new is waiting. */
+const ALERTS_EVERY_MS = 60_000;
 
 /* ────────────────────────────────────────────────────────────────────────── */
 
@@ -75,7 +81,7 @@ function Chrome({
   meta?: ShellMeta;
   children: React.ReactNode;
 }) {
-  const unread = meta?.unreadCount ?? 0;
+  const alerts = useAlerts(meta?.alerts, pathname);
   const pausedChannels = [
     meta?.comms && !meta.comms.emailEnabled ? "email" : null,
     meta?.comms && !meta.comms.smsEnabled ? "SMS" : null,
@@ -162,23 +168,17 @@ function Chrome({
 
           <SectionLabel className="mt-6">Organization</SectionLabel>
           <ul className="space-y-0.5">
-            {ORG_NAV.map((item) => (
-              <li key={item.href}>
-                <NavRow href={item.href} active={isPathActive(pathname, item.href, item.exact)} icon={item.icon}>
-                  <span className="flex flex-1 items-center justify-between gap-2">
+            {ORG_NAV.map((item) =>
+              item.items?.length ? (
+                <OrgGroup key={item.label} item={item} pathname={pathname} alerts={alerts} />
+              ) : (
+                <li key={item.href}>
+                  <NavRow href={item.href} active={isPathActive(pathname, item.href, item.exact)} icon={item.icon}>
                     {item.label}
-                    {item.href === adminRoutes.notifications() && unread > 0 && (
-                      <span
-                        className="inline-flex h-5 min-w-[1.25rem] items-center justify-center rounded-apple-pill bg-apple-red px-1.5 text-[11px] font-semibold leading-none text-white"
-                        aria-label={`${unread} unread notifications`}
-                      >
-                        {unread > 99 ? "99+" : unread}
-                      </span>
-                    )}
-                  </span>
-                </NavRow>
-              </li>
-            ))}
+                  </NavRow>
+                </li>
+              ),
+            )}
           </ul>
         </nav>
 
@@ -263,6 +263,120 @@ function Chrome({
         <MobileTabBar slug={activeLocation.slug} pathname={pathname} onMore={() => setDrawerOpen(true)} />
       )}
     </div>
+  );
+}
+
+/* ───────────────────────────── Notifications group ─────────────────────── */
+
+/**
+ * The counts under Notifications. The server sends them with the page; after
+ * that the menu asks again every minute, when the tab comes back into view and
+ * on every page change, so a new alert shows up without a reload.
+ */
+function useAlerts(initial: ShellAlerts | undefined, pathname: string): ShellAlerts {
+  // What the menu fetched, with the server's counts it replaced: a newer page from the server wins again.
+  const [fetched, setFetched] = React.useState<{ over: ShellAlerts | undefined; alerts: ShellAlerts } | null>(null);
+  const latest = React.useRef(initial);
+  React.useEffect(() => {
+    latest.current = initial;
+  }, [initial]);
+
+  const load = React.useCallback(async () => {
+    if (document.visibilityState !== "visible") return;
+    try {
+      const res = await fetch("/api/admin/notifications/alerts", { cache: "no-store" });
+      if (!res.ok) return;
+      const json = (await res.json()) as { alerts?: ShellAlerts };
+      if (json.alerts) setFetched({ over: latest.current, alerts: json.alerts });
+    } catch {
+      // Offline or signed out: keep what is showing.
+    }
+  }, []);
+
+  React.useEffect(() => {
+    const timer = window.setInterval(() => void load(), ALERTS_EVERY_MS);
+    const onVisible = () => void load();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [load]);
+
+  // Moving between pages does not re-run the layout on the server, so ask then too (not on the first paint).
+  const firstPath = React.useRef(pathname);
+  React.useEffect(() => {
+    if (firstPath.current === pathname) return;
+    firstPath.current = "";
+    void load();
+  }, [pathname, load]);
+
+  return fetched && fetched.over === initial ? fetched.alerts : (initial ?? NO_ALERTS);
+}
+
+function AlertCount({ count, label }: { count: number; label: string }) {
+  if (count <= 0) return null;
+  return (
+    <span
+      className="inline-flex h-5 min-w-[1.25rem] shrink-0 items-center justify-center rounded-apple-pill bg-apple-red px-1.5 text-[11px] font-semibold leading-none text-white"
+      aria-label={`${count} ${label}`}
+    >
+      {count > 99 ? "99+" : count}
+    </span>
+  );
+}
+
+/** A menu row that opens a list of pages, each with the number waiting on it. Closed, the row shows the total. */
+function OrgGroup({ item, pathname, alerts }: { item: OrgNavItem; pathname: string; alerts: ShellAlerts }) {
+  const items = item.items ?? [];
+  const active = items.some((i) => isPathActive(pathname, i.href, i.exact));
+  // Open until someone closes it, so each page's count is in view. Closed, the row carries the total.
+  const [isOpen, setIsOpen] = React.useState(true);
+  const total = items.reduce((sum, i) => sum + (i.alert ? alerts[i.alert] : 0), 0);
+
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={() => setIsOpen((v) => !v)}
+        aria-expanded={isOpen}
+        className={cn(
+          "flex w-full items-center gap-2.5 rounded-apple-sm px-3 py-2 text-apple-sm font-medium transition-colors",
+          active ? "text-apple-blue" : "text-apple-text-secondary hover:bg-apple-fill-secondary hover:text-apple-text"
+        )}
+      >
+        <span className={active ? "text-apple-blue" : "text-apple-text-tertiary"}>
+          <NavIcon name={item.icon} />
+        </span>
+        <span className="flex-1 text-left">{item.label}</span>
+        {!isOpen && <AlertCount count={total} label="waiting" />}
+        <ChevronDown className={cn("h-4 w-4 text-apple-text-tertiary transition-transform", !isOpen && "-rotate-90")} />
+      </button>
+      {isOpen && (
+        <ul className="ml-[1.35rem] mt-0.5 space-y-0.5 border-l border-apple-divider pl-3">
+          {items.map((sub) => {
+            const subActive = isPathActive(pathname, sub.href, sub.exact);
+            return (
+              <li key={sub.href}>
+                <Link
+                  href={sub.href}
+                  aria-current={subActive ? "page" : undefined}
+                  className={cn(
+                    "flex items-center justify-between gap-2 rounded-apple-sm px-3 py-1.5 text-apple-sm transition-colors",
+                    subActive
+                      ? "bg-apple-blue/5 font-semibold text-apple-blue"
+                      : "text-apple-text-secondary hover:bg-apple-fill-secondary hover:text-apple-text"
+                  )}
+                >
+                  <span className="min-w-0 truncate">{sub.label}</span>
+                  {sub.alert && <AlertCount count={alerts[sub.alert]} label="waiting" />}
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </li>
   );
 }
 

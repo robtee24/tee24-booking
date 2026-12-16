@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { Card, PageHeader } from "@/components/ui";
 import { getAccessibleLocationIds } from "@/lib/access";
 import { getActorContext } from "@/lib/actor";
@@ -12,8 +13,6 @@ import { MembersView } from "./_overview/MembersView";
 import { UsageView } from "./_overview/UsageView";
 import { ForecastView } from "./_overview/ForecastView";
 import { TodayView } from "./_overview/TodayView";
-import { SurveyView } from "./_overview/SurveyView";
-import { countOpenBaySurveys } from "@/services/bay-check.service";
 import { DayPicker } from "@/components/admin/billing/today/DayPicker";
 import { LiveRefresh } from "@/components/admin/billing/today/LiveRefresh";
 import { DEFAULT_DAY_TZ, clockLabel, dayLongLabel, resolveDay } from "@/lib/billing-day";
@@ -24,7 +23,6 @@ export const dynamic = "force-dynamic";
 const VIEWS = [
   { key: "summary", label: "Summary", description: "The whole business at a glance" },
   { key: "today", label: "Today", description: "Billing, failed payments, new memberships and cancellations for the day" },
-  { key: "survey", label: "Survey", description: "What groups reported about their bay at the kiosk, and what still needs someone" },
   { key: "financial", label: "Financial", description: "Revenue, recurring dues, refunds and what is owed" },
   { key: "members", label: "Members", description: "Who needs attention, growth, and how long members stay" },
   { key: "usage", label: "Visits and bays", description: "How busy the clubs are, and when" },
@@ -34,6 +32,8 @@ type ViewKey = (typeof VIEWS)[number]["key"];
 
 export default async function AdminHomePage({ searchParams }: { searchParams: Promise<Record<string, string | undefined>> }) {
   const sp = await searchParams;
+  // The surveys lived here for an evening (15 Dec 2026); links from then go to their page under Notifications.
+  if (sp.view === "survey") redirect(sp.focus ? adminRoutes.survey(sp.focus) : adminRoutes.surveys());
   const [locationIds, actor] = await Promise.all([getAccessibleLocationIds(), getActorContext()]);
   const locations = await safe("locations", () => getOrgLocations(locationIds), [] as OrgLocation[]);
   const now = new Date();
@@ -43,10 +43,6 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
   // The summary is the old overview and stays open to every admin. The detailed breakdowns replace the old
   // Franchise page and keep its rule: full admins, or staff who have been given "franchise.view".
   const detailed = can(actor, "franchise.view", {}) || locationIds.some((id) => can(actor, "franchise.view", { locationId: id }));
-  // The surveys are day-to-day work for whoever looks after a club, like the summary: open to every admin, for their own locations.
-  const open = view === "summary" || view === "survey";
-  // Flagged surveys nobody has handled yet, shown on the tab so they are seen from any view.
-  const surveysWaiting = await safe("surveys waiting", () => countOpenBaySurveys(locations.map((l) => l.id)), 0);
   const viewHref = (key: string) => (key === "summary" ? adminRoutes.home() : `${adminRoutes.home()}?view=${key}`);
   const current = VIEWS.find((v) => v.key === view)!;
   const props = { locations, now };
@@ -83,26 +79,19 @@ export default async function AdminHomePage({ searchParams }: { searchParams: Pr
             ].join(" ")}
           >
             {v.label}
-            {v.key === "survey" && surveysWaiting > 0 && (
-              <span className="ml-1.5 inline-flex min-w-5 items-center justify-center rounded-full bg-apple-orange px-1.5 text-[11px] font-semibold leading-5 text-white" aria-label={`${surveysWaiting} need action`}>
-                {surveysWaiting}
-              </span>
-            )}
           </Link>
         ))}
       </nav>
 
       {locations.length === 0 ? (
         <Card><p className="text-apple-sm text-apple-text-secondary">You don&apos;t have access to any location yet.</p></Card>
-      ) : !open && !detailed ? (
+      ) : view !== "summary" && !detailed ? (
         <Card>
           <p className="text-apple-sm text-apple-text-secondary">You don&apos;t have permission to view these reports. Ask a full admin to give you access to organization reports.</p>
           <Link href={adminRoutes.home()} className="mt-3 inline-block text-apple-sm font-medium text-apple-blue hover:underline">← Back to the summary</Link>
         </Card>
       ) : view === "today" ? (
         <TodayView {...props} day={when.day} isToday={when.isToday} />
-      ) : view === "survey" ? (
-        <SurveyView {...props} focusId={sp.focus ?? null} />
       ) : view === "financial" ? (
         <FinancialView {...props} />
       ) : view === "members" ? (

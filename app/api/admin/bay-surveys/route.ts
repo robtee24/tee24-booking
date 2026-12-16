@@ -1,4 +1,4 @@
-// Overview -> Survey: what groups reported about their bay at the kiosk.
+// Notifications -> Surveys: what groups reported about their bay at the kiosk.
 //
 // GET  /api/admin/bay-surveys                              → { items, stats }   (every location the admin can manage)
 // POST { id, action: 'handle', note? } | { id, action: 'reopen' }

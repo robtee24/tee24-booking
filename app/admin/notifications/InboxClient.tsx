@@ -4,7 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Bell, BellOff, Check, CheckCheck, Clock, ExternalLink } from "lucide-react";
-import { Badge, Button, Card, CardHeader, EmptyState, StatusBadge, useToast } from "@/components/ui";
+import { Badge, Button, Card, CardHeader, EmptyState, PageHeader, StatusBadge, useToast } from "@/components/ui";
 
 export type InboxItem = {
   id: string;
@@ -32,7 +32,11 @@ function relTime(iso: string) {
   return new Date(iso).toLocaleDateString();
 }
 
-export function InboxClient({ initialUnread }: { initialUnread: number }) {
+/**
+ * The general notifications page: the heading with "Clear alerts", whatever the
+ * server rendered above the list (figures, charts), and the inbox itself.
+ */
+export function InboxClient({ initialUnread, children }: { initialUnread: number; children?: React.ReactNode }) {
   const router = useRouter();
   const { toast } = useToast();
   const [tab, setTab] = React.useState<Tab>("unread");
@@ -79,6 +83,10 @@ export function InboxClient({ initialUnread }: { initialUnread: number }) {
       const json = await res.json();
       if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
       setUnread(json.unread ?? 0);
+      if (action === "mark-all-read") {
+        const n = Number(json.affected ?? 0);
+        toast({ tone: "success", title: "Alerts cleared", description: `${n.toLocaleString()} notification${n === 1 ? "" : "s"} marked as read. They are still listed under All.` });
+      }
       // Optimistic local update, then refresh server-rendered badge in the shell.
       const now = new Date().toISOString();
       setItems((prev) =>
@@ -105,17 +113,19 @@ export function InboxClient({ initialUnread }: { initialUnread: number }) {
   }
 
   return (
-    <Card padded={false}>
-      <CardHeader
-        title="Inbox"
-        subtitle={unread > 0 ? `${unread} unread` : "You're all caught up"}
-        className="p-5"
-        action={
-          <Button variant="secondary" size="sm" iconLeft={<CheckCheck className="h-4 w-4" />} onClick={() => void act("mark-all-read")} disabled={unread === 0} loading={busy === "mark-all-read"}>
-            Mark all read
+    <div className="space-y-6">
+      <PageHeader
+        title="Notifications"
+        description="Operational alerts across your locations. Open one to mark it read, or snooze it for a day. Clear alerts marks everything as read and resets the count in the menu; nothing is deleted."
+        actions={
+          <Button iconLeft={<CheckCheck className="h-4 w-4" />} onClick={() => void act("mark-all-read")} disabled={unread === 0} loading={busy === "mark-all-read"}>
+            Clear alerts
           </Button>
         }
       />
+      {children}
+    <Card padded={false}>
+      <CardHeader title="Inbox" subtitle={unread > 0 ? `${unread.toLocaleString()} unread` : "You're all caught up"} className="p-5" />
       <div className="px-5">
         <div role="tablist" aria-label="Inbox filters" className="flex flex-wrap items-center gap-1 border-b border-apple-divider">
           {(
@@ -224,5 +234,6 @@ export function InboxClient({ initialUnread }: { initialUnread: number }) {
         </div>
       )}
     </Card>
+    </div>
   );
 }

@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * Overview -> Survey: what groups reported about their bay when they signed in
+ * Notifications -> Surveys: what groups reported about their bay when they signed in
  * at the kiosk (is it clean, was anything left behind, does everything work).
  *
  * A survey with an answer that needs an action is flagged: Cleaning, Left

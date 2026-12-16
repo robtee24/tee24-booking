@@ -1,6 +1,6 @@
 import { getPrisma } from "@/lib/db";
 import { getCurrentAdmin } from "@/lib/access";
-import { Card, CardHeader, PageHeader } from "@/components/ui";
+import { Card, CardHeader } from "@/components/ui";
 import { BarChart, DonutChart, KpiCard } from "@/components/ui/charts";
 import { lastNDays } from "@/lib/chart-data";
 import { inboxWhere, unreadWhere } from "@/services/staff.service";
@@ -42,11 +42,9 @@ export default async function NotificationsInbox() {
     .filter((s) => s.value > 0);
 
   return (
-    <div className="space-y-6">
-      <PageHeader title="Notifications" description="Operational alerts across your locations. Click to open and mark read, or snooze for a day." />
-
+    <InboxClient initialUnread={unread}>
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-        <KpiCard label="Unread" value={unread.toLocaleString()} hint="Tap a notification to mark read" />
+        <KpiCard label="Unread" value={unread.toLocaleString()} hint={unread > 0 ? "Clear alerts marks them all read" : "You're all caught up"} />
         <KpiCard label="Last 7 days" value={recentForChart.length.toLocaleString()} />
         <KpiCard
           label="Errors (7d)"
@@ -80,8 +78,6 @@ export default async function NotificationsInbox() {
           </div>
         </Card>
       </div>
-
-      <InboxClient initialUnread={unread} />
-    </div>
+    </InboxClient>
   );
 }
