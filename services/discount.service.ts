@@ -16,6 +16,7 @@ import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
 import { Prisma, type Discount } from "@prisma/client";
 import type { SignupPromo } from "@/lib/membership-pricing";
+import { switchDiscountLabel } from "@/lib/switch-discounts";
 
 export type DiscountScope = "ONE_TIME" | "RECURRING" | "FOREVER";
 export type DiscountType = "PERCENT" | "FIXED";
@@ -463,4 +464,37 @@ export async function getDiscountUsage(discountId: string) {
       invoice: a.invoiceId ? iById.get(a.invoiceId) ?? null : null,
     })),
   };
+}
+
+/** A discount a team member can pick when adding or switching a membership. */
+export type StaffDiscountOption = {
+  id: string;
+  code: string;
+  name: string;
+  /** "50% off" */
+  label: string;
+  /** "50% off · first payment" */
+  terms: string;
+  /** A first-payment discount can only be used as a signup discount. */
+  oneTime: boolean;
+  /** Empty means every plan. */
+  planIds: string[];
+};
+
+/** Discounts a team member can pick: in force today, and not one made for a single member. */
+export async function staffDiscountOptions(organizationId: string | null): Promise<StaffDiscountOption[]> {
+  const now = new Date();
+  const all = await listDiscounts(organizationId);
+  return all
+    .filter((d) => d.active && !(d.startsAt && d.startsAt > now) && !(d.endsAt && d.endsAt < now) && !d.code.startsWith("CUSTOM-"))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((d) => ({
+      id: d.id,
+      code: d.code,
+      name: d.name,
+      label: switchDiscountLabel({ type: d.type === "PERCENT" ? "PERCENT" : "FIXED", value: d.value }),
+      terms: describeDiscount(d),
+      oneTime: d.scope === "ONE_TIME",
+      planIds: d.planRestrictions.map((r) => r.planId),
+    }));
 }

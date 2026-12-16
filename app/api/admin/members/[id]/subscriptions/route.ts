@@ -1,16 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import type { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
-import { assertCan } from "@/lib/permissions";
-import { emitMemberEvent } from "@/lib/events";
-import { subscribeMember } from "@/services/membership.service";
-import { updateMember } from "@/services/member.service";
-import { isGuestPlan } from "@/lib/member-standing";
-import { settleAfterGuestPassStarted } from "@/services/member-standing.service";
-import { findRecurringDiscountsForMember, stackedDiscountCents } from "@/services/discount.service";
+import { assertCan, can } from "@/lib/permissions";
+import { isSquareConfigured } from "@/lib/square";
+import { readAddMembershipBody } from "@/lib/add-membership";
+import { addMembership } from "@/services/add-membership.service";
+import { retryCardForMember } from "@/services/billing.service";
+import { findRecurringDiscountsForMember, stackedDiscountCents, staffDiscountOptions } from "@/services/discount.service";
 import { getSubscriptionVisits, type SubscriptionVisits } from "@/services/visit-allowance.service";
-import { apiError, parseDate, readJson, requireMemberApi } from "../../_shared";
-import { guestCentsFor, isRecurringMembership, maxGuestsFor, membershipDisplayName, oneTimeEndDate, promoTagLabel } from "@/lib/membership-pricing";
+import { apiError, readJson, requireMemberApi } from "../../_shared";
+import { isRecurringMembership, membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
 
 export const dynamic = "force-dynamic";
 
@@ -55,6 +53,13 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
     const v = await getSubscriptionVisits(s.id).catch(() => null);
     if (v) visitsBySub.set(s.id, v);
   }));
+  // For "Add membership": the discounts this team member may add, and the card a first payment would be charged to.
+  const canDiscount = can(g.actor, "discount.apply", { locationId: g.member.locationId });
+  const [discountOptions, card, squareReady] = await Promise.all([
+    canDiscount ? staffDiscountOptions(g.location.organizationId) : [],
+    retryCardForMember(id),
+    isSquareConfigured(g.location.id),
+  ]);
   return NextResponse.json({
     subscriptions: subscriptions.map((s) => {
       const pp = s.pendingPlanId ? pendingById.get(s.pendingPlanId) : null;
@@ -69,91 +74,32 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
       };
     }),
     plans: visible,
+    canDiscount,
+    discountOptions,
+    card: card && squareReady ? { brand: card.brand, last4: card.last4 } : null,
   });
 }
 
 /**
  * POST /api/admin/members/[id]/subscriptions
- * { planId, startDate?, priceOverrideCents?, comp?, activate?, guestCount? }
- * Permission membership.subscribe (membership.comp for comp).
+ * { planId, startDate?, priceOverrideCents?, comp?, activate?, guestCount?, discounts?, firstPayment? }
+ *
+ * `firstPayment` (lib/add-membership.ts): charge (the card on file, today) | invoice (left open to be
+ * collected) | none (nothing billed for the first period). Left out: none.
+ * `discounts` (lib/switch-discounts.ts): signup ones come off the first invoice, ongoing ones off every invoice.
+ *
+ * Permission membership.subscribe (membership.comp for comp), plus discount.apply to add discounts.
  */
 export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
   const g = await requireMemberApi(id);
   if (!g.ok) return g.response;
   try {
-    const body = await readJson(req);
-    const comp = !!body.comp;
-    assertCan(g.actor, comp ? "membership.comp" : "membership.subscribe", { locationId: g.member.locationId });
-    if (!body.planId) return NextResponse.json({ error: "planId required" }, { status: 400 });
-
-    const startDate = parseDate(body.startDate) ?? new Date();
-    let sub = await subscribeMember({ memberId: id, planId: String(body.planId), locationId: g.member.locationId, startDate, comp }, g.admin.id);
-
-    const patch: Prisma.MembershipSubscriptionUpdateInput = {};
-    // Guests ("+ Guest" add-on): price = plan + guests unless an explicit override is given.
-    const guestCount = body.guestCount === undefined || body.guestCount === null || body.guestCount === "" ? 0 : Number(body.guestCount);
-    if (!Number.isInteger(guestCount) || guestCount < 0 || guestCount > maxGuestsFor(sub.plan)) return NextResponse.json({ error: `${sub.plan.name} allows up to ${maxGuestsFor(sub.plan)} guests` }, { status: 400 });
-    const guestCents = guestCentsFor(sub.plan, guestCount);
-    if (guestCount > 0) {
-      patch.guestCount = guestCount;
-      patch.guestCents = guestCents;
-      patch.priceCents = comp ? 0 : sub.priceCents + guestCents;
-    }
-    if (body.priceOverrideCents != null && body.priceOverrideCents !== "") {
-      const cents = Math.max(0, Math.round(Number(body.priceOverrideCents)));
-      if (Number.isFinite(cents)) patch.priceCents = cents;
-    }
-    const displayName = membershipDisplayName(sub.plan.name, guestCount, sub.plan.productType);
-    // Admin-created subscriptions are active immediately unless the caller asks for PENDING.
-    if (!comp && body.activate !== false) {
-      patch.status = "ACTIVE";
-      if (!isRecurringMembership(sub.billingCadence, sub.plan.productType)) {
-        // One-time purchase (e.g. a Gilmore day pass): good for the plan's length, never billed again.
-        const end = oneTimeEndDate(startDate, sub.plan.durationDays);
-        patch.paidThroughDate = end;
-        patch.endDate = end;
-        patch.nextInvoiceDate = null;
-        patch.autoRenew = false;
-      } else if (sub.plan.durationDays) {
-        const end = new Date(startDate);
-        end.setDate(end.getDate() + sub.plan.durationDays);
-        patch.paidThroughDate = end;
-        patch.endDate = end;
-      } else {
-        const next = new Date(startDate);
-        if (sub.billingCadence === "YEARLY") next.setFullYear(next.getFullYear() + 1);
-        else if (sub.billingCadence === "WEEKLY") next.setDate(next.getDate() + 7);
-        else next.setMonth(next.getMonth() + 1);
-        patch.paidThroughDate = next;
-        patch.nextInvoiceDate = next;
-      }
-    }
-    if (Object.keys(patch).length) {
-      sub = await getPrisma().membershipSubscription.update({ where: { id: sub.id }, data: patch, include: { plan: true } });
-    }
-
-    const live = sub.status === "ACTIVE" || sub.status === "COMP";
-    if (live && isGuestPlan(sub.plan)) {
-      // A guest pass (The Gilmore) makes a guest, not a member, unless they also hold a membership.
-      await getPrisma().member.update({ where: { id }, data: { membershipType: displayName, membershipStartDate: startDate } });
-      await settleAfterGuestPassStarted(id, g.admin.id);
-    } else if (live && g.member.status !== "ACTIVE") {
-      await updateMember(id, { status: "ACTIVE", membershipType: displayName }, g.admin.id);
-    } else {
-      await getPrisma().member.update({ where: { id }, data: { membershipType: displayName, membershipStartDate: startDate } });
-    }
-
-    void emitMemberEvent("membership.activated", {
-      memberId: id,
-      locationId: g.member.locationId,
-      organizationId: g.member.organizationId,
-      actorAdminId: g.admin.id,
-      refs: { subscriptionId: sub.id },
-      vars: { planName: displayName, priceCents: sub.priceCents, comp: comp ? "yes" : "no" },
-    });
-
-    return NextResponse.json({ ok: true, subscription: sub });
+    const input = { memberId: id, ...readAddMembershipBody(await readJson(req)) };
+    assertCan(g.actor, input.comp ? "membership.comp" : "membership.subscribe", { locationId: g.member.locationId });
+    if (input.discounts?.length) assertCan(g.actor, "discount.apply", { locationId: g.member.locationId });
+    const result = await addMembership(input, g.admin.id);
+    return NextResponse.json({ ok: true, result });
   } catch (e) {
     return apiError(e);
   }

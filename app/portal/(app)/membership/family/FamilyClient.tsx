@@ -156,7 +156,7 @@ export function FamilyClient({ initial, canEdit, holderName, holderEmail, holder
                   <div className="text-apple-xs text-apple-text-tertiary">
                     {m.relationship ? `${m.relationship[0]}${m.relationship.slice(1).toLowerCase()} · ` : ""}<Money cents={m.priceCents} />/{cadence}
                     {m.status === "CANCEL_SCHEDULED" && m.paidThroughDate ? ` · ends ${new Date(m.paidThroughDate).toLocaleDateString()}` : ""}
-                    {m.status === "PENDING" ? " · awaiting payment" : ""}
+                    {m.status === "PENDING" ? (m.setupRequired ? " · waiting for them to finish setting up" : " · awaiting payment") : ""}
                   </div>
                 </div>
                 <StatusBadge status={m.status} size="sm" />

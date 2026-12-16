@@ -86,7 +86,7 @@ export function cadenceLabel(c: string | null | undefined): string {
   }
 }
 
-function startOfUtcDay(d: Date): Date {
+export function startOfUtcDay(d: Date): Date {
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
 }
 
@@ -94,7 +94,8 @@ function sameUtcDay(a: Date, b: Date): boolean {
   return startOfUtcDay(a).getTime() === startOfUtcDay(b).getTime();
 }
 
-function periodLabel(start: Date, cadence: string): string {
+/** "Dec 16, 2026 – Jan 15, 2027": the days one billing period covers. */
+export function periodLabel(start: Date, cadence: string): string {
   const end = advanceByCadence(start, cadence);
   const fmt = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
   return `${fmt(start)} – ${fmt(new Date(end.getTime() - 86_400_000))}`;

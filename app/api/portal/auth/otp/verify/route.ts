@@ -21,11 +21,12 @@ export async function POST(req: NextRequest) {
     const digits = e164.replace(/\D/g, "").slice(-10);
     const members = await getPrisma().member.findMany({
       where: { phone: { contains: digits }, mergedIntoId: null },
-      select: { id: true, status: true, updatedAt: true },
+      select: { id: true, status: true, updatedAt: true, setupRequiredAt: true },
     });
     if (members.length === 0) return NextResponse.json({ error: "We couldn't find a member with that mobile number." }, { status: 404 });
-    // Prefer the active record when one number belongs to several (e.g. two locations).
-    members.sort((a, b) => (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9) || b.updatedAt.getTime() - a.updatedAt.getTime());
+    // Prefer the active record when one number belongs to several (e.g. two locations). A record that was
+    // just added to a family and is waiting to be set up comes first: finishing it is why they are signing in.
+    members.sort((a, b) => Number(!!b.setupRequiredAt) - Number(!!a.setupRequiredAt) || (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9) || b.updatedAt.getTime() - a.updatedAt.getTime());
     await setMemberSession(members[0]!.id);
     return NextResponse.json({ ok: true });
   } catch (err) {

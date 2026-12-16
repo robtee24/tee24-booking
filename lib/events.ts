@@ -14,6 +14,7 @@ export type MemberEventKind =
   | "member.created" // created by admin, import, or public signup
   | "member.signup" // completed public signup form
   | "member.welcome" // account access / welcome message should go out
+  | "family.setup-invite" // added to a family by a team member: finish your details to activate
   | "member.birthday"
   | "membership.activated"
   | "membership.renewed"

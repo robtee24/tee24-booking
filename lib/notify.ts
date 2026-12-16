@@ -15,6 +15,7 @@
 //
 // The legacy `sendEmail({to,subject,html})` / `sendSMS(to,text)` exports are
 // kept for callers outside this module (documents, compliance, magic links).
+import { isPlaceholderEmail } from "@/lib/placeholder-email";
 import { getPrisma } from "@/lib/db";
 import { sendEmail as resendSend, type EmailAttachment } from "@/lib/sendEmail";
 import { sendQuoSms } from "@/lib/quo";
@@ -187,6 +188,8 @@ export function buildEmailHtml(opts: { html: string; category: MessageCategory; 
 
 export async function deliverEmail(input: DeliverEmailInput): Promise<DeliverResult> {
   if (!input.to || !input.to.includes("@")) return { ok: false, skipped: "missing-address", error: "No email address" };
+  // An invited family member who has not given their own address yet.
+  if (isPlaceholderEmail(input.to)) return { ok: false, skipped: "missing-address", error: "No email address yet" };
   const settings = await getCommsSettings(input.organizationId);
   if (!settings.emailEnabled && !input.force) return { ok: false, skipped: "org-disabled", error: "Email sending is disabled for this organization" };
 

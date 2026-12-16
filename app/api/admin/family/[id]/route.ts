@@ -5,6 +5,7 @@ import { getActorContext } from "@/lib/actor";
 import { assertCan } from "@/lib/permissions";
 import { audit } from "@/lib/audit";
 import { addFamilyMember, changePrimary, getFamilyDetail, removeFamilyMember, type FamilyRole } from "@/services/family.service";
+import { withdrawFamilyInvites } from "@/services/family-invite.service";
 import { apiError, readJson } from "@/app/api/admin/members/_shared";
 import { decorateFamily } from "../_shared";
 
@@ -92,9 +93,12 @@ export async function DELETE(req: NextRequest, ctx: { params: Promise<{ id: stri
     const prisma = getPrisma();
     if (memberId) {
       await removeFamilyMember({ familyId: id, memberId, actorId: g.admin.id });
+      // Someone added by phone who never finished: removing them takes the invitation back too.
+      await withdrawFamilyInvites([memberId], g.admin.id);
       return NextResponse.json({ ok: true, family: await decorateFamily(await getFamilyDetail(id)) });
     }
     await prisma.member.updateMany({ where: { familyAccountId: id }, data: { familyAccountId: null } });
+    await withdrawFamilyInvites(g.family.members.map((m) => m.memberId), g.admin.id);
     await prisma.familyAccount.delete({ where: { id } });
     void audit({ actorId: g.admin.id, actorRole: g.admin.role, action: "member.update", entityType: "FamilyAccount", entityId: id, metadata: { event: "family.dissolved" } });
     return NextResponse.json({ ok: true, family: null });

@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { getCurrentMember, getMemberSession } from "@/lib/member-session";
 import { Eye, AlertOctagon, LogOut } from "lucide-react";
 import { PortalNav } from "@/components/portal/PortalNav";
+import { hasOpenFamilySetup } from "@/services/family-invite.service";
 
 export const dynamic = "force-dynamic";
 
@@ -12,6 +13,11 @@ export default async function PortalLayout({ children }: { children: React.React
 
   if (!member) {
     redirect("/portal/login");
+  }
+
+  // Added to a family with only a mobile number: they fill in their own details before anything else.
+  if (member.setupRequiredAt && (await hasOpenFamilySetup(member.id))) {
+    redirect("/portal/finish");
   }
 
   const isImpersonating = session?.role === "IMPERSONATED";

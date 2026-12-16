@@ -12,6 +12,7 @@ export const dynamic = "force-dynamic";
 /**
  * GET /api/admin/members/[id]/invoices?status= — invoices (with lines + charges), credit balance, payment methods
  * (each with the Square account that holds it), and `retryCard`: the card a retry of an overdue invoice would charge.
+ * `summary.dueNowCents` is every open invoice already due (overdue or not): what a newly added card can be charged for.
  */
 export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
@@ -26,7 +27,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       else where.status = status;
     }
     const prisma = getPrisma();
-    const [invoices, creditBalanceCents, credits, paymentMethods, summary, retryCard] = await Promise.all([
+    const [invoices, creditBalanceCents, credits, paymentMethods, summary, retryCard, dueNow] = await Promise.all([
       prisma.invoice.findMany({
         where,
         orderBy: [{ dueDate: "desc" }, { createdAt: "desc" }],
@@ -42,6 +43,9 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       listPaymentMethods(id).then((cards) => withCardAccounts(cards, g.member.locationId)),
       prisma.invoice.groupBy({ by: ["status"], where: { memberId: id }, _sum: { totalCents: true, refundedCents: true }, _count: { _all: true } }),
       retryCardForMember(id),
+      // What adding a card with "charge the unpaid balance" would collect: every open invoice that is already due,
+      // overdue or not (the same list as retryOpenInvoicesForMember).
+      prisma.invoice.aggregate({ where: { memberId: id, status: { in: ["SCHEDULED", "PAST_DUE", "FAILED"] }, totalCents: { gt: 0 }, dueDate: { lte: new Date() } }, _sum: { totalCents: true, refundedCents: true } }),
     ]);
     const outstanding = summary
       .filter((s) => ["SCHEDULED", "PAST_DUE", "FAILED"].includes(s.status))
@@ -55,7 +59,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       credits,
       paymentMethods,
       retryCard,
-      summary: { outstandingCents: outstanding, overdueCents: overdue, counts: Object.fromEntries(summary.map((s) => [s.status, s._count._all])) },
+      summary: { outstandingCents: outstanding, overdueCents: overdue, dueNowCents: Math.max(0, (dueNow._sum.totalCents ?? 0) - (dueNow._sum.refundedCents ?? 0)), counts: Object.fromEntries(summary.map((s) => [s.status, s._count._all])) },
       taxRateBps: g.location.taxRateBps,
     });
   } catch (e) {

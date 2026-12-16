@@ -450,6 +450,9 @@ model Member {
   guardianName        String?
   acquisitionSource   String?
   mergedIntoId        String? // set when this record was merged into another member
+  // Added to a family by a team member with only a mobile number: they fill in the rest themselves
+  // (name, email, photo, waiver) the first time they sign in. Cleared when they have.
+  setupRequiredAt     DateTime?
   kisiAccessEnabled   Boolean   @default(false)
   kisiAccessReason    String?
   kisiAccessUpdatedAt DateTime?

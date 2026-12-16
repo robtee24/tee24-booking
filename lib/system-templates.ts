@@ -38,6 +38,8 @@ export const SYSTEM_MERGE_FIELDS: { key: string; label: string }[] = [
   { key: "app_url", label: "Link that opens the Tee24 app's store page for the phone it is tapped on (for texts)" },
   { key: "receipt", label: "Receipt for the signup payment: what was bought and the total (welcome email only)" },
   { key: "location_name", label: "Location name" },
+  { key: "holder_name", label: "The account holder who added them (family setup text)" },
+  { key: "setup_url", label: "Link to finish setting up (family setup text)" },
   { key: "sign_url", label: "Document signing link" },
   { key: "document_name", label: "Document name" },
   { key: "card_last4", label: "Card last 4" },
@@ -225,6 +227,19 @@ export const SYSTEM_TEMPLATES: SystemTemplateDef[] = [
     description: "Sent on the member's birthday.",
     email: { defaultOn: true, subject: "Happy birthday, {first_name}! 🎉", body: `Happy birthday from all of us at {location_name}, {first_name}! Come celebrate with a round on the sim.` },
     sms: { defaultOn: true, body: `Happy birthday {first_name}! 🎉 From your friends at {location_name}.` },
+  },
+
+  {
+    eventKey: "family.setup-invite",
+    group: "Members",
+    label: "Family member: finish setting up",
+    description: "The text a family member gets when a team member adds them to someone's account with only their mobile number. It links to the clubhouse, where they sign in with that number, fill in their details and sign the waiver. Their membership starts once they have. The email is off: there is no address on file for them yet.",
+    email: {
+      defaultOn: false,
+      subject: "Finish setting up your {location_name} membership",
+      body: `{holder_name} added you to their membership at {location_name} ({plan_name}).<br><br>To activate it, sign in with your mobile number and fill in your details: <a href="{setup_url}">{setup_url}</a>`,
+    },
+    sms: { defaultOn: true, body: `{holder_name} added you to their {location_name} membership ({plan_name}). To activate it, sign in with this mobile number and fill in your details: {setup_url}` },
   },
 
   // ── Memberships ──────────────────────────────────────────────────────────
@@ -542,6 +557,8 @@ export const SAMPLE_MEMBER_VARS: Record<string, string> = {
   period_label: "Oct 17 – Nov 16",
   next_visit_date: "Nov 17",
   app_url: "https://tee24.golf/app",
+  holder_name: "Casey Sample",
+  setup_url: "https://tee24.golf/portal/finish",
 };
 
 /** A sample {receipt} for live previews + "send test to me". */

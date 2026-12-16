@@ -10,6 +10,7 @@
  * emailEnabled/smsEnabled, bcc, reply-to and footer). Member marketing opt-outs
  * are NOT consulted here — system/transactional messages always go out.
  */
+import { isPlaceholderEmail } from "@/lib/placeholder-email";
 import { getPrisma } from "@/lib/db";
 import { bookingUrl } from "@/lib/public-url";
 import { timeOfDayPhrase } from "@/lib/billing-clock";
@@ -228,7 +229,7 @@ export async function sendSystemMessage(
 
   // Email — use seeded row if present, else catalog default (respecting defaultOn)
   const emailActive = emailTpl ? emailTpl.active : def.email.defaultOn;
-  if (emailActive && member.email) {
+  if (emailActive && member.email && !isPlaceholderEmail(member.email)) {
     const subject = renderSystemTemplate(emailTpl?.subject ?? def.email.subject, merged);
     const html = renderSystemTemplate(emailTpl?.body ?? def.email.body, merged, { html: true, blocks: opts?.emailBlocks });
     result.email = await logAndDeliver({

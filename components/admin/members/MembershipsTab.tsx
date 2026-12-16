@@ -40,6 +40,12 @@ type Sub = {
 };
 type Upload = { id: string; kind: string; label: string | null; mimeType: string; sizeBytes: number; status: string; createdAt: string; reviewedAt: string | null; reviewNotes: string | null; discountId: string | null };
 
+type DiscountOption = { id: string; code: string; name: string; label: string; terms: string; oneTime: boolean; planIds: string[] };
+type DiscountRow = { key: number; kind: "standard" | "custom"; discountId: string; type: "PERCENT" | "FIXED"; amount: string; label: string; timing: "signup" | "ongoing" };
+const MAX_SWITCH_DISCOUNTS = 8;
+type CardOnFile = { brand: string | null; last4: string | null };
+type SubscriptionsData = { subscriptions: Sub[]; plans: Plan[]; canDiscount?: boolean; discountOptions?: DiscountOption[]; card?: CardOnFile | null };
+
 const subName = (s: Sub) => membershipDisplayName(s.plan.name, s.guestCount, s.plan.productType);
 
 const CURRENT = new Set(["ACTIVE", "PENDING", "FROZEN", "FREEZE_SCHEDULED", "CANCEL_SCHEDULED", "COMP"]);
@@ -57,7 +63,7 @@ type ModalKind = null | { kind: "add" } | { kind: "cancel" | "freeze" | "extend"
 export function MembershipsTab({ memberId }: { slug: string; memberId: string }) {
   const { toast } = useToast();
   const router = useRouter();
-  const [data, setData] = React.useState<{ subscriptions: Sub[]; plans: Plan[] } | null>(null);
+  const [data, setData] = React.useState<SubscriptionsData | null>(null);
   const [uploads, setUploads] = React.useState<Upload[]>([]);
   const [error, setError] = React.useState<string | null>(null);
   const [modal, setModal] = React.useState<ModalKind>(null);
@@ -67,7 +73,7 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
   const autoOpened = React.useRef(false);
   const load = React.useCallback(() => {
     setError(null);
-    api<{ subscriptions: Sub[]; plans: Plan[] }>(`/api/admin/members/${memberId}/subscriptions`)
+    api<SubscriptionsData>(`/api/admin/members/${memberId}/subscriptions`)
       .then((d) => {
         setData(d);
         if (autoOpened.current) return;
@@ -234,7 +240,7 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
         </Card>
       )}
 
-      {modal?.kind === "add" && <AddMembershipModal plans={data.plans} busy={busy === "add"} onClose={() => setModal(null)} onSubmit={(body) => run("add", () => api(`/api/admin/members/${memberId}/subscriptions`, { method: "POST", json: body }), "Membership added")} />}
+      {modal?.kind === "add" && <AddMembershipModal memberId={memberId} plans={data.plans} canDiscount={!!data.canDiscount} discountOptions={data.discountOptions ?? []} card={data.card ?? null} busy={busy === "add"} onClose={() => setModal(null)} onSubmit={(body) => run("add", () => api(`/api/admin/members/${memberId}/subscriptions`, { method: "POST", json: body }), addedToast)} />}
       {modal?.kind === "edit" && <EditModal sub={modal.sub} busy={busy === "edit"} onClose={() => setModal(null)} onSubmit={(body) => run("edit", () => api(`/api/admin/memberships/${modal.sub.id}/edit`, { method: "POST", json: body }), "Membership updated")} />}
       {modal?.kind === "cancel" && (
         <CancelModal
@@ -306,19 +312,97 @@ function Footer({ onClose, onSubmit, busy, label, danger, disabled }: { onClose:
 }
 
 /* ---------------- Add membership ---------------- */
-function AddMembershipModal({ plans, busy, onClose, onSubmit }: { plans: Plan[]; busy: boolean; onClose: () => void; onSubmit: (b: Record<string, unknown>) => void }) {
+type FirstPayment = "charge" | "invoice" | "none";
+type AddPreview = {
+  displayName: string;
+  recurring: boolean;
+  cadence: string;
+  comp: boolean;
+  priceCents: number;
+  periodLabel: string | null;
+  startsInFuture: boolean;
+  held: { label: string; name: string; perPeriodCents: number }[];
+  ongoing: { label: string; name: string; custom: boolean; perPeriodCents: number }[];
+  signup: { label: string; name: string; custom: boolean; savedCents: number }[];
+  first: { subtotalCents: number; discountCents: number; taxCents: number; surchargeCents: number; totalCents: number };
+  renewal: { totalCents: number; dateLabel: string } | null;
+  card: CardOnFile | null;
+  canChargeNow: boolean;
+  chargeBlockedReason: string | null;
+};
+type AddResult = {
+  displayName: string;
+  status: string;
+  firstPayment: FirstPayment;
+  invoice: { id: string; number: number; totalCents: number } | null;
+  paid: boolean;
+  chargedCents: number;
+  chargeError: string | null;
+};
+const cardName = (c: CardOnFile) => `${c.brand ? c.brand.charAt(0) + c.brand.slice(1).toLowerCase().replace(/_/g, " ") : "Card"} •••• ${c.last4 ?? "????"}`;
+const usd = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+
+/** What to tell the team member once a membership has been added. */
+function addedToast(r: unknown): { title: string; description?: string; tone?: "success" | "error" | "info" } {
+  const res = (r as { result?: AddResult }).result;
+  if (!res) return { title: "Membership added" };
+  const inv = res.invoice;
+  if (res.chargeError && inv) return { tone: "error", title: "Membership added — card not charged", description: `${res.chargeError}. Invoice #${inv.number} for ${usd(inv.totalCents)} is open on the Payments tab${res.status === "PENDING" ? ", and the membership stays pending until it is paid" : ""}.` };
+  if (res.chargedCents > 0 && inv) return { title: "Membership added", description: `${res.displayName} — charged ${usd(res.chargedCents)} to the card on file (invoice #${inv.number}).` };
+  if (inv && res.paid) return { title: "Membership added", description: `${res.displayName} — nothing to pay for the first period after discounts.` };
+  if (inv) return { title: "Membership added", description: `Invoice #${inv.number} for ${usd(inv.totalCents)} is open on the Payments tab${res.status === "PENDING" ? ". The membership starts when it is paid." : "."}` };
+  return { title: "Membership added", description: res.status === "COMP" ? `${res.displayName} — complimentary.` : `${res.displayName} — nothing was billed for the first period.` };
+}
+
+function AddMembershipModal({ memberId, plans, canDiscount, discountOptions, card, busy, onClose, onSubmit }: { memberId: string; plans: Plan[]; canDiscount: boolean; discountOptions: DiscountOption[]; card: CardOnFile | null; busy: boolean; onClose: () => void; onSubmit: (b: Record<string, unknown>) => void }) {
   const [planId, setPlanId] = React.useState(plans[0]?.id ?? "");
   const [startDate, setStartDate] = React.useState(todayInput());
   const [price, setPrice] = React.useState("");
   const [comp, setComp] = React.useState(false);
   const [activate, setActivate] = React.useState(true);
   const [guests, setGuests] = React.useState(0);
+  const [rows, setRows] = React.useState<DiscountRow[]>([]);
+  // Until the team member chooses: charge the card when there is one, otherwise leave the invoice open.
+  const [chosen, setChosen] = React.useState<FirstPayment | null>(null);
+  const [preview, setPreview] = React.useState<AddPreview | null>(null);
+  const [previewError, setPreviewError] = React.useState<string | null>(null);
   const plan = plans.find((p) => p.id === planId);
   const maxG = plan ? maxGuestsFor(plan) : 0;
   const guestCount = Math.min(guests, maxG);
   const computed = plan ? plan.priceCents + guestCentsFor(plan, guestCount) : 0;
+  const recurring = !!plan && plan.productType === "RECURRING" && plan.billingCadence.toUpperCase() !== "ONE_OFF";
+  const future = startDate > todayInput();
+  const canCharge = preview ? preview.canChargeNow : !!card && !future;
+  const wanted: FirstPayment = chosen ?? "charge";
+  const firstPayment: FirstPayment = comp ? "none" : wanted === "charge" && !canCharge ? "invoice" : wanted;
+
+  const payloads = comp ? [] : rows.map(discountPayload);
+  const incomplete = payloads.some((p) => p === null);
+  const discounts = payloads.filter((p): p is Record<string, unknown> => p !== null);
+  const discountsKey = JSON.stringify(discounts);
+  const priceBad = price !== "" && (!Number.isFinite(Number(price)) || Number(price) < 0);
+  const signupWasted = firstPayment === "none" && discounts.some((d) => d.timing === "signup");
+  const body = React.useMemo(
+    () => ({ planId, startDate, guestCount, priceOverrideCents: price !== "" && !priceBad ? Math.round(Number(price) * 100) : undefined, comp, activate, discounts: JSON.parse(discountsKey) as Record<string, unknown>[], firstPayment }),
+    [planId, startDate, guestCount, price, priceBad, comp, activate, discountsKey, firstPayment],
+  );
+  React.useEffect(() => {
+    if (!body.planId || !body.startDate) return;
+    const t = setTimeout(() => {
+      api<{ preview: AddPreview }>(`/api/admin/members/${memberId}/subscriptions/preview`, { method: "POST", json: body })
+        .then((r) => { setPreview(r.preview); setPreviewError(null); })
+        .catch((e) => { setPreview(null); setPreviewError(errMsg(e)); });
+    }, 250);
+    return () => clearTimeout(t);
+  }, [memberId, body]);
+
+  const every = preview?.cadence ?? "month";
+  const billed = !!preview && !preview.comp && firstPayment !== "none";
+  const charging = billed && firstPayment === "charge" && preview.first.totalCents > 0;
+  const label = charging ? `Charge ${usd(preview.first.totalCents)} & add` : "Add membership";
+  const shownCard = preview?.card ?? card;
   return (
-    <Modal open onClose={onClose} title="Add membership" description="Starts the plan on this member's account." footer={<Footer onClose={onClose} busy={busy} label="Add membership" disabled={!planId} onSubmit={() => onSubmit({ planId, startDate, guestCount, priceOverrideCents: price ? Math.round(Number(price) * 100) : undefined, comp, activate })} />}>
+    <Modal open onClose={onClose} title="Add membership" description="Starts the plan on this member's account and bills its first payment." footer={<Footer onClose={onClose} busy={busy} label={label} disabled={!planId || !startDate || incomplete || priceBad || signupWasted || !preview} onSubmit={() => onSubmit(body)} />}>
       <div className="space-y-3">
         <Select label="Plan" value={planId} onChange={(e) => { setPlanId(e.target.value); setGuests(0); }}>
           {plans.length === 0 && <option value="">No plans available</option>}
@@ -327,10 +411,67 @@ function AddMembershipModal({ plans, busy, onClose, onSubmit }: { plans: Plan[];
         {plan && maxG > 0 && <GuestSelect plan={plan} value={guestCount} onChange={setGuests} />}
         <div className="grid gap-3 sm:grid-cols-2">
           <Input label="Start date" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
-          <Input label="Price override ($)" type="number" min={0} step="0.01" placeholder={plan ? (computed / 100).toFixed(2) : ""} value={price} onChange={(e) => setPrice(e.target.value)} hint={guestCount > 0 ? `Leave blank for plan + guests ($${(computed / 100).toFixed(2)})` : "Leave blank for plan price"} disabled={comp} />
+          <Input label="Price override ($)" type="number" min={0} step="0.01" placeholder={plan ? (computed / 100).toFixed(2) : ""} value={price} onChange={(e) => setPrice(e.target.value)} hint={guestCount > 0 ? `Leave blank for plan + guests ($${(computed / 100).toFixed(2)})` : "Leave blank for plan price. Discounts come off this price."} disabled={comp} />
         </div>
         <Checkbox label="Complimentary (no billing)" checked={comp} onChange={setComp} hint="Requires the comp permission" />
-        <Checkbox label="Activate immediately" checked={activate} onChange={setActivate} hint="Uncheck to leave Pending until first payment" />
+
+        {!comp && canDiscount && (
+          <DiscountRowsEditor
+            rows={rows}
+            setRows={setRows}
+            options={discountOptions}
+            planId={planId}
+            intro={recurring ? "Signup: off the first payment only. Ongoing: off the first payment and every renewal." : "Signup: off this payment."}
+            signupLabel="Signup: first payment only"
+            ongoingLabel={recurring ? "Ongoing: every payment" : "Ongoing: not for a one-time purchase"}
+            ongoingBlocked={!recurring}
+            signupBlocked={firstPayment === "none"}
+          />
+        )}
+
+        {!comp && (
+          <Select
+            label="First payment"
+            value={firstPayment}
+            onChange={(e) => setChosen(e.target.value as FirstPayment)}
+            hint={
+              firstPayment === "charge"
+                ? "The card is charged as soon as you add the membership."
+                : firstPayment === "invoice"
+                  ? `The invoice shows on the Payments tab, where it can be marked paid (cash, check). ${shownCard ? "Otherwise the card on file is charged for it automatically about a day after it is due." : "To charge it, add a card there and tick \"charge the unpaid balance\". With no card on file it is marked overdue about a day after it is due."}`
+                  : `Use this only when the first ${recurring ? every : "payment"} was paid another way or is free. ${recurring ? "Billing starts with the first renewal." : "Nothing will be billed."}`
+            }
+          >
+            <option value="charge" disabled={!canCharge}>Charge the card on file today{shownCard ? ` (${cardName(shownCard)})` : ""}{!canCharge ? ` — ${future ? "start date is in the future" : !shownCard ? "no card on file" : "not available"}` : ""}</option>
+            <option value="invoice">Create the invoice and collect it later</option>
+            <option value="none">Nothing to bill for the first {recurring ? every : "payment"}</option>
+          </Select>
+        )}
+        <Checkbox label="Activate immediately" checked={activate} onChange={setActivate} hint={firstPayment === "charge" ? "A successful charge always activates it. Uncheck to leave it Pending if the card is declined." : "Uncheck to leave Pending until first payment"} />
+
+        {previewError && <p className="rounded-apple bg-apple-red/5 p-3 text-apple-sm text-apple-red">{previewError}</p>}
+        {signupWasted && !previewError && <p className="text-apple-xs text-apple-orange">Nothing is billed for the first {recurring ? every : "payment"}, so a signup discount has nothing to come off. Make it ongoing, remove it, or bill the first payment.</p>}
+        {preview && !preview.comp && (
+          <div className="space-y-1 rounded-apple bg-apple-fill-secondary p-3 text-apple-sm">
+            <div className="flex justify-between"><span className="text-apple-text-secondary">{preview.displayName}</span><span><Money cents={preview.priceCents} />{preview.recurring ? ` / ${every}` : ""}</span></div>
+            {preview.held.map((d, i) => <div key={`h${i}`} className="flex justify-between text-apple-xs text-apple-green"><span>Ongoing, already on their account · {d.name} ({d.label})</span><span>−<Money cents={d.perPeriodCents} /> every {every}</span></div>)}
+            {preview.ongoing.map((d, i) => <div key={`o${i}`} className="flex justify-between text-apple-xs text-apple-green"><span>Ongoing · {d.name} ({d.label})</span><span>−<Money cents={d.perPeriodCents} /> every {every}</span></div>)}
+            {billed && preview.signup.map((d, i) => <div key={`s${i}`} className="flex justify-between text-apple-xs text-apple-green"><span>Signup · {d.name} ({d.label})</span><span>−<Money cents={d.savedCents} /></span></div>)}
+            {billed && preview.first.taxCents > 0 && <div className="flex justify-between text-apple-xs text-apple-text-secondary"><span>Sales tax</span><span><Money cents={preview.first.taxCents} /></span></div>}
+            {billed && preview.first.surchargeCents > 0 && <div className="flex justify-between text-apple-xs text-apple-text-secondary"><span>Card fee</span><span><Money cents={preview.first.surchargeCents} /></span></div>}
+            {billed ? (
+              <div className="flex justify-between gap-3 border-t border-apple-border pt-1">
+                <span className="text-apple-text-secondary">{firstPayment === "charge" ? "Charged today" : "First invoice"}{preview.periodLabel ? ` (${preview.periodLabel})` : ""}</span>
+                <span className="font-medium text-apple-text"><Money cents={preview.first.totalCents} /></span>
+              </div>
+            ) : (
+              <p className="border-t border-apple-border pt-1 text-apple-xs text-apple-text-secondary">Nothing is billed{preview.periodLabel ? ` for ${preview.periodLabel}` : ""}.</p>
+            )}
+            {preview.renewal && <div className="flex justify-between gap-3"><span className="text-apple-text-secondary">Then every {every}, from {preview.renewal.dateLabel}</span><span><Money cents={preview.renewal.totalCents} /></span></div>}
+            {billed && firstPayment === "invoice" && !activate && <p className="text-apple-xs text-apple-text-secondary">The membership and door access start when this invoice is paid.</p>}
+            {billed && firstPayment === "invoice" && activate && <p className="text-apple-xs text-apple-text-secondary">The membership and door access start now. If the invoice goes overdue, door access is switched off until it is paid.</p>}
+          </div>
+        )}
         {plan?.signupFeeCents ? <p className="text-apple-xs text-apple-text-tertiary">Plan has a signup fee of ${(plan.signupFeeCents / 100).toFixed(2)}. Create it as a one-off charge from Payments if needed.</p> : null}
       </div>
     </Modal>
@@ -527,9 +668,6 @@ type Preview = {
     signupUnused: boolean;
   } | null;
 };
-type DiscountOption = { id: string; code: string; name: string; label: string; terms: string; oneTime: boolean; planIds: string[] };
-type DiscountRow = { key: number; kind: "standard" | "custom"; discountId: string; type: "PERCENT" | "FIXED"; amount: string; label: string; timing: "signup" | "ongoing" };
-const MAX_SWITCH_DISCOUNTS = 8;
 type StartChoice = "auto" | "now" | "period" | "date";
 /** YYYY-MM-DD for a date input, in the viewer's own time zone (the server checks it against the club's). */
 const inputDay = (iso: string) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
@@ -541,6 +679,84 @@ function discountPayload(r: DiscountRow): Record<string, unknown> | null {
   if (!r.amount || !Number.isFinite(n) || n <= 0) return null;
   if (r.type === "PERCENT") return Number.isInteger(n) && n <= 100 ? { kind: "custom", type: "PERCENT", value: n, label: r.label.trim() || null, timing: r.timing } : null;
   return { kind: "custom", type: "FIXED", value: Math.round(n * 100), label: r.label.trim() || null, timing: r.timing };
+}
+
+/** The list of discounts a team member is adding (to a switch, or to a membership being added). */
+function DiscountRowsEditor({ rows, setRows, options, planId, intro, signupLabel, ongoingLabel, ongoingBlocked, signupBlocked }: {
+  rows: DiscountRow[];
+  setRows: React.Dispatch<React.SetStateAction<DiscountRow[]>>;
+  options: DiscountOption[];
+  planId: string;
+  intro: string;
+  signupLabel: string;
+  ongoingLabel: string;
+  /** Why an ongoing discount can't be used here (a one-time purchase has no renewals), when it can't. */
+  ongoingBlocked?: boolean;
+  /** Nothing is billed up front, so a signup discount has nothing to come off. */
+  signupBlocked?: boolean;
+}) {
+  const patch = (key: number, change: Partial<DiscountRow>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...change } : r)));
+  const addRow = () => setRows((rs) => [...rs, { key: rs.reduce((m, r) => Math.max(m, r.key), 0) + 1, kind: options.length ? "standard" : "custom", discountId: "", type: "PERCENT", amount: "", label: "", timing: signupBlocked && !ongoingBlocked ? "ongoing" : "signup" }]);
+  const optionById = new Map(options.map((o) => [o.id, o]));
+  const incomplete = rows.some((r) => discountPayload(r) === null);
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <div className="text-apple-sm font-medium text-apple-text">Discounts</div>
+          <p className="text-apple-xs text-apple-text-tertiary">{intro}</p>
+        </div>
+        <Button size="sm" variant="secondary" className="shrink-0 whitespace-nowrap" iconLeft={<Plus className="h-3.5 w-3.5" />} disabled={rows.length >= MAX_SWITCH_DISCOUNTS} onClick={addRow}>Add discount</Button>
+      </div>
+      {rows.map((r, i) => {
+        const opt = r.kind === "standard" ? optionById.get(r.discountId) : undefined;
+        return (
+          <div key={r.key} className="space-y-2 rounded-apple border border-apple-border p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-apple-xs font-medium uppercase tracking-wide text-apple-text-tertiary">Discount {i + 1}</span>
+              <button type="button" aria-label={`Remove discount ${i + 1}`} className="text-apple-text-tertiary hover:text-apple-red" onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))}><XCircle className="h-4 w-4" /></button>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <Select label="Type" value={r.kind} onChange={(e) => patch(r.key, { kind: e.target.value as DiscountRow["kind"] })}>
+                <option value="standard" disabled={!options.length}>Standard (from Discounts)</option>
+                <option value="custom">Custom</option>
+              </Select>
+              <Select label="Applies" value={r.timing} onChange={(e) => patch(r.key, { timing: e.target.value as DiscountRow["timing"] })}>
+                <option value="signup" disabled={!!signupBlocked}>{signupLabel}</option>
+                <option value="ongoing" disabled={!!opt?.oneTime || !!ongoingBlocked}>{ongoingLabel}</option>
+              </Select>
+            </div>
+            {r.kind === "standard" ? (
+              <Select
+                label="Discount"
+                value={r.discountId}
+                onChange={(e) => { const o = optionById.get(e.target.value); patch(r.key, { discountId: e.target.value, ...(o?.oneTime ? { timing: "signup" as const } : {}) }); }}
+                hint={opt?.oneTime ? "A first-payment discount: it can only be a signup discount." : undefined}
+              >
+                <option value="">Choose a discount…</option>
+                {options.map((o) => {
+                  const wrongPlan = o.planIds.length > 0 && !o.planIds.includes(planId);
+                  const taken = rows.some((x) => x.key !== r.key && x.kind === "standard" && x.discountId === o.id);
+                  return <option key={o.id} value={o.id} disabled={wrongPlan || taken}>{o.name} — {o.terms}{wrongPlan ? " (not for this plan)" : ""}</option>;
+                })}
+              </Select>
+            ) : (
+              <div className="grid gap-2 sm:grid-cols-3">
+                <Select label="Amount in" value={r.type} onChange={(e) => patch(r.key, { type: e.target.value as DiscountRow["type"], amount: "" })}>
+                  <option value="PERCENT">Percent (%)</option>
+                  <option value="FIXED">Dollars ($)</option>
+                </Select>
+                <Input label={r.type === "PERCENT" ? "Percent off" : "Dollars off"} type="number" min={0} max={r.type === "PERCENT" ? 100 : undefined} step={r.type === "PERCENT" ? 1 : 0.01} value={r.amount} onChange={(e) => patch(r.key, { amount: e.target.value })} placeholder={r.type === "PERCENT" ? "50" : "10.00"} />
+                <Input label="Label (optional)" value={r.label} maxLength={80} onChange={(e) => patch(r.key, { label: e.target.value })} placeholder="Why they get it" />
+              </div>
+            )}
+            {r.kind === "custom" && r.timing === "ongoing" && <p className="text-apple-xs text-apple-text-tertiary">Saved on the Discounts list for this member and this plan, so it can be ended later.</p>}
+          </div>
+        );
+      })}
+      {incomplete && <p className="text-apple-xs text-apple-orange">Finish or remove the discount that isn&apos;t filled in yet{rows.some((r) => r.kind === "custom" && r.type === "PERCENT" && r.amount && !Number.isInteger(Number(r.amount))) ? " (percent must be a whole number)" : ""}.</p>}
+    </div>
+  );
 }
 
 function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; plans: Plan[]; busy: boolean; onClose: () => void; onSubmit: (b: Record<string, unknown>) => void }) {
@@ -556,7 +772,6 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
   const [startDate, setStartDate] = React.useState("");
   // The billing period they are in, kept from the last good preview so the choices stay put while a new one loads.
   const [period, setPeriod] = React.useState<{ start: string; end: string } | null>(null);
-  const nextKey = React.useRef(1);
   const newPlan = list.find((p) => p.id === newPlanId) ?? sub.plan;
   const maxG = maxGuestsFor(newPlan);
   const guestCount = Math.min(guests, maxG);
@@ -578,9 +793,6 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
     return () => clearTimeout(t);
   }, [sub.id, newPlanId, guestCount, discountsKey, starts, startDate]);
 
-  const patch = (key: number, change: Partial<DiscountRow>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...change } : r)));
-  const addRow = () => setRows((rs) => [...rs, { key: nextKey.current++, kind: options.length ? "standard" : "custom", discountId: "", type: "PERCENT", amount: "", label: "", timing: "signup" }]);
-  const optionById = new Map(options.map((o) => [o.id, o]));
   const adj = preview?.adjustments ?? null;
   const cadence = preview?.target.billingCadence.toLowerCase().replace("ly", "") ?? "month";
 
@@ -621,62 +833,15 @@ function ChangePlanModal({ sub, plans, busy, onClose, onSubmit }: { sub: Sub; pl
         {starts === "date" && <Input label="Counts from" type="date" min={period ? inputDay(period.start) : undefined} max={todayInput()} value={startDate} onChange={(e) => setStartDate(e.target.value)} />}
 
         {canDiscount && (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <div className="text-apple-sm font-medium text-apple-text">Discounts</div>
-                <p className="text-apple-xs text-apple-text-tertiary">Signup: off today&apos;s charge, once. Ongoing: off every renewal, which lowers today&apos;s prorated charge too.</p>
-              </div>
-              <Button size="sm" variant="secondary" className="shrink-0 whitespace-nowrap" iconLeft={<Plus className="h-3.5 w-3.5" />} disabled={rows.length >= MAX_SWITCH_DISCOUNTS} onClick={addRow}>Add discount</Button>
-            </div>
-            {rows.map((r, i) => {
-              const opt = r.kind === "standard" ? optionById.get(r.discountId) : undefined;
-              return (
-                <div key={r.key} className="space-y-2 rounded-apple border border-apple-border p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-apple-xs font-medium uppercase tracking-wide text-apple-text-tertiary">Discount {i + 1}</span>
-                    <button type="button" aria-label={`Remove discount ${i + 1}`} className="text-apple-text-tertiary hover:text-apple-red" onClick={() => setRows((rs) => rs.filter((x) => x.key !== r.key))}><XCircle className="h-4 w-4" /></button>
-                  </div>
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <Select label="Type" value={r.kind} onChange={(e) => patch(r.key, { kind: e.target.value as DiscountRow["kind"] })}>
-                      <option value="standard" disabled={!options.length}>Standard (from Discounts)</option>
-                      <option value="custom">Custom</option>
-                    </Select>
-                    <Select label="Applies" value={r.timing} onChange={(e) => patch(r.key, { timing: e.target.value as DiscountRow["timing"] })}>
-                      <option value="signup">Signup: today&apos;s charge only</option>
-                      <option value="ongoing" disabled={!!opt?.oneTime}>Ongoing: every renewal</option>
-                    </Select>
-                  </div>
-                  {r.kind === "standard" ? (
-                    <Select
-                      label="Discount"
-                      value={r.discountId}
-                      onChange={(e) => { const o = optionById.get(e.target.value); patch(r.key, { discountId: e.target.value, ...(o?.oneTime ? { timing: "signup" as const } : {}) }); }}
-                      hint={opt?.oneTime ? "A first-payment discount: it can only be a signup discount." : undefined}
-                    >
-                      <option value="">Choose a discount…</option>
-                      {options.map((o) => {
-                        const wrongPlan = o.planIds.length > 0 && !o.planIds.includes(newPlanId);
-                        const taken = rows.some((x) => x.key !== r.key && x.kind === "standard" && x.discountId === o.id);
-                        return <option key={o.id} value={o.id} disabled={wrongPlan || taken}>{o.name} — {o.terms}{wrongPlan ? " (not for this plan)" : ""}</option>;
-                      })}
-                    </Select>
-                  ) : (
-                    <div className="grid gap-2 sm:grid-cols-3">
-                      <Select label="Amount in" value={r.type} onChange={(e) => patch(r.key, { type: e.target.value as DiscountRow["type"], amount: "" })}>
-                        <option value="PERCENT">Percent (%)</option>
-                        <option value="FIXED">Dollars ($)</option>
-                      </Select>
-                      <Input label={r.type === "PERCENT" ? "Percent off" : "Dollars off"} type="number" min={0} max={r.type === "PERCENT" ? 100 : undefined} step={r.type === "PERCENT" ? 1 : 0.01} value={r.amount} onChange={(e) => patch(r.key, { amount: e.target.value })} placeholder={r.type === "PERCENT" ? "50" : "10.00"} />
-                      <Input label="Label (optional)" value={r.label} maxLength={80} onChange={(e) => patch(r.key, { label: e.target.value })} placeholder="Why they get it" />
-                    </div>
-                  )}
-                  {r.kind === "custom" && r.timing === "ongoing" && <p className="text-apple-xs text-apple-text-tertiary">Saved on the Discounts list for this member and this plan, so it can be ended later.</p>}
-                </div>
-              );
-            })}
-            {incomplete && <p className="text-apple-xs text-apple-orange">Finish or remove the discount that isn&apos;t filled in yet{rows.some((r) => r.kind === "custom" && r.type === "PERCENT" && r.amount && !Number.isInteger(Number(r.amount))) ? " (percent must be a whole number)" : ""}.</p>}
-          </div>
+          <DiscountRowsEditor
+            rows={rows}
+            setRows={setRows}
+            options={options}
+            planId={newPlanId}
+            intro="Signup: off today's charge, once. Ongoing: off every renewal, which lowers today's prorated charge too."
+            signupLabel="Signup: today's charge only"
+            ongoingLabel="Ongoing: every renewal"
+          />
         )}
 
         {previewError && <p className="rounded-apple bg-apple-red/5 p-3 text-apple-sm text-apple-red">{previewError}</p>}

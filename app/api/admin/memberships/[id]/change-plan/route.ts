@@ -1,33 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { assertCan, can } from "@/lib/permissions";
 import { applyChange, listSelfServicePlans, previewChange } from "@/services/portal-membership.service";
-import { describeDiscount, listDiscounts } from "@/services/discount.service";
-import { parseSwitchDiscounts, switchDiscountLabel } from "@/lib/switch-discounts";
+import { staffDiscountOptions } from "@/services/discount.service";
+import { parseSwitchDiscounts } from "@/lib/switch-discounts";
 import { parseSwitchStart } from "@/lib/switch-start";
 import { apiError, readJson } from "@/app/api/admin/members/_shared";
 import { requireSubscriptionApi } from "../_guard";
 
 export const dynamic = "force-dynamic";
-
-/** Discounts a team member can pick for a switch: in force today, and not one made for a single member. */
-async function discountOptions(organizationId: string | null) {
-  const now = new Date();
-  const all = await listDiscounts(organizationId);
-  return all
-    .filter((d) => d.active && !(d.startsAt && d.startsAt > now) && !(d.endsAt && d.endsAt < now) && !d.code.startsWith("CUSTOM-"))
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map((d) => ({
-      id: d.id,
-      code: d.code,
-      name: d.name,
-      label: switchDiscountLabel({ type: d.type === "PERCENT" ? "PERCENT" : "FIXED", value: d.value }),
-      terms: describeDiscount(d),
-      /** A first-payment discount can only be used as a signup discount. */
-      oneTime: d.scope === "ONE_TIME",
-      /** Empty means every plan. */
-      planIds: d.planRestrictions.map((r) => r.planId),
-    }));
-}
 
 /**
  * GET /api/admin/memberships/[id]/change-plan?planId=&guestCount=&discounts=<json>&starts=&startDate=
@@ -61,7 +41,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
     const [{ plans }, preview, options] = await Promise.all([
       listSelfServicePlans(g.sub.memberId, { includeCancelOffer: true }),
       previewChange(g.sub.memberId, { planId, guestCount: Number.isFinite(guestCount) ? guestCount : 0 }, new Date(), { allowCancelOffer: true, adjustments, start }),
-      canDiscount ? discountOptions(g.sub.organizationId) : [],
+      canDiscount ? staffDiscountOptions(g.sub.organizationId) : [],
     ]);
     return NextResponse.json({ ok: true, preview, plans, canDiscount, discountOptions: options });
   } catch (e) {

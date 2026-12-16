@@ -396,9 +396,11 @@ export async function onInvoicePaid(
         }
       }
 
-      // Family add-ons billed on this invoice move with the account holder.
+      // Family add-ons billed on this invoice move with the account holder. One added with only a
+      // mobile number is left alone until they have filled in their details (family-invite.service):
+      // it is not on this invoice, and finishing is what bills and starts it.
       const familySubs = await prisma.membershipSubscription.findMany({
-        where: { familyOfSubscriptionId: sub.id, billedToMemberId: inv.memberId, status: { in: ["PENDING", "ACTIVE", "CANCEL_SCHEDULED"] } },
+        where: { familyOfSubscriptionId: sub.id, billedToMemberId: inv.memberId, status: { in: ["PENDING", "ACTIVE", "CANCEL_SCHEDULED"] }, member: { setupRequiredAt: null } },
         select: { id: true, memberId: true, status: true, paidThroughDate: true, nextInvoiceDate: true, member: { select: { locationId: true, organizationId: true, firstName: true } } },
       });
       for (const f of familySubs) {

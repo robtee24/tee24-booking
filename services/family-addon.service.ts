@@ -288,7 +288,7 @@ export type FamilyContext = {
   primarySub: MembershipSubscription & { plan: MembershipPlan; location: { id: string; slug: string; name: string; taxRateBps: number; cardSurchargeBps: number; timezone: string; organizationId: string | null } };
   addon: FamilyAddon;
   basePriceCents: number;
-  existing: Array<{ subscriptionId: string; memberId: string; firstName: string; lastName: string; status: string; priceCents: number; relationship: string | null; paidThroughDate: Date | null; photoUrl: string | null }>;
+  existing: Array<{ subscriptionId: string; memberId: string; firstName: string; lastName: string; status: string; priceCents: number; relationship: string | null; paidThroughDate: Date | null; photoUrl: string | null; /** Added by a team member with only a mobile number; they have not filled in their details yet. */ setupRequired: boolean }>;
   form: { id: string; slug: string; requiredFields: string[]; requiredDocs: Pick<Document, "id" | "name" | "version" | "bodyHtml">[] } | null;
 };
 
@@ -316,20 +316,11 @@ export async function getFamilyContext(memberId: string): Promise<FamilyContext 
 
   const existingSubs = await prisma.membershipSubscription.findMany({
     where: { familyOfSubscriptionId: primarySub.id, status: { in: ["PENDING", "ACTIVE", "CANCEL_SCHEDULED", "FROZEN"] } },
-    include: { member: { select: { id: true, firstName: true, lastName: true, photoUrl: true, family: { select: { role: true } } } } },
+    include: { member: { select: { id: true, firstName: true, lastName: true, photoUrl: true, setupRequiredAt: true, family: { select: { role: true } } } } },
     orderBy: { createdAt: "asc" },
   });
 
-  // The location's signup form tells us which fields/waivers a member needs.
-  const form = await prisma.signupForm.findFirst({
-    where: { locationId: primarySub.locationId, active: true },
-    orderBy: { createdAt: "asc" },
-    select: { id: true, slug: true, requiredFields: true, photoRequired: true, requiredDocumentIds: true },
-  }).catch(() => null);
-  const requiredDocIds = (form?.requiredDocumentIds as string[] | null) ?? [];
-  const requiredDocs = requiredDocIds.length
-    ? await prisma.document.findMany({ where: { id: { in: requiredDocIds }, active: true }, select: { id: true, name: true, version: true, bodyHtml: true } })
-    : [];
+  const form = await memberRequirementsFor(primarySub.locationId);
 
   return {
     primary,
@@ -346,11 +337,27 @@ export async function getFamilyContext(memberId: string): Promise<FamilyContext 
       relationship: s.member.family?.role ?? null,
       paidThroughDate: s.paidThroughDate,
       photoUrl: s.member.photoUrl,
+      setupRequired: s.member.setupRequiredAt != null,
     })),
-    form: form
-      ? { id: form.id, slug: form.slug, requiredFields: requiredSignupInputKeys(form.requiredFields, { photoRequired: form.photoRequired }), requiredDocs }
-      : { id: "", slug: "", requiredFields: ["dob", "gender", "photo"], requiredDocs },
+    form,
   };
+}
+
+/** What a new member at this location has to give: taken from the location's signup form (fields, photo, waivers). */
+export async function memberRequirementsFor(locationId: string): Promise<NonNullable<FamilyContext["form"]>> {
+  const prisma = getPrisma();
+  const form = await prisma.signupForm.findFirst({
+    where: { locationId, active: true },
+    orderBy: { createdAt: "asc" },
+    select: { id: true, slug: true, requiredFields: true, photoRequired: true, requiredDocumentIds: true },
+  }).catch(() => null);
+  const requiredDocIds = (form?.requiredDocumentIds as string[] | null) ?? [];
+  const requiredDocs = requiredDocIds.length
+    ? await prisma.document.findMany({ where: { id: { in: requiredDocIds }, active: true }, select: { id: true, name: true, version: true, bodyHtml: true } })
+    : [];
+  return form
+    ? { id: form.id, slug: form.slug, requiredFields: requiredSignupInputKeys(form.requiredFields, { photoRequired: form.photoRequired }), requiredDocs }
+    : { id: "", slug: "", requiredFields: ["dob", "gender", "photo"], requiredDocs };
 }
 
 /** JSON shape shared by the portal and the app. */
@@ -383,13 +390,80 @@ export function prorateForRemainingPeriod(fullCents: number, periodStart: Date |
 }
 
 /**
+ * Bill the account holder for a new family member's share of the period the holder is already in:
+ * a prorated invoice, charged to the holder's card when there is one. Paying it is what starts the
+ * family member's membership (onInvoicePaid); from the next renewal their line rides on the holder's invoice.
+ */
+export async function billFamilyAddonForRestOfPeriod(opts: {
+  holder: Pick<Member, "id" | "organizationId">;
+  primarySub: Pick<MembershipSubscription, "locationId" | "paidThroughDate" | "nextInvoiceDate"> & { location: { taxRateBps: number; cardSurchargeBps: number; timezone: string } };
+  familySubscriptionId: string;
+  familyMemberId: string;
+  /** The family member's full price per period. */
+  priceCents: number;
+  lineLabel: string;
+  actorId?: string | null;
+  now?: Date;
+}) {
+  const prisma = getPrisma();
+  const now = opts.now ?? new Date();
+  const memberId = opts.holder.id;
+  const { primarySub } = opts;
+  // Prorate the rest of the holder's current period.
+  const periodEnd = primarySub.paidThroughDate ?? primarySub.nextInvoiceDate;
+  const periodStart = periodEnd ? new Date(periodEnd.getTime() - 30 * 86_400_000) : null;
+  const proratedCents = prorateForRemainingPeriod(opts.priceCents, periodStart, periodEnd, now);
+  const squareReady = await isSquareConfigured(primarySub.locationId);
+  const defaultCard = squareReady
+    ? await prisma.paymentMethod.findFirst({ where: { memberId, status: { not: "EXPIRED" }, squareCardId: { not: null } }, orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }] })
+    : null;
+
+  const invoice = await createInvoice({
+    organizationId: opts.holder.organizationId,
+    locationId: primarySub.locationId,
+    memberId,
+    subscriptionId: opts.familySubscriptionId,
+    description: `${opts.lineLabel} — rest of current period`,
+    dueDate: now,
+    scheduledFor: now,
+    discountCents: 0,
+    taxRateBps: primarySub.location.taxRateBps,
+    surchargeBps: primarySub.location.cardSurchargeBps,
+    applySurcharge: Boolean(defaultCard) && primarySub.location.cardSurchargeBps > 0,
+    lines: [{ description: `${opts.lineLabel}${periodEnd ? ` — through ${periodEnd.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: primarySub.location.timezone })}` : ""}`, unitCents: proratedCents }],
+  }, opts.actorId ?? memberId);
+
+  let paid = false;
+  let failureReason: string | null = null;
+  if (invoice.totalCents <= 0) {
+    const { onInvoicePaid } = await import("@/services/billing.service");
+    await onInvoicePaid(invoice.id, { paidCents: 0, method: "COMP", receipt: false });
+    paid = true;
+  } else if (defaultCard) {
+    try {
+      await chargeInvoiceWithDefaultCard(invoice.id, opts.actorId ?? memberId);
+      paid = true;
+    } catch (e) {
+      failureReason = e instanceof Error ? e.message : "Card declined";
+    }
+  }
+  const payToken = paid ? null : await ensurePayToken(invoice.id);
+  const payUrl = payToken ? publicPayUrl(payToken) : null;
+
+  if (!paid) {
+    const desired = await computeDesiredAccessState(opts.familyMemberId);
+    void applyAccessState(opts.familyMemberId, desired);
+  }
+  return { invoice, paid, payUrl, failureReason };
+}
+
+/**
  * Add a family member from the portal / app. Creates the member, bills the
  * remainder of the current period to the holder (default card if there is one,
  * otherwise a pay link), and from the next renewal the family line rides on the
  * holder's invoice.
  */
 export async function addFamilyMemberToAccount(memberId: string, raw: unknown, meta: { ip?: string | null; userAgent?: string | null }) {
-  const prisma = getPrisma();
   const ctx = await getFamilyContext(memberId);
   if ("unavailable" in ctx) throw new FamilyAddonError(ctx.unavailable);
   if (ctx.primarySub.status === "PENDING") throw new FamilyAddonError("Finish your own signup payment first, then add family members.");
@@ -421,51 +495,16 @@ export async function addFamilyMemberToAccount(memberId: string, raw: unknown, m
     actorId: memberId,
   });
 
-  // Prorate the rest of the holder's current period.
-  const periodEnd = ctx.primarySub.paidThroughDate ?? ctx.primarySub.nextInvoiceDate;
-  const periodStart = periodEnd ? new Date(periodEnd.getTime() - 30 * 86_400_000) : null;
-  const proratedCents = prorateForRemainingPeriod(created.priceCents, periodStart, periodEnd, now);
-  const squareReady = await isSquareConfigured(ctx.primarySub.locationId);
-  const defaultCard = squareReady
-    ? await prisma.paymentMethod.findFirst({ where: { memberId, status: { not: "EXPIRED" }, squareCardId: { not: null } }, orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }] })
-    : null;
-
-  const invoice = await createInvoice({
-    organizationId: ctx.primary.organizationId,
-    locationId: ctx.primarySub.locationId,
-    memberId,
-    subscriptionId: created.sub.id,
-    description: `${created.lineLabel} — rest of current period`,
-    dueDate: now,
-    scheduledFor: now,
-    discountCents: 0,
-    taxRateBps: ctx.primarySub.location.taxRateBps,
-    surchargeBps: ctx.primarySub.location.cardSurchargeBps,
-    applySurcharge: Boolean(defaultCard) && ctx.primarySub.location.cardSurchargeBps > 0,
-    lines: [{ description: `${created.lineLabel}${periodEnd ? ` — through ${periodEnd.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: ctx.primarySub.location.timezone })}` : ""}`, unitCents: proratedCents }],
-  }, memberId);
-
-  let paid = false;
-  let failureReason: string | null = null;
-  if (invoice.totalCents <= 0) {
-    const { onInvoicePaid } = await import("@/services/billing.service");
-    await onInvoicePaid(invoice.id, { paidCents: 0, method: "COMP", receipt: false });
-    paid = true;
-  } else if (defaultCard) {
-    try {
-      await chargeInvoiceWithDefaultCard(invoice.id, memberId);
-      paid = true;
-    } catch (e) {
-      failureReason = e instanceof Error ? e.message : "Card declined";
-    }
-  }
-  const payToken = paid ? null : await ensurePayToken(invoice.id);
-  const payUrl = payToken ? publicPayUrl(payToken) : null;
-
-  if (!paid) {
-    const desired = await computeDesiredAccessState(created.member.id);
-    void applyAccessState(created.member.id, desired);
-  }
+  const { invoice, paid, payUrl, failureReason } = await billFamilyAddonForRestOfPeriod({
+    holder: ctx.primary,
+    primarySub: ctx.primarySub,
+    familySubscriptionId: created.sub.id,
+    familyMemberId: created.member.id,
+    priceCents: created.priceCents,
+    lineLabel: created.lineLabel,
+    actorId: memberId,
+    now,
+  });
 
   void emitMemberEvent("member.welcome", {
     memberId: created.member.id,

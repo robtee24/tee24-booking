@@ -24,7 +24,7 @@ type PM = { id: string; brand: string | null; last4: string | null; expMonth: nu
 type Credit = { id: string; type: string; amountCents: number; reason: string | null; createdAt: string };
 /** The card a retry charges: the one the member is billed on. Null when they have no card that can be charged. */
 type RetryCard = { id: string; brand: string | null; last4: string | null };
-type Data = { invoices: Invoice[]; creditBalanceCents: number; credits: Credit[]; paymentMethods: PM[]; retryCard?: RetryCard | null; summary: { outstandingCents: number; overdueCents: number; counts: Record<string, number> }; taxRateBps: number };
+type Data = { invoices: Invoice[]; creditBalanceCents: number; credits: Credit[]; paymentMethods: PM[]; retryCard?: RetryCard | null; summary: { outstandingCents: number; overdueCents: number; dueNowCents?: number; counts: Record<string, number> }; taxRateBps: number };
 
 const FILTERS = [
   { value: "ALL", label: "All" },
@@ -315,10 +315,11 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
         <AddCardModal
           memberId={memberId}
           hasOtherCards={data.paymentMethods.length > 0}
-          overdueCents={data.summary.overdueCents}
+          dueNowCents={data.summary.dueNowCents ?? data.summary.overdueCents}
+          overdue={data.summary.overdueCents > 0}
           onClose={() => setModal(null)}
           onAdded={(collecting) => {
-            toast({ tone: "success", title: "Card added", description: collecting ? "The overdue balance is being charged to it now." : undefined });
+            toast({ tone: "success", title: "Card added", description: collecting ? `The ${data.summary.overdueCents > 0 ? "overdue" : "unpaid"} balance is being charged to it now.` : undefined });
             setModal(null);
             load();
             router.refresh();
@@ -372,7 +373,8 @@ function CardAccountNote({ account }: { account: CardAccountInfo }) {
   return <span className="text-apple-xs text-apple-text-tertiary" title="Which Square account holds this card has not been recorded. It is looked up, and recorded, the first time the card is charged.">{account.label}</span>;
 }
 
-function AddCardModal({ memberId, hasOtherCards, overdueCents, onClose, onAdded }: { memberId: string; hasOtherCards: boolean; overdueCents: number; onClose: () => void; onAdded: (collecting: boolean) => void }) {
+/** `dueNowCents`: every open invoice that is already due, overdue or not. `overdue`: some of it is overdue. */
+function AddCardModal({ memberId, hasOtherCards, dueNowCents, overdue, onClose, onAdded }: { memberId: string; hasOtherCards: boolean; dueNowCents: number; overdue: boolean; onClose: () => void; onAdded: (collecting: boolean) => void }) {
   const [square, setSquare] = React.useState<SquarePublicConfig | null>(null);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [makeDefault, setMakeDefault] = React.useState(true);
@@ -387,7 +389,7 @@ function AddCardModal({ memberId, hasOtherCards, overdueCents, onClose, onAdded 
   }, [memberId]);
 
   const willBeDefault = makeDefault || !hasOtherCards;
-  const collecting = willBeDefault && collect && overdueCents > 0;
+  const collecting = willBeDefault && collect && dueNowCents > 0;
 
   return (
     <Modal open onClose={onClose} title="Add a card" description="Enter the member's card. It is stored securely with Square and can be charged for their membership and invoices.">
@@ -416,8 +418,8 @@ function AddCardModal({ memberId, hasOtherCards, overdueCents, onClose, onAdded 
             ) : (
               <p className="text-apple-xs text-apple-text-tertiary">This will be the member&apos;s default card.</p>
             )}
-            {overdueCents > 0 && willBeDefault && (
-              <Checkbox label={<>Charge the overdue balance (<Money cents={overdueCents} />) to this card now</>} hint="Leave unticked to save the card without charging anything." checked={collect} onChange={setCollect} />
+            {dueNowCents > 0 && willBeDefault && (
+              <Checkbox label={<>Charge the {overdue ? "overdue" : "unpaid"} balance (<Money cents={dueNowCents} />) to this card now</>} hint={overdue ? "Leave unticked to save the card without charging anything." : "Leave unticked to save the card without charging anything. Unpaid invoices are charged to the card on file automatically about a day after they are due."} checked={collect} onChange={setCollect} />
             )}
           </div>
         </CardForm>

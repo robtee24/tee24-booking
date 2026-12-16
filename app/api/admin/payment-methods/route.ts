@@ -2,7 +2,8 @@
  * GET    /api/admin/payment-methods?memberId=            → cards on file + the browser-safe Square config for the card form (billing.view)
  * POST   /api/admin/payment-methods { memberId, sourceId, verificationToken?, setDefault?, collectOverdue? }
  *                                                        → vault a tokenized card via Square    (billing.change-payment-method)
- *                                                          `collectOverdue: true` also charges the member's overdue invoices to the new default card.
+ *                                                          `collectOverdue: true` also charges the member's open invoices that are already due
+ *                                                          (overdue or not) to the new default card.
  * PATCH  /api/admin/payment-methods { id, action: "default" }                                  (billing.change-payment-method)
  * DELETE /api/admin/payment-methods?id=                  → disable at Square + remove locally   (billing.change-payment-method)
  */

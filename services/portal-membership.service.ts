@@ -394,7 +394,7 @@ export function upgradeTaxCents(proratedCents: number, taxRateBps: number): numb
  * Check the discounts a team member added to a switch against the plan being moved to.
  * Throws a PortalError that says which discount is the problem and why.
  */
-async function resolveSwitchDiscounts(
+export async function resolveSwitchDiscounts(
   inputs: SwitchDiscountInput[],
   ctx: { memberId: string; target: MembershipPlan; held: Discount[]; legacyPromo: Discount | null; now: Date },
 ): Promise<ResolvedSwitchDiscount[]> {
@@ -778,6 +778,35 @@ export async function applyChange(
 }
 
 /**
+ * Enrol a member in an ongoing discount a team member added, so renewals take it off from here on.
+ * A custom one gets its own entry on the Discounts list (tied to this plan, for this member) so it
+ * can be seen and ended like any other. Returns the discount's id.
+ */
+export async function enrolOngoingDiscount(
+  x: ResolvedSwitchDiscount,
+  opts: { memberId: string; memberName: string; organizationId: string | null; planId: string; actorId: string | null },
+): Promise<string> {
+  let discountId = x.discount?.id ?? null;
+  if (!discountId) {
+    const created = await getPrisma().discount.create({
+      data: {
+        organizationId: opts.organizationId,
+        code: `CUSTOM-${crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()}`,
+        name: `${x.name} · ${opts.memberName}`.slice(0, 120),
+        type: x.terms.type,
+        value: x.terms.value,
+        scope: "FOREVER",
+        maxRedemptions: 1,
+        planRestrictions: { create: [{ planId: opts.planId }] },
+      },
+    });
+    discountId = created.id;
+  }
+  await redeemDiscountForMember(discountId, opts.memberId, opts.actorId);
+  return discountId;
+}
+
+/**
  * Record the discounts a team member added to a switch, once the switch itself has gone through.
  *  - Ongoing: the member is enrolled in the discount, so renewals take it off from here on. A custom
  *    one gets its own entry on the Discounts list (tied to this plan, for this member) so it can be
@@ -800,23 +829,7 @@ async function saveSwitchDiscounts(opts: {
   if (!extras.length) return;
   const prisma = getPrisma();
   for (const x of extras.filter((e) => e.timing === "ongoing")) {
-    let discountId = x.discount?.id ?? null;
-    if (!discountId) {
-      const created = await prisma.discount.create({
-        data: {
-          organizationId: opts.organizationId,
-          code: `CUSTOM-${crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()}`,
-          name: `${x.name} · ${opts.memberName}`.slice(0, 120),
-          type: x.terms.type,
-          value: x.terms.value,
-          scope: "FOREVER",
-          maxRedemptions: 1,
-          planRestrictions: { create: [{ planId: opts.target.id }] },
-        },
-      });
-      discountId = created.id;
-    }
-    await redeemDiscountForMember(discountId, memberId, opts.actorId);
+    await enrolOngoingDiscount(x, { memberId, memberName: opts.memberName, organizationId: opts.organizationId, planId: opts.target.id, actorId: opts.actorId });
   }
   const signup = extras.filter((e) => e.timing === "signup");
   if (opts.invoiceId) {
