@@ -48,7 +48,9 @@ import {
 import { isMigrationFrozen } from "@/lib/migration-freeze";
 import type { Charge, Invoice, Location, Prisma } from "@prisma/client";
 import { memberBaseUrl } from "@/lib/public-url";
-import { isRecurringMembership, oneTimeEndDate } from "@/lib/membership-pricing";
+import { isRecurringMembership, membershipDisplayName, oneTimeEndDate } from "@/lib/membership-pricing";
+import { isSignupInvoice } from "@/lib/signup-invoice";
+import { receiptBlockHtml } from "@/lib/system-templates";
 import { collectedChargeWhere, sandboxLocationIds, settledRefundWhere } from "@/services/revenue.service";
 import { keepAlive } from "@/lib/background";
 import { isGuestPlan } from "@/lib/member-standing";
@@ -331,11 +333,17 @@ export async function onInvoicePaid(
   let renewed = false;
   let planName: string | null = null;
   let activatedPlan: { category: string; productType: string } | null = null;
+  // Paying the invoice from the signup form is what welcomes the new member: one email
+  // (which carries this invoice as the receipt) and one text. So for them the separate
+  // receipt and the "door access is active" email and text are left out below.
+  const signup = isSignupInvoice(inv);
+  let welcomePlanName: string | null = null;
   if (inv.subscriptionId && fullyPaid) {
     const sub = await prisma.membershipSubscription.findUnique({ where: { id: inv.subscriptionId }, include: { plan: { select: { name: true, productType: true, durationDays: true, category: true } } } });
     if (sub) {
       planName = sub.plan.name;
       activatedPlan = sub.plan;
+      welcomePlanName = membershipDisplayName(sub.plan.name, sub.guestCount, sub.plan.productType);
       const { advanceByCadence } = await import("./recurring-billing.service");
       const periodStart = inv.scheduledFor ?? inv.dueDate ?? paidAt;
       const paidThrough = advanceByCadence(periodStart, sub.billingCadence);
@@ -401,7 +409,9 @@ export async function onInvoicePaid(
         if (!f.nextInvoiceDate || f.nextInvoiceDate <= periodStart) fData.nextInvoiceDate = paidThrough;
         await prisma.membershipSubscription.update({ where: { id: f.id }, data: fData });
         if (wasPending) await prisma.member.updateMany({ where: { id: f.memberId, status: "PENDING" }, data: { status: "ACTIVE" } });
-        void keepAlive(computeDesiredAccessState(f.memberId).then((d) => applyAccessState(f.memberId, d)).catch((e) => console.warn("[billing] family access sync failed", f.memberId, e)));
+        // A family member who joined on the signup form gets the welcome too, in place of "door access is active".
+        const welcomed = wasPending && signup;
+        void keepAlive(computeDesiredAccessState(f.memberId).then((d) => applyAccessState(f.memberId, d, { announce: !welcomed })).catch((e) => console.warn("[billing] family access sync failed", f.memberId, e)));
         if (wasPending) {
           await emitMemberEvent("membership.activated", {
             memberId: f.memberId,
@@ -409,6 +419,15 @@ export async function onInvoicePaid(
             organizationId: f.member.organizationId,
             refs: { invoiceId: inv.id, subscriptionId: f.id },
             vars: { planName, firstName: f.member.firstName, amount: "0.00", invoiceNumber: inv.number, method: opts.method },
+          });
+        }
+        if (welcomed) {
+          // No receipt for them: the account holder paid, and the invoice is in the holder's email.
+          void emitMemberEvent("member.welcome", {
+            memberId: f.memberId,
+            locationId: f.member.locationId,
+            organizationId: f.member.organizationId,
+            refs: { subscriptionId: f.id },
           });
         }
       }
@@ -426,8 +445,9 @@ export async function onInvoicePaid(
     }
   }
 
+  const welcomed = activated && signup;
   const desired = await computeDesiredAccessState(inv.memberId);
-  void applyAccessState(inv.memberId, desired);
+  void applyAccessState(inv.memberId, desired, { announce: !welcomed });
 
   void adminNotify({
     organizationId: inv.organizationId,
@@ -473,8 +493,34 @@ export async function onInvoicePaid(
     });
   }
 
-  if (opts.receipt !== false) void keepAlive(sendReceiptEmail(inv.id).catch(() => {}));
+  if (welcomed) {
+    void keepAlive(sendSignupWelcome(inv, { planName: welcomePlanName, receipt: opts.receipt !== false }));
+  } else if (opts.receipt !== false) {
+    void keepAlive(sendReceiptEmail(inv.id).catch(() => {}));
+  }
   return loadInvoiceWithMember(invoiceId);
+}
+
+/**
+ * The one email and one text a new member gets when their signup payment goes
+ * through ("member.welcome"). The email carries the invoice they just paid, so
+ * no separate receipt is sent. Nothing was charged (a free pass, a 100% promo):
+ * the welcome goes out without a receipt, as no receipt was sent for those before.
+ */
+async function sendSignupWelcome(
+  inv: { id: string; memberId: string; locationId: string; organizationId: string | null; subscriptionId: string | null },
+  opts: { planName: string | null; receipt: boolean },
+) {
+  // A receipt that can't be built must not cost the member their welcome.
+  const receipt = opts.receipt ? await signupReceiptBlock(inv.id).catch((e) => { console.warn("[billing] signup receipt block failed", inv.id, e); return ""; }) : "";
+  await emitMemberEvent("member.welcome", {
+    memberId: inv.memberId,
+    locationId: inv.locationId,
+    organizationId: inv.organizationId,
+    refs: { invoiceId: inv.id, subscriptionId: inv.subscriptionId ?? undefined },
+    vars: opts.planName ? { planName: opts.planName } : {},
+    emailBlocks: receipt ? { receipt } : undefined,
+  });
 }
 
 const slugCache = new Map<string, string>();
@@ -1395,9 +1441,33 @@ async function loadInvoiceForEmail(invoiceId: string) {
     include: {
       lineItems: { orderBy: { sortOrder: "asc" } },
       member: { select: { firstName: true, lastName: true, email: true } },
-      location: { select: { name: true, businessName: true, currency: true, addressLine1: true, city: true, state: true, zip: true, email: true, phone: true } },
+      location: { select: { name: true, businessName: true, currency: true, timezone: true, addressLine1: true, city: true, state: true, zip: true, email: true, phone: true } },
       charges: { where: { status: { in: ["SUCCEEDED", "PARTIALLY_REFUNDED", "REFUNDED"] } }, include: { paymentMethod: true }, orderBy: { createdAt: "desc" }, take: 1 },
     },
+  });
+}
+
+/** How an invoice was paid, as printed on a receipt: "VISA •••• 4242", "card" or "cash / other". */
+function paidWithLabel(inv: NonNullable<Awaited<ReturnType<typeof loadInvoiceForEmail>>>): string {
+  const pm = inv.charges[0]?.paymentMethod;
+  return pm ? `${pm.brand} •••• ${pm.last4}` : inv.charges[0]?.squarePaymentId ? "card" : "cash / other";
+}
+
+/** The {receipt} block of the welcome email for a signup invoice that has just been paid. */
+async function signupReceiptBlock(invoiceId: string): Promise<string> {
+  const inv = await loadInvoiceForEmail(invoiceId);
+  if (!inv) return "";
+  return receiptBlockHtml({
+    invoiceNumber: inv.number,
+    // The day at the club, not on the server: an evening signup is still "today" there.
+    paidOn: (inv.paidAt ?? new Date()).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: inv.location.timezone || undefined }),
+    paidWith: paidWithLabel(inv),
+    lines: inv.lineItems.map((l) => ({ description: l.description, quantity: l.quantity, totalCents: l.totalCents })),
+    discountCents: inv.discountCents,
+    taxCents: inv.taxCents,
+    surchargeCents: inv.surchargeCents,
+    totalCents: inv.totalCents,
+    currency: inv.location.currency,
   });
 }
 
@@ -1428,8 +1498,7 @@ export async function sendReceiptEmail(invoiceId: string, opts: { to?: string } 
   const inv = await loadInvoiceForEmail(invoiceId);
   const to = opts.to ?? inv?.member.email;
   if (!inv || !to) return false;
-  const pm = inv.charges[0]?.paymentMethod;
-  const paidWith = pm ? `${pm.brand} •••• ${pm.last4}` : inv.charges[0]?.squarePaymentId ? "card" : "cash / other";
+  const paidWith = paidWithLabel(inv);
   const html = emailShell(
     inv.location,
     `<h1 style="margin:0 0 8px;font-size:20px;">Receipt — Invoice #${inv.number}</h1>

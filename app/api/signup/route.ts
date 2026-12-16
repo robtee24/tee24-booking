@@ -21,6 +21,7 @@ import { previewBooking } from "@/services/booking.service";
 import { BAY_PARTY_LIMIT, MEMBER_DURATIONS, createMemberBooking } from "@/services/mobile-booking.service";
 import { keepAlive } from "@/lib/background";
 import { applyOnFile, findReturningMember } from "@/services/signup-returning.service";
+import { signupInvoiceDescription } from "@/lib/signup-invoice";
 
 const GENDERS = new Set(["MALE", "FEMALE", "OTHER", "UNSPECIFIED"]);
 
@@ -558,7 +559,8 @@ export async function POST(req: NextRequest) {
       locationId: location.id,
       memberId: member.id,
       subscriptionId: sub.id,
-      description: `${displayName}${familyCreated.length ? ` + ${familyCreated.length} family` : ""} — signup`,
+      // This name is what marks the invoice as a signup: paying it sends the welcome email and text.
+      description: signupInvoiceDescription(`${displayName}${familyCreated.length ? ` + ${familyCreated.length} family` : ""}`),
       dueDate: periodStart,
       scheduledFor: periodStart,
       discountCents,
@@ -629,22 +631,9 @@ export async function POST(req: NextRequest) {
       refs: { subscriptionId: sub.id, invoiceId: invoice.id },
       vars: { planName: displayName, amount: (invoice.totalCents / 100).toFixed(2), firstName, signupFormId: form.id },
     });
-    void emitMemberEvent("member.welcome", {
-      memberId: member.id,
-      locationId: location.id,
-      organizationId: location.organizationId,
-      refs: { subscriptionId: sub.id },
-      vars: { planName: displayName, firstName },
-    });
-    for (const fc of familyCreated) {
-      void emitMemberEvent("member.welcome", {
-        memberId: fc.member.id,
-        locationId: location.id,
-        organizationId: location.organizationId,
-        refs: { subscriptionId: fc.sub.id },
-        vars: { planName: `${plan.name} (family)`, firstName: fc.member.firstName },
-      });
-    }
+    // The welcome email and text are not sent here. They go out once, when this invoice is
+    // paid (onInvoicePaid), so they confirm a purchase that went through and the email can
+    // carry the receipt. That also covers a declined card that is retried and family members.
 
     const payToken = await ensurePayToken(invoice.id);
     const payUrl = publicPayUrl(payToken);

@@ -4,7 +4,7 @@ import React from "react";
 import { Button, Card, Drawer, Input, Textarea, useToast } from "@/components/ui";
 import { Mail, MessageSquare, RotateCcw, Send } from "lucide-react";
 import { MergeFieldChips, SegmentCounter, Toggle, useErrorToast, useMarketingApi } from "./shared";
-import { SAMPLE_MEMBER_VARS, SYSTEM_MERGE_FIELDS, SYSTEM_TEMPLATE_GROUPS, renderSystemTemplate, type SystemTemplateGroup } from "@/lib/system-templates";
+import { SAMPLE_EMAIL_BLOCKS, SAMPLE_MEMBER_VARS, SYSTEM_MERGE_FIELDS, SYSTEM_TEMPLATE_GROUPS, renderSystemTemplate, type SystemTemplateGroup } from "@/lib/system-templates";
 
 type Row = { id: string; eventKey: string; channel: "EMAIL" | "SMS"; subject: string | null; body: string; active: boolean; isDefault: boolean };
 type Entry = { def: { eventKey: string; group: SystemTemplateGroup; label: string; description: string }; email: Row; sms: Row };
@@ -113,7 +113,7 @@ function EditDrawer({ entry, row, adminEmail, adminPhone, onClose, onSaved, onTe
   const bodyRef = React.useRef<HTMLTextAreaElement>(null);
   const isEmail = row.channel === "EMAIL";
   // Emails render the way they are sent, so the store buttons and app screenshots show up here too.
-  const preview = renderSystemTemplate(body, SAMPLE_MEMBER_VARS, { html: isEmail });
+  const preview = renderSystemTemplate(body, SAMPLE_MEMBER_VARS, { html: isEmail, blocks: SAMPLE_EMAIL_BLOCKS });
   const previewSubject = renderSystemTemplate(subject, SAMPLE_MEMBER_VARS);
 
   async function save(reset = false) {

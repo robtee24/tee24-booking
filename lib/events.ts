@@ -53,6 +53,11 @@ export type MemberEventPayload = {
   organizationId?: string | null;
   /** Free-form merge variables for templates: amount, planName, invoiceUrl, ... */
   vars?: Record<string, string | number | null | undefined>;
+  /**
+   * Markup built by our own code for this message's email, keyed by merge field
+   * (e.g. the {receipt} of a welcome email). Never anything a person typed.
+   */
+  emailBlocks?: Record<string, string>;
   /** Related entity ids for deep links / idempotency */
   refs?: { invoiceId?: string; subscriptionId?: string; chargeId?: string; assignmentId?: string; visitId?: string; saleId?: string };
   /** Who caused it (admin id) when applicable */

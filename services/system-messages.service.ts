@@ -16,8 +16,10 @@ import { timeOfDayPhrase } from "@/lib/billing-clock";
 import { appBaseUrl, deliverEmail, deliverMemberMessage, deliverSms, memberHasPush, type DeliverResult } from "@/lib/notify";
 import {
   NON_MEMBER_FACING_EVENTS,
+  SAMPLE_EMAIL_BLOCKS,
   SAMPLE_MEMBER_VARS,
   SYSTEM_TEMPLATES,
+  WELCOME_WITHOUT_PLAN,
   renderSystemTemplate,
   systemTemplateFor,
   type SystemTemplateDef,
@@ -138,6 +140,7 @@ export function buildMemberVars(member: MemberForVars, extra?: Record<string, un
     location_name: member.location?.name ?? "",
     portal_url: `${base}/portal`,
     booking_url: bookingUrl(member.location?.slug),
+    app_url: `${base}/app`,
     referral_code: member.referralCode ?? "",
     amount: "",
     due_date: "",
@@ -203,7 +206,7 @@ export async function sendSystemMessage(
   kind: MemberEventKind,
   memberId: string,
   vars: Record<string, unknown> = {},
-  opts?: { actorAdminId?: string | null },
+  opts?: { actorAdminId?: string | null; /** See MemberEventPayload.emailBlocks. */ emailBlocks?: Record<string, string> },
 ): Promise<SendSystemMessageResult> {
   const result: SendSystemMessageResult = {};
   if (NON_MEMBER_FACING_EVENTS.includes(kind)) return result;
@@ -220,12 +223,14 @@ export async function sendSystemMessage(
     findRow(organizationId, kind, "SMS"),
   ]);
   const merged = buildMemberVars(member, vars);
+  // "{plan_name} is confirmed" needs something to name when the member has no plan yet.
+  if (kind === "member.welcome" && !merged.plan_name?.trim()) merged.plan_name = WELCOME_WITHOUT_PLAN;
 
   // Email — use seeded row if present, else catalog default (respecting defaultOn)
   const emailActive = emailTpl ? emailTpl.active : def.email.defaultOn;
   if (emailActive && member.email) {
     const subject = renderSystemTemplate(emailTpl?.subject ?? def.email.subject, merged);
-    const html = renderSystemTemplate(emailTpl?.body ?? def.email.body, merged, { html: true });
+    const html = renderSystemTemplate(emailTpl?.body ?? def.email.body, merged, { html: true, blocks: opts?.emailBlocks });
     result.email = await logAndDeliver({
       channel: "EMAIL",
       memberId,
@@ -346,13 +351,13 @@ export async function sendSystemTestToAdmin(opts: {
   }
   if (!body) return { ok: false, error: "Nothing to send" };
 
-  const vars = { ...SAMPLE_MEMBER_VARS, portal_url: `${appBaseUrl()}/portal` };
+  const vars = { ...SAMPLE_MEMBER_VARS, portal_url: `${appBaseUrl()}/portal`, app_url: `${appBaseUrl()}/app` };
   if (opts.channel === "EMAIL") {
     if (!opts.adminEmail) return { ok: false, error: "Your admin profile has no email address" };
     const res = await deliverEmail({
       to: opts.adminEmail,
       subject: `[TEST] ${renderSystemTemplate(subject ?? "", vars)}`,
-      html: renderSystemTemplate(body, vars, { html: true }),
+      html: renderSystemTemplate(body, vars, { html: true, blocks: SAMPLE_EMAIL_BLOCKS }),
       category: "SYSTEM",
       organizationId: opts.organizationId,
       force: true,

@@ -75,12 +75,16 @@ export type DesiredState = {
  *
  * Safe to call without awaiting (`void applyAccessState(...)`): the sync is
  * kept alive until it has finished even after the response is sent.
+ *
+ * `announce: false` leaves out the member's "door access is active / turned off"
+ * email and text. A signup payment uses it: the welcome message it sends already
+ * tells the new member the app is their door key.
  */
-export function applyAccessState(memberId: string, desiredInput: DesiredState): Promise<{ enabled: boolean; reason: string }> {
-  return keepAlive(applyAccessStateNow(memberId, desiredInput));
+export function applyAccessState(memberId: string, desiredInput: DesiredState, opts?: { announce?: boolean }): Promise<{ enabled: boolean; reason: string }> {
+  return keepAlive(applyAccessStateNow(memberId, desiredInput, opts));
 }
 
-async function applyAccessStateNow(memberId: string, desiredInput: DesiredState): Promise<{ enabled: boolean; reason: string }> {
+async function applyAccessStateNow(memberId: string, desiredInput: DesiredState, opts?: { announce?: boolean }): Promise<{ enabled: boolean; reason: string }> {
   let desired = desiredInput;
   const prisma = getPrisma();
 
@@ -215,7 +219,7 @@ async function applyAccessStateNow(memberId: string, desiredInput: DesiredState)
   const result = await persistMirror(member.id, desired.enabled, desired.reason);
 
   // Member-facing message only when access actually flipped (not on nightly re-asserts).
-  if (wasEnabled !== desired.enabled) {
+  if (wasEnabled !== desired.enabled && opts?.announce !== false) {
     const { emitMemberEvent } = await import("@/lib/events");
     void emitMemberEvent(desired.enabled ? "access.enabled" : "access.disabled", {
       memberId: member.id,

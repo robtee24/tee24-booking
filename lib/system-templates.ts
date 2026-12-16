@@ -35,6 +35,8 @@ export const SYSTEM_MERGE_FIELDS: { key: string; label: string }[] = [
   { key: "booking_url", label: "Book-a-bay link for the member's club" },
   { key: "app_download", label: "App Store and Google Play buttons (email only)" },
   { key: "app_tour", label: "Screenshots of the Tee24 app with captions (email only)" },
+  { key: "app_url", label: "Link that opens the Tee24 app's store page for the phone it is tapped on (for texts)" },
+  { key: "receipt", label: "Receipt for the signup payment: what was bought and the total (welcome email only)" },
   { key: "location_name", label: "Location name" },
   { key: "sign_url", label: "Document signing link" },
   { key: "document_name", label: "Document name" },
@@ -57,6 +59,11 @@ const portal = "{portal_url}";
 /** Where members download the Tee24 app (the app is their door key). */
 export const TEE24_APP_STORE_URL = "https://apps.apple.com/us/app/tee24/id6828536967";
 export const TEE24_GOOGLE_PLAY_URL = "https://play.google.com/store/apps/details?id=golf.tee24.members";
+
+/** The store page for whoever is asking: Google Play on an Android phone, otherwise the App Store. */
+export function appStoreUrlFor(userAgent: string | null | undefined): string {
+  return /android/i.test(userAgent ?? "") ? TEE24_GOOGLE_PLAY_URL : TEE24_APP_STORE_URL;
+}
 
 const appDownloadLinks = `iPhone: <a href="${TEE24_APP_STORE_URL}"><strong>Download on the App Store</strong></a><br>Android: <a href="${TEE24_GOOGLE_PLAY_URL}"><strong>Get it on Google Play</strong></a>`;
 
@@ -102,22 +109,81 @@ export const EMAIL_BLOCKS: Record<string, string> = {
 
 const heading = (text: string) => `<div style="font-size:17px;font-weight:700;margin:26px 0 6px;">${text}</div>`;
 
+/**
+ * Email blocks that differ from one message to the next, so the sender builds
+ * them and hands them to renderSystemTemplate. Like EMAIL_BLOCKS they are our
+ * own markup and email only; a message without one gets nothing in its place.
+ */
+export const PER_MESSAGE_EMAIL_BLOCKS: readonly string[] = ["receipt"];
+
+export type ReceiptBlockInput = {
+  invoiceNumber: number | string;
+  /** e.g. "Dec 15, 2026", already in the club's timezone. */
+  paidOn?: string | null;
+  /** e.g. "VISA •••• 4242". */
+  paidWith?: string | null;
+  lines: { description: string; quantity?: number; totalCents: number }[];
+  discountCents?: number;
+  taxCents?: number;
+  surchargeCents?: number;
+  totalCents: number;
+  currency?: string;
+};
+
+const receiptMoney = (cents: number, currency = "USD") => new Intl.NumberFormat("en-US", { style: "currency", currency }).format(cents / 100);
+const receiptRow = (label: string, amount: string, style = "color:#334155;") =>
+  `<tr><td style="padding:6px 0;${style}">${label}</td><td align="right" style="padding:6px 0;text-align:right;${style}">${amount}</td></tr>`;
+
+/**
+ * The {receipt} block of the welcome email: the invoice a new member just paid,
+ * so one email both confirms the membership and is their receipt. Built per
+ * message from the invoice (services/billing.service.ts); everything a person
+ * typed is escaped here.
+ */
+export function receiptBlockHtml(r: ReceiptBlockInput): string {
+  const cur = r.currency ?? "USD";
+  const paid = [`Invoice #${escapeHtml(String(r.invoiceNumber))}`, [r.paidOn ? `Paid ${escapeHtml(r.paidOn)}` : "Paid", r.paidWith ? `with ${escapeHtml(r.paidWith)}` : ""].filter(Boolean).join(" ")].join(" · ");
+  const rows = [
+    ...r.lines.map((l) => receiptRow(`${escapeHtml(l.description)}${(l.quantity ?? 1) > 1 ? ` × ${l.quantity}` : ""}`, receiptMoney(l.totalCents, cur))),
+    (r.discountCents ?? 0) > 0 ? receiptRow("Discount", `−${receiptMoney(r.discountCents!, cur)}`, "color:#16a34a;") : "",
+    (r.taxCents ?? 0) > 0 ? receiptRow("Tax", receiptMoney(r.taxCents!, cur), "color:#64748b;") : "",
+    (r.surchargeCents ?? 0) > 0 ? receiptRow("Card surcharge", receiptMoney(r.surchargeCents!, cur), "color:#64748b;") : "",
+  ].join("");
+  return (
+    heading("Your receipt") +
+    `<div style="font-size:13px;color:#475569;margin-bottom:6px;">${paid}</div>` +
+    `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-size:14px;">${rows}` +
+    `<tr><td style="padding:10px 0;border-top:1px solid #e2e8f0;font-weight:600;">Total paid</td><td align="right" style="padding:10px 0;border-top:1px solid #e2e8f0;text-align:right;font-weight:600;">${receiptMoney(r.totalCents, cur)}</td></tr>` +
+    `</table>`
+  );
+}
+
 // What both "you're in" emails share: the app with its screenshots, where to book, where to sign in.
 const appTour = `${heading("What you can do in the app")}<div style="margin-top:14px;">{app_tour}</div>`;
 const bookAndAccount =
   `${heading("Book a bay")}Reserve a simulator in the app, or book online any time.<br><br>${pill("{booking_url}", "Book a bay", "#16a34a")}` +
   `${heading("Your account")}Sign in at <a href="${portal}">${portal}</a> with your mobile number to manage your membership, update your card on file and find your signed waiver.`;
 
-// Signup emails send new members to the app first. Exported because templates are
-// copied into the database the first time they are used, and the copy is what gets
-// sent: the migration 20261211130000_welcome_email_app_tour rewrites those copies
-// with exactly this wording (lib/signup-email-templates.test.ts keeps them in step).
+// A new member gets one email and one text when their signup payment goes through:
+// this welcome, which confirms what they bought, carries the receipt and sends them
+// to the app. Exported because templates are copied into the database the first time
+// they are used, and the copy is what gets sent: the migration
+// 20261216040000_signup_one_email_one_text rewrites those copies with exactly this
+// wording (lib/signup-email-templates.test.ts keeps them in step).
+export const MEMBER_WELCOME_EMAIL_SUBJECT = "Welcome to {location_name}! {plan_name} is confirmed";
 export const MEMBER_WELCOME_EMAIL_BODY =
-  `Hi {first_name},<br><br>Welcome to {location_name}! <strong>{plan_name}</strong> is all set and your account is ready. Here is everything you need to get started.` +
+  `Hi {first_name},<br><br>Welcome to {location_name}! <strong>{plan_name}</strong> is confirmed and you're all set. Here is everything you need to get started.` +
+  `{receipt}` +
   `${heading("Next step: download the Tee24 app")}It is your door key. Sign in with your mobile number (we text you a code, so there is no password) and unlock the door from your phone, 24/7.<br><br>{app_download}` +
   appTour +
   bookAndAccount +
   `<br><br>Your referral code is <strong>{referral_code}</strong> — share it with friends.<br><br>See you on the sim!`;
+// Plain characters only, so it stays a short standard text: {app_url} is one link
+// that opens the right store on an iPhone or an Android phone (app/app/route.ts).
+export const MEMBER_WELCOME_SMS_BODY = `Welcome to {location_name}, {first_name}! {plan_name} is confirmed. Download the Tee24 app, it's your door key: {app_url}`;
+// Staff can also send the welcome to someone who has no plan yet (a record made in
+// Admin before a membership is added). It names this instead, so it still reads as a sentence.
+export const WELCOME_WITHOUT_PLAN = "Your account";
 export const ACCESS_ENABLED_EMAIL_BODY =
   `Hi {first_name},<br><br>Your 24/7 door access at {location_name} is active ({reason}). <strong>The Tee24 app is your door key.</strong> Open the app when you're at the door and tap Unlock.` +
   `${heading("Get the Tee24 app")}Don't have the app yet? Download it and sign in with your mobile number. We text you a code, so there is no password.<br><br>{app_download}` +
@@ -132,13 +198,13 @@ export const SYSTEM_TEMPLATES: SystemTemplateDef[] = [
     eventKey: "member.welcome",
     group: "Members",
     label: "Welcome / account access",
-    description: "The getting-started email after signup: account ready, download the Tee24 app (store buttons and screenshots of the app), the booking link, their account link and referral code.",
+    description: "The one email and one text a new member gets when their signup payment goes through. The email confirms what they bought, carries the receipt and gets them started: download the Tee24 app (store buttons and screenshots of the app), the booking link, their account link and referral code. The text confirms it and links to the app.",
     email: {
       defaultOn: true,
-      subject: "Welcome to {location_name}, {first_name}!",
+      subject: MEMBER_WELCOME_EMAIL_SUBJECT,
       body: MEMBER_WELCOME_EMAIL_BODY,
     },
-    sms: { defaultOn: true, body: `Welcome to {location_name}, {first_name}! The Tee24 app is your door key — sign in with this number. Manage your account: ${portal}` },
+    sms: { defaultOn: true, body: MEMBER_WELCOME_SMS_BODY },
   },
   {
     eventKey: "member.signup",
@@ -380,7 +446,7 @@ export const SYSTEM_TEMPLATES: SystemTemplateDef[] = [
     eventKey: "access.enabled",
     group: "Attendance",
     label: "Door access turned on",
-    description: "Sent when 24/7 door access is granted or restored (every new member gets it once their first payment goes through). The app is their door key: store buttons, screenshots of the app, the booking link and their account link.",
+    description: "Sent when 24/7 door access is turned on or restored, for example after an overdue payment is made or a freeze ends. Not sent at signup: the welcome email and text already cover it. The app is their door key: store buttons, screenshots of the app, the booking link and their account link.",
     email: { defaultOn: true, subject: "Your door access is active", body: ACCESS_ENABLED_EMAIL_BODY },
     sms: { defaultOn: true, body: `Your door access at {location_name} is active. The Tee24 app is your door key: open it at the door and tap Unlock.` },
   },
@@ -427,12 +493,16 @@ export function escapeHtml(s: string): string {
  *                   fields such as names are untrusted; without this a name like
  *                   `<img src=x onerror=…>` would be injected into every email
  *                   that mentions it. Leave off for SMS / plain text.
+ * @param opts.blocks  Markup built by our code for this one message, e.g. the
+ *                   {receipt} of a welcome email (see PER_MESSAGE_EMAIL_BLOCKS).
+ *                   Email only, and empty when the message has none.
  */
-export function renderSystemTemplate(tpl: string | null | undefined, vars: Record<string, unknown>, opts?: { html?: boolean }): string {
+export function renderSystemTemplate(tpl: string | null | undefined, vars: Record<string, unknown>, opts?: { html?: boolean; blocks?: Record<string, string> }): string {
   if (!tpl) return "";
   const lookup = (key: string): string => {
     // Our own markup, not member data, so it goes in as written.
     if (opts?.html && Object.hasOwn(EMAIL_BLOCKS, key)) return EMAIL_BLOCKS[key];
+    if (PER_MESSAGE_EMAIL_BLOCKS.includes(key)) return opts?.html && opts.blocks && Object.hasOwn(opts.blocks, key) ? opts.blocks[key] : "";
     const snake = key.replace(/([A-Z])/g, (m) => `_${m.toLowerCase()}`);
     const camel = key.replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase());
     const v = vars[key] ?? vars[snake] ?? vars[camel];
@@ -471,4 +541,17 @@ export const SAMPLE_MEMBER_VARS: Record<string, string> = {
   visits_limit: "3",
   period_label: "Oct 17 – Nov 16",
   next_visit_date: "Nov 17",
+  app_url: "https://tee24.golf/app",
+};
+
+/** A sample {receipt} for live previews + "send test to me". */
+export const SAMPLE_EMAIL_BLOCKS: Record<string, string> = {
+  receipt: receiptBlockHtml({
+    invoiceNumber: 1001,
+    paidOn: "Nov 1, 2026",
+    paidWith: "VISA •••• 4242",
+    lines: [{ description: "Unlimited Monthly — first month", totalCents: 14900 }],
+    taxCents: 894,
+    totalCents: 15794,
+  }),
 };

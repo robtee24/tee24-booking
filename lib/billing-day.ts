@@ -5,6 +5,7 @@
  */
 import { fromZonedTime } from "date-fns-tz";
 import { addDaysYmd, ymdInTz } from "@/lib/booking-time";
+import { isSignupInvoice } from "@/lib/signup-invoice";
 
 export const DEFAULT_DAY_TZ = "America/New_York";
 
@@ -106,7 +107,7 @@ export function categorizePayment(p: {
   if (p.isGuestBooking || (/guest/i.test(t) && !MEMBERSHIP_WORDS.test(t) && !/party/i.test(t))) return "Additional guests";
   if (/lesson/i.test(t)) return "Lessons";
   if (/league/i.test(t)) return "League";
-  if (p.productType === "RECURRING" || MEMBERSHIP_WORDS.test(t)) return p.startedThatDay || /— signup$/i.test(t) ? "New memberships" : "Renewals";
+  if (p.productType === "RECURRING" || MEMBERSHIP_WORDS.test(t)) return p.startedThatDay || isSignupInvoice({ description: t }) ? "New memberships" : "Renewals";
   return "Other";
 }
 
