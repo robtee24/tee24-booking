@@ -255,6 +255,20 @@ export async function listGuestViolations(locationId: string | string[], take = 
   }));
 }
 
+/**
+ * Mark every alert still waiting in these locations as reviewed, in one go
+ * (the "Mark all reviewed" button). Alerts already reviewed, and their notes,
+ * are left as they are. Returns how many were marked.
+ */
+export async function reviewAllGuestViolations(locationIds: string[], adminId: string): Promise<number> {
+  if (!locationIds.length) return 0;
+  const res = await getPrisma().guestViolation.updateMany({
+    where: { locationId: { in: locationIds }, reviewedAt: null },
+    data: { reviewedById: adminId, reviewedAt: new Date() },
+  });
+  return res.count;
+}
+
 /** Alerts nobody has reviewed yet. Shown next to Unauthorized Players in the menu. */
 export async function countUnreviewedGuestViolations(locationIds: string[]): Promise<number> {
   if (!locationIds.length) return 0;

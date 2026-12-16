@@ -107,6 +107,8 @@ export function GuestAlertsClient({
   const [open, setOpen] = useState<string | null>(focusId);
   const [busy, setBusy] = useState<string | null>(null);
   const [notes, setNotes] = useState<Record<string, string>>({});
+  // "Mark all reviewed" asks once before it does it.
+  const [confirmAll, setConfirmAll] = useState(false);
   const pending = useMemo(() => items.filter((i) => !i.reviewedAt).length, [items]);
   // Start on what still needs someone, unless the link that brought us here points at a reviewed alert.
   const [view, setView] = useState<"pending" | "all">(() => {
@@ -153,6 +155,24 @@ export function GuestAlertsClient({
     }
   }
 
+  async function reviewAll() {
+    setBusy("review-all");
+    try {
+      const r = await fetch("/api/admin/bay-alerts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "review-all", locationSlug }) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error ?? "Failed");
+      const n = Number(j.reviewed ?? 0);
+      toast({ tone: "success", title: `${n} alert${n === 1 ? "" : "s"} marked reviewed` });
+      setConfirmAll(false);
+      router.refresh();
+      await refresh();
+    } catch (e) {
+      toast({ tone: "error", title: (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const shown = view === "pending" ? items.filter((i) => !i.reviewedAt || i.id === open) : items;
 
   return (
@@ -161,7 +181,23 @@ export function GuestAlertsClient({
         title={`${items.length} alert${items.length === 1 ? "" : "s"}`}
         subtitle={pending ? `${pending} awaiting review.` : "Everything has been reviewed."}
         action={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {pending > 0 &&
+              (confirmAll ? (
+                <>
+                  <span className="text-apple-xs text-apple-text-secondary">Mark every alert waiting as reviewed?</span>
+                  <Button size="sm" onClick={() => void reviewAll()} loading={busy === "review-all"}>
+                    Yes, mark all
+                  </Button>
+                  <Button variant="secondary" size="sm" onClick={() => setConfirmAll(false)} disabled={busy === "review-all"}>
+                    Cancel
+                  </Button>
+                </>
+              ) : (
+                <Button variant="secondary" size="sm" iconLeft={<Check className="h-4 w-4" />} onClick={() => setConfirmAll(true)}>
+                  Mark all reviewed
+                </Button>
+              ))}
             <div className="inline-flex rounded-apple-sm border border-apple-border p-0.5" role="group" aria-label="Which alerts to show">
               {(["pending", "all"] as const).map((v) => (
                 <button
