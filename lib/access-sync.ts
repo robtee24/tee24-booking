@@ -136,6 +136,10 @@ async function applyAccessStateNow(memberId: string, desiredInput: DesiredState,
   if (desired.enabled && !wasEnabled && (member.kisiAccessReason ?? "").startsWith(humanizeReason("visit_quota"))) {
     desired = { ...desired, reason: "quota_reset" };
   }
+  // Likewise a door that was only waiting on a signature opens because it was signed.
+  if (desired.enabled && !wasEnabled && (member.kisiAccessReason ?? "").startsWith(humanizeReason("doc_unsigned"))) {
+    desired = { ...desired, reason: "doc_signed" };
+  }
 
   // 1. Ensure Kisi user exists (lazy create on first activation / re-activation).
   //    A member who lost access was deleted from Kisi outright, so re-enabling

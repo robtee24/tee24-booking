@@ -121,6 +121,28 @@ export async function POST(req: NextRequest) {
       await setCustomFieldValues(member.id, body.customFields, guard.admin.id).catch((e) => warnings.push(`Custom fields: ${e.message}`));
     }
 
+    // Required documents, before the plan. The door stays shut until they are signed,
+    // and a plan that is active straight away (a comp) checks the door as it is added.
+    // Assigned afterwards, the waiver was not there to be found yet: the door opened,
+    // then closed again at the next check, and the member was told about both.
+    const requiredDocs = await getPrisma().document.findMany({
+      where: { active: true, requiredAtSignup: true, OR: [{ organizationId: location.organizationId }, { organizationId: null }] },
+      select: { id: true, name: true },
+    });
+    const sendSigning = body.sendSigningLink !== false;
+    const assigned: string[] = [];
+    if (body.assignRequiredDocuments !== false) {
+      for (const d of requiredDocs) {
+        try {
+          // "Send signing link now": one email and one text asking them to sign (assignDocument sends them).
+          await assignDocument({ documentId: d.id, memberId: member.id, notify: { email: sendSigning, sms: sendSigning }, actorId: guard.admin.id });
+          assigned.push(d.name);
+        } catch (e) {
+          warnings.push(`Document "${d.name}" not assigned: ${e instanceof Error ? e.message : "error"}`);
+        }
+      }
+    }
+
     // Plan at creation
     let subscription: { id: string; priceCents: number; planName: string } | null = null;
     if (planId) {
@@ -152,25 +174,6 @@ export async function POST(req: NextRequest) {
     // Discount code — billing module owns application; keep a note for now.
     if (body.discountCode) {
       await addMemberNote(member.id, `Discount code requested at signup: ${String(body.discountCode).trim()}`, { authorId: guard.admin.id }).catch(() => undefined);
-    }
-
-    // Required documents
-    const requiredDocs = await getPrisma().document.findMany({
-      where: { active: true, requiredAtSignup: true, OR: [{ organizationId: location.organizationId }, { organizationId: null }] },
-      select: { id: true, name: true },
-    });
-    const sendSigning = body.sendSigningLink !== false;
-    const assigned: string[] = [];
-    if (body.assignRequiredDocuments !== false) {
-      for (const d of requiredDocs) {
-        try {
-          // "Send signing link now": one email and one text asking them to sign (assignDocument sends them).
-          await assignDocument({ documentId: d.id, memberId: member.id, notify: { email: sendSigning, sms: sendSigning }, actorId: guard.admin.id });
-          assigned.push(d.name);
-        } catch (e) {
-          warnings.push(`Document "${d.name}" not assigned: ${e instanceof Error ? e.message : "error"}`);
-        }
-      }
     }
 
     void emitMemberEvent("member.created", {

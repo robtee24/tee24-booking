@@ -121,4 +121,19 @@ describe("the reason a member is given", () => {
     // The message read: "Your door access is now off (Signup completed)".
     expect(humanizeReason("doc_unsigned")).toBe("Waiting for a required document to be signed");
   });
+
+  it("a new member waiting on their waiver hears nothing until it is signed, then once", async () => {
+    const waiting: DesiredState = { enabled: false, reason: "doc_unsigned", desiredGroupIds: [] };
+    db.member.kisiAccessReason = null;
+    await applyAccessState("m1", waiting); // staff add them with a plan; the waiver has gone out
+    await applyAccessState("m1", waiting); // any later check while it is still unsigned
+    await tick();
+    expect(announced).toEqual([]);
+    expect(db.member.kisiAccessReason).toBe("Waiting for a required document to be signed"); // what staff see on the profile
+
+    await applyAccessState("m1", on); // they sign
+    await tick();
+    expect(announced).toEqual([{ kind: "access.enabled", reason: "Required document signed" }]);
+    expect(db.member.kisiAccessEnabled).toBe(true);
+  });
 });
