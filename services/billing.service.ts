@@ -57,6 +57,8 @@ import { isGuestPlan } from "@/lib/member-standing";
 import { refundCentsOffInvoice } from "@/lib/refund-accounting";
 import { ABANDONED_ATTEMPT_MS, openChargeAttempt, type AttemptHooks } from "@/services/charge-attempt.service";
 import { settleAfterGuestPassStarted } from "@/services/member-standing.service";
+import { takenByGymDesk } from "@/lib/gymdesk-payment-match";
+import { linkGymDeskCharge } from "@/services/gymdesk-payment-link.service";
 
 // ---------------------------------------------------------------------------
 // Money helpers
@@ -1111,6 +1113,14 @@ export async function refundCharge(input: RefundInput) {
     ? (await prisma.charge.findMany({ where: { invoiceId: charge.invoiceId, status: { in: ["SUCCEEDED", "PARTIALLY_REFUNDED"] } }, select: { amountCents: true, refunds: { select: { amountCents: true, status: true } } } }))
         .reduce((s, c) => s + c.amountCents - c.refunds.filter((r) => r.status !== "FAILED" && r.status !== "REJECTED").reduce((x, r) => x + r.amountCents, 0), 0)
     : 0;
+
+  // A payment GymDesk took is a payment in the club's Square account. Find it there
+  // first, so the money goes back to the card instead of the refund being a record only.
+  if (!input.asCredit && takenByGymDesk(charge)) {
+    const link = await linkGymDeskCharge(charge, input.amountCents, input.actorId);
+    charge.squarePaymentId = link.squarePaymentId;
+    charge.squareMerchantId = link.squareMerchantId;
+  }
 
   let squareRefundId: string | null = null;
   let status = "COMPLETED";

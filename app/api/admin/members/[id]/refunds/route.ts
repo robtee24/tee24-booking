@@ -3,6 +3,7 @@ import { getPrisma } from "@/lib/db";
 import { assertCan } from "@/lib/permissions";
 import { emitMemberEvent } from "@/lib/events";
 import { refundCharge, addCredit } from "@/services/billing.service";
+import { takenByGymDesk } from "@/lib/gymdesk-payment-match";
 import { apiError, readJson, requireMemberApi, toCents } from "../../_shared";
 
 export const dynamic = "force-dynamic";
@@ -26,7 +27,8 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
     const reason = body.reason ? String(body.reason) : undefined;
 
     let refund: unknown = null;
-    if (body.asCredit || !charge.squarePaymentId) {
+    // Card payments go back to the card: the app's own, and those GymDesk took (found in Square by refundCharge).
+    if (body.asCredit || (!charge.squarePaymentId && !takenByGymDesk(charge))) {
       if (!body.asCredit) return NextResponse.json({ error: "This charge was not taken by card. Refund it as account credit instead." }, { status: 400 });
       refund = await addCredit({ memberId: id, amountCents, type: "REFUND_AS_CREDIT", reason: reason ?? `Refund of charge ${charge.id}`, actorId: g.admin.id });
       void emitMemberEvent("payment.refunded", {

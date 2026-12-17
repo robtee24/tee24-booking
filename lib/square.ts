@@ -648,6 +648,39 @@ export async function squareFindPaymentsByReference(creds: SquareCreds, input: {
   return out;
 }
 
+/**
+ * Completed-or-not payments of one exact amount taken at one Square location in a
+ * time window, with who paid and how much has been refunded. Used to find the
+ * Square payment behind a payment GymDesk took (lib/gymdesk-payment-match).
+ * Square lists one location per call; with no `locationId` that is the account's main one.
+ */
+export async function squareListPaymentsOfAmount(
+  creds: SquareCreds,
+  input: { from: Date; to: Date; amountCents: number; locationId?: string | null },
+): Promise<Array<{ id: string; status: string; amountCents: number; refundedCents: number; createdAt: string; customerId: string | null; locationId: string | null }>> {
+  const out: Array<{ id: string; status: string; amountCents: number; refundedCents: number; createdAt: string; customerId: string | null; locationId: string | null }> = [];
+  let cursor: string | undefined;
+  do {
+    const qs = new URLSearchParams({ begin_time: input.from.toISOString(), end_time: input.to.toISOString(), total: String(input.amountCents), limit: "100" });
+    if (input.locationId) qs.set("location_id", input.locationId);
+    if (cursor) qs.set("cursor", cursor);
+    const data = await squareFetch(creds, `/v2/payments?${qs.toString()}`);
+    for (const p of data.payments ?? []) {
+      out.push({
+        id: p.id,
+        status: String(p.status ?? ""),
+        amountCents: Number(p.amount_money?.amount ?? 0),
+        refundedCents: Number(p.refunded_money?.amount ?? 0),
+        createdAt: String(p.created_at ?? ""),
+        customerId: p.customer_id ?? null,
+        locationId: p.location_id ?? null,
+      });
+    }
+    cursor = data.cursor || undefined;
+  } while (cursor);
+  return out;
+}
+
 export async function squareGetPayment(creds: SquareCreds, paymentId: string): Promise<SquarePaymentResult & { amountCents: number }> {
   const data = await squareFetch(creds, `/v2/payments/${encodeURIComponent(paymentId)}`);
   const p = data.payment;

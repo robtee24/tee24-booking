@@ -243,7 +243,7 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
                                 <div className="flex items-center gap-2">
                                   <StatusBadge status={c.status} size="sm" />
                                   <span className="text-apple-text-secondary">{fmtDateTime(c.createdAt)}</span>
-                                  <span className="text-apple-xs text-apple-text-tertiary">{c.squarePaymentId ? "card" : "manual"}</span>
+                                  <span className="text-apple-xs text-apple-text-tertiary">{c.squarePaymentId ? "card" : c.idempotencyKey?.startsWith("gymdesk-pay:") ? "card, taken by GymDesk" : "manual"}</span>
                                   {c.failureReason && <span className="text-apple-xs text-apple-red">{c.failureReason}</span>}
                                 </div>
                                 <div className="flex items-center gap-2">
@@ -571,13 +571,14 @@ function RefundModal({ charge, busy, onClose, onSubmit }: { charge: Charge; busy
   const max = charge.amountCents - refunded;
   const [amount, setAmount] = React.useState((max / 100).toFixed(2));
   const [reason, setReason] = React.useState("");
-  const [asCredit, setAsCredit] = React.useState(!charge.squarePaymentId);
-  const cents = Math.round(Number(amount || 0) * 100);
+  // GymDesk took its payments through the club's Square account, so they go back to the card too.
   const fromGymDesk = !charge.squarePaymentId && Boolean(charge.idempotencyKey?.startsWith("gymdesk-pay:"));
+  const [asCredit, setAsCredit] = React.useState(!charge.squarePaymentId && !fromGymDesk);
+  const cents = Math.round(Number(amount || 0) * 100);
   const description = charge.squarePaymentId
     ? "Refunds go back to the original card unless issued as credit."
     : fromGymDesk
-      ? "This payment was taken in GymDesk, so it can't be sent back to the card from here. Issue account credit here, or refund the card in GymDesk."
+      ? "This payment was taken by GymDesk. It is looked up in Square and refunded to the card it was paid with, unless issued as credit."
       : "This was a manual payment — it can only be refunded as account credit.";
   return (
     <Modal open onClose={onClose} title="Refund" description={description} footer={<Footer onClose={onClose} busy={busy} label={asCredit ? "Issue credit" : "Refund to card"} disabled={cents <= 0 || cents > max} onSubmit={() => onSubmit({ amount, reason: reason || undefined, asCredit })} />}>
