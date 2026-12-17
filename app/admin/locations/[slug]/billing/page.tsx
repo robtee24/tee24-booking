@@ -10,6 +10,8 @@ import { toInvoiceTableRow } from "@/components/admin/billing/invoice-row";
 import { SquareConnectCallout } from "@/components/admin/billing/SquareConnectCallout";
 import { squareStatusPayload } from "@/app/api/admin/billing/_shared";
 import { formatRenewalDay, listUpcomingRenewals } from "@/services/upcoming-renewals.service";
+import { getClubMonthRevenue } from "@/services/revenue.service";
+import { resolveMonth } from "@/lib/billing-month";
 
 export const dynamic = "force-dynamic";
 
@@ -29,10 +31,13 @@ export default async function BillingOverviewPage({ params }: { params: Promise<
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
   const nextMonthStart = new Date(now.getFullYear(), now.getMonth() + 1, 1);
   const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const lastClubMonth = resolveMonth(null, now, location.timezone).prev;
 
   const [paidMtd, paidPrev, scheduledMtd, overdueAgg, overdueRows, upcoming, recentPayments, revenue12mo, statusMix, activeSubs, cardsExpiring, renewals] = await Promise.all([
-    prisma.invoice.aggregate({ _sum: { totalCents: true, refundedCents: true }, _count: true, where: { locationId: location.id, status: { in: ["PAID", "PARTIALLY_REFUNDED"] }, paidAt: { gte: monthStart, lt: nextMonthStart } } }),
-    prisma.invoice.aggregate({ _sum: { totalCents: true }, where: { locationId: location.id, status: { in: ["PAID", "PARTIALLY_REFUNDED"] }, paidAt: { gte: lastMonthStart, lt: monthStart } } }),
+    // Paid this month and last: every payment less refunds, on the club's calendar. The same
+    // figure as Billing → Month, the dashboard and the organization overview.
+    getClubMonthRevenue({ locationId: location.id, now }),
+    getClubMonthRevenue({ locationId: location.id, month: lastClubMonth }),
     prisma.invoice.aggregate({ _sum: { totalCents: true }, _count: true, where: { locationId: location.id, status: "SCHEDULED", dueDate: { gte: monthStart, lt: nextMonthStart } } }),
     prisma.invoice.aggregate({ _sum: { totalCents: true, refundedCents: true }, _count: true, where: { locationId: location.id, status: { in: [...OVERDUE_STATUSES] } } }),
     queryInvoices({ locationId: location.id, tab: "OVERDUE", take: 50 }),
@@ -58,9 +63,9 @@ export default async function BillingOverviewPage({ params }: { params: Promise<
   // The card each overdue payment would be retried on, for the Retry button.
   const retryCards = await retryCardsForMembers(overdueRows.map((r) => r.memberId));
 
-  const paidNet = (paidMtd._sum.totalCents ?? 0) - (paidMtd._sum.refundedCents ?? 0);
+  const paidNet = paidMtd.netCents;
   const overdueCents = (overdueAgg._sum.totalCents ?? 0) - (overdueAgg._sum.refundedCents ?? 0);
-  const prev = paidPrev._sum.totalCents ?? 0;
+  const prev = paidPrev.netCents;
   const deltaVsPrev = prev > 0 ? ((paidNet - prev) / prev) * 100 : undefined;
   const revenueTrend = revenue12mo.slice(-6).map((m) => ({ y: m.revenue }));
   const invoiceStatusSlices = statusMix.map((s) => ({ name: String(s.status), value: s._count._all })).filter((s) => s.value > 0);
@@ -85,7 +90,7 @@ export default async function BillingOverviewPage({ params }: { params: Promise<
       <SquareConnectCallout status={square} slug={slug} />
 
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <KpiCard label="Paid this month" value={money(paidNet)} delta={deltaVsPrev} trend={revenueTrend} hint={`${paidMtd._count} invoice${paidMtd._count === 1 ? "" : "s"} · net of refunds`} href={`${adminRoutes.loc.billing.payments(slug)}?tab=PAID`} />
+        <KpiCard label="Paid this month" value={money(paidNet)} delta={deltaVsPrev} trend={revenueTrend} hint={`${paidMtd.payments} payment${paidMtd.payments === 1 ? "" : "s"}${paidMtd.refundedCents ? ` · less ${money(paidMtd.refundedCents)} refunded` : ""}`} href={adminRoutes.loc.billing.month(slug)} />
         <KpiCard label="Scheduled this month" value={money(scheduledCents)} hint={`${scheduledCount} upcoming · through ${through}`} href={paymentsScheduled} />
         <KpiCard label="Overdue" value={money(overdueCents)} hint={`${overdueAgg._count} invoice${overdueAgg._count === 1 ? "" : "s"}${cardsExpiring ? ` · ${cardsExpiring} bad card${cardsExpiring === 1 ? "" : "s"}` : ""}`} href={`${adminRoutes.loc.billing.payments(slug)}?tab=OVERDUE`} />
         <KpiCard label="Monthly recurring" value={money(activeSubs._sum.priceCents ?? 0)} hint={`${activeSubs._count} monthly subscription${activeSubs._count === 1 ? "" : "s"}`} href={adminRoutes.loc.billing.recurring(slug)} />

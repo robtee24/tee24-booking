@@ -23,6 +23,8 @@
  *                                  The cron fires at 10:00 and 11:00 UTC; only the one that is 6 o'clock
  *                                  at the club does anything (lib/billing-clock.ts)
  *  - retry-failed-payments       : hourly — dunning retries (never before the billing hour), late fees, mark overdue
+ *  - settle-refunds              : every 15 min — ask Square where each pending card refund stands and record it
+ *                                  (read only in Square; without it a refund never counts as money sent back)
  *  - upcoming-payment-reminders  : daily — payment.upcoming (3 days ahead) + card expiry notices
  *  - league-deadlines            : every 15 min — reveal + finalize league weeks whose Sunday deadline passed,
  *                                  then send "week open" / "results in" texts that haven't gone out
@@ -33,6 +35,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { applyScheduledCancellations, applyScheduledFreezeTransitions } from "@/services/membership.service";
 import { expireLapsedOneOffSubscriptions, generateDueInvoices, openStartedPasses } from "@/services/recurring-billing.service";
 import { retryFailedPayments, sendUpcomingPaymentReminders } from "@/services/dunning.service";
+import { settlePendingRefunds } from "@/services/refund-settle.service";
 import { computeUsageTierSnapshots } from "@/services/usage-tier.service";
 import { scoreAllMembers } from "@/services/churn-risk.service";
 import { runAutomationTick } from "@/services/automation.service";
@@ -147,6 +150,10 @@ async function run(req: NextRequest) {
       case "retry-failed-payments": {
         if (isMigrationFrozen()) return NextResponse.json({ ok: true, skipped: MIGRATION_FREEZE_SKIP });
         const r = await retryFailedPayments();
+        return NextResponse.json({ ok: true, ...r });
+      }
+      case "settle-refunds": {
+        const r = await settlePendingRefunds();
         return NextResponse.json({ ok: true, ...r });
       }
       case "upcoming-payment-reminders": {

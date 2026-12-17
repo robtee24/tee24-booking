@@ -22,14 +22,19 @@ import { lastMonths, locationSeries, safe, stackByLocation, type ViewProps } fro
 const EMPTY_TODAY: TodayStats = { visitsToday: new Map(), leads30d: new Map(), unassignedLeads30d: 0, atRisk: new Map() };
 const EMPTY_PATTERNS: VisitPatterns = { byHour: [], byDay: [], days: 30 };
 
-export async function SummaryView({ locations, now, range, viewHref }: ViewProps & { range: RangeKey; viewHref: (view: string) => string }) {
+/**
+ * `scope` is "location" when the page is one location's own Analytics: the links for managing
+ * locations and the organization are left off.
+ */
+export async function SummaryView({ locations, now, range, viewHref, scope = "organization" }: ViewProps & { range: RangeKey; viewHref: (view: string) => string; scope?: "organization" | "location" }) {
+  const org = scope === "organization";
   const ids = locations.map((l) => l.id);
   const bounds = rangeBounds(range, now);
   const showPending = range === "ytd" || range === "mtd";
 
   const noRevenue = { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() };
 
-  const [revenue, pending, status, today, revRows, memberships, patterns, outstanding, billing, visitMonths, ytd] = await Promise.all([
+  const [revenue, pending, status, today, revRows, memberships, patterns, outstanding, billing, visitMonths] = await Promise.all([
     safe("revenue", () => getRevenue({ locationIds: ids, start: bounds.start, end: bounds.end }), noRevenue),
     showPending ? safe("scheduled", () => getScheduledThisMonth(ids, now), { cents: 0, count: 0 }) : Promise.resolve({ cents: 0, count: 0 }),
     safe("status", () => getStatusCounts(ids), new Map<string, StatusCounts>()),
@@ -41,8 +46,6 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
     // This calendar month's renewals, one location at a time (each on its own clock): the figures on Billing → Month.
     Promise.all(locations.map((l) => safe(`month ${l.slug}`, () => getBillingMonth({ locationId: l.id, now }), null as BillingMonth | null))),
     safe("visits by month", () => getVisitsByMonth(ids), { rows: [] as VisitMonthRow[], uniqueMembers: [] as MonthValue[] }),
-    // The year so far, counted as on the Financial tab.
-    safe("ytd", () => getRevenue({ locationIds: ids, start: new Date(now.getFullYear(), 0, 1), end: new Date(now.getTime() + 1) }), noRevenue),
   ]);
 
   const history = buildMembershipHistory(memberships, now);
@@ -112,7 +115,8 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
 
   // The year: what is in, and what the Forecast tab expects it to come to.
   const thisYear = Number(currentYm.slice(0, 4));
-  const ytdCents = ytd.total.netCents;
+  // The year so far: the year's months added up, each on its club's calendar, as on the Financial tab.
+  const ytdCents = revRows.reduce((s, r) => (r.ym.startsWith(`${thisYear}-`) ? s + r.grossCents - r.refundedCents : s), 0);
   const netToDate = sumByMonth(revRows, (r) => (r.grossCents - r.refundedCents) / 100).find((m) => m.ym === currentYm)?.value ?? 0;
   const yearForecast = yearOutlook({ history: netByMonth.map((m) => ({ ym: m.ym, value: Math.round(m.value) })), currentYm, toDate: Math.round(netToDate), progress: monthProgress(now) });
   // Never less than what has already been collected.
@@ -126,7 +130,11 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
   const usesLastMonth = lastMonthEnd > 0 ? visitsIn(lastYm) / lastMonthEnd : null;
   const lifetime = memberLifetimeValue({ months: history.months, net: sumByMonth(revRows, (r) => r.grossCents - r.refundedCents), currentYm });
 
-  const revMap = revenue.byLocation;
+  // Revenue for the period. For this month it is each location's own calendar month (the "All payments"
+  // total on its Billing → Month page), so the locations always add up to the figure shown here.
+  const monthRevenue = range === "mtd" && billingMonths.length === locations.length;
+  const revenueNet = monthRevenue ? billingMonths.reduce((s, m) => s + m.money.netCents, 0) : revenue.total.netCents;
+  const revenueAt = (locationId: string) => (monthRevenue ? billingMonths.find((m) => m.location.id === locationId)?.money.netCents : revenue.byLocation.get(locationId)?.netCents) ?? 0;
   const hqId = locations[0]?.id ?? null;
   const rangeLabel = range === "mtd" ? "this month" : bounds.label.toLowerCase();
 
@@ -154,8 +162,8 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
         />
         <Kpi
           label={`Revenue · ${range === "mtd" ? "this month" : bounds.label}`}
-          value={usd(revenue.total.netCents)}
-          hint={showPending && pending.cents > 0 ? `${usd(pending.cents)} more scheduled this month (${usd(revenue.total.netCents + pending.cents)} in all)` : rangeDates(bounds)}
+          value={usd(revenueNet)}
+          hint={showPending && pending.cents > 0 ? `${usd(pending.cents)} more scheduled this month (${usd(revenueNet + pending.cents)} in all)` : rangeDates(bounds)}
           href={viewHref("financial")}
         />
         <Kpi label={`Collected · ${thisYear} to date`} value={usd(ytdCents)} hint="Every payment less refunds, since January 1" href={viewHref("financial")} />
@@ -216,7 +224,7 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
       </Card>
 
       <Card padded={false}>
-        <CardHeader title="By location" subtitle={`Revenue and new members for ${rangeLabel} · recurring expected is ${monthName}'s renewals, past due left out · everything else as of now`} className="p-5 pb-3" />
+        <CardHeader title={org ? "By location" : "At a glance"} subtitle={`Revenue and new members for ${rangeLabel} · recurring expected is ${monthName}'s renewals, past due left out · everything else as of now`} className="p-5 pb-3" />
         {locations.length === 0 ? (
           <p className="px-5 pb-5 text-apple-sm text-apple-text-tertiary">No locations accessible.</p>
         ) : (
@@ -235,7 +243,7 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
                   <th className="px-3 py-2 text-right">Visits today</th>
                   <th className="px-3 py-2 text-right">At risk</th>
                   <th className="px-3 py-2 text-right">Past due</th>
-                  <th className="px-3 py-2" />
+                  {org && <th className="px-3 py-2" />}
                 </tr>
               </thead>
               <tbody className="divide-y divide-apple-divider">
@@ -257,13 +265,13 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
                       <td className="px-3 py-2.5 text-right tabular-nums">{num(s?.frozen ?? 0)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{num(s?.guests ?? 0)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{recurringByLoc.has(l.id) ? usd(recurringByLoc.get(l.id) ?? 0) : "—"}</td>
-                      <td className="px-3 py-2.5 text-right tabular-nums">{usd(revMap.get(l.id)?.netCents ?? 0)}</td>
+                      <td className="px-3 py-2.5 text-right tabular-nums">{usd(revenueAt(l.id))}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{num(newByLoc.get(l.id) ?? 0)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{num(today.leads30d.get(l.id) ?? 0)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{num(today.visitsToday.get(l.id) ?? 0)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums"><span className={risk > 0 ? "font-semibold text-apple-orange" : ""}>{num(risk)}</span></td>
                       <td className="px-3 py-2.5 text-right tabular-nums"><span className={owed > 0 ? "font-semibold text-apple-red" : ""}>{usd(owed)}</span></td>
-                      <td className="px-3 py-2.5 text-right"><LocationRowActions slug={l.slug} name={l.name} /></td>
+                      {org && <td className="px-3 py-2.5 text-right"><LocationRowActions slug={l.slug} name={l.name} /></td>}
                     </tr>
                   );
                 })}
@@ -276,7 +284,7 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
                     <td className="px-3 py-2.5 text-right tabular-nums">{num(totals.frozen)}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{num(totals.guests)}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{hasMonth ? usd(recurring.expectedCents) : "—"}</td>
-                    <td className="px-3 py-2.5 text-right tabular-nums">{usd(revenue.total.netCents)}</td>
+                    <td className="px-3 py-2.5 text-right tabular-nums">{usd(revenueNet)}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{num(totals.newMembers)}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{num(totals.leads)}</td>
                     <td className="px-3 py-2.5 text-right tabular-nums">{num(totals.visitsToday)}</td>
@@ -294,12 +302,12 @@ export async function SummaryView({ locations, now, range, viewHref }: ViewProps
         </p>
       </Card>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      {org && <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <NavCard href={adminRoutes.messaging()} label="Messaging" description="Build a list and message members, past members and guests." icon={<MessageSquare className="h-5 w-5" />} accent="blue" />
         <NavCard href={adminRoutes.locations()} label="Locations" description="Manage hours, bays, Kisi, and Bay App." icon={<Building2 className="h-5 w-5" />} accent="green" />
         <NavCard href={adminRoutes.admins()} label="Admins" description="Roles, permissions, and 2FA." icon={<Users className="h-5 w-5" />} accent="orange" />
         <NavCard href={adminRoutes.settings()} label="Settings" description="Org defaults, integrations, audit log." icon={<Settings className="h-5 w-5" />} accent="purple" />
-      </div>
+      </div>}
     </div>
   );
 }

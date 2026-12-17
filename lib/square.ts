@@ -714,6 +714,12 @@ export async function squareCreateRefund(creds: SquareCreds, input: {
   return { id: data.refund.id, status: data.refund.status };
 }
 
+/** Where a refund stands in Square: PENDING, COMPLETED, REJECTED or FAILED. Read only. */
+export async function squareGetRefund(creds: SquareCreds, refundId: string): Promise<{ id: string; status: string; amountCents: number }> {
+  const data = await squareFetch(creds, `/v2/refunds/${encodeURIComponent(refundId)}`);
+  return { id: data.refund.id, status: String(data.refund.status ?? "PENDING"), amountCents: Number(data.refund.amount_money?.amount ?? 0) };
+}
+
 // ---------- Subscriptions ----------
 export async function squareCreateSubscription(creds: SquareCreds, input: {
   customerId: string;

@@ -70,6 +70,8 @@ export const adminRoutes = {
   loc: {
     root: (slug: string) => `/admin/locations/${enc(slug)}`,
     dashboard: (slug: string) => `/admin/locations/${enc(slug)}/dashboard`,
+    /** The organization overview for one location: summary, today, financial, members, visits, forecast. */
+    analytics: (slug: string) => `/admin/locations/${enc(slug)}/analytics`,
     troubleshoot: (slug: string) => `/admin/locations/${enc(slug)}/troubleshoot`,
     bayAlerts: (slug: string) => `/admin/locations/${enc(slug)}/bay-alerts`,
     checkIns: (slug: string) => `/admin/locations/${enc(slug)}/check-ins`,
@@ -90,6 +92,7 @@ export const adminRoutes = {
       root: (slug: string) => `/admin/locations/${enc(slug)}/members`,
       list: (slug: string) => `/admin/locations/${enc(slug)}/members/list`,
       alerts: (slug: string) => `/admin/locations/${enc(slug)}/members/alerts`,
+      analytics: (slug: string) => `/admin/locations/${enc(slug)}/members/analytics`,
       new: (slug: string) => `/admin/locations/${enc(slug)}/members/list/new`,
       detail: (slug: string, id: string) => `/admin/locations/${enc(slug)}/members/list/${enc(id)}`,
       detailTab: (slug: string, id: string, tab: MemberProfileTab) =>
@@ -168,7 +171,7 @@ export const adminRoutes = {
 export type NavIcon =
   | "dashboard" | "calendar" | "users" | "card" | "megaphone" | "settings"
   | "building" | "map-pin" | "shield" | "app-window" | "bell" | "check-square" | "wrench"
-  | "door-open" | "log-in" | "inbox" | "smartphone" | "trophy" | "user-x" | "alert" | "shopping-bag";
+  | "door-open" | "log-in" | "inbox" | "smartphone" | "trophy" | "user-x" | "alert" | "shopping-bag" | "bar-chart";
 
 export type NavLeaf = {
   label: string;
@@ -259,6 +262,7 @@ export const LOCATION_NAV: NavSection[] = [
     items: [
       { label: "All members", href: adminRoutes.loc.members.list, keywords: "list people find search" },
       { label: "Alerts", href: adminRoutes.loc.members.alerts },
+      { label: "Analytics", href: adminRoutes.loc.members.analytics, keywords: "churn growth retention new members lifetime value ltv returning history" },
       { label: "Memberships", href: adminRoutes.loc.members.memberships, keywords: "plans pricing" },
       { label: "Documents", href: adminRoutes.loc.members.documents, keywords: "waivers agreements signatures" },
       { label: "Attendance", href: adminRoutes.loc.members.attendance, keywords: "visits heatmap" },
@@ -278,6 +282,15 @@ export const LOCATION_NAV: NavSection[] = [
   },
 
   // ── Business ────────────────────────────────────────────────────────────
+  {
+    key: "analytics",
+    label: "Analytics",
+    icon: "bar-chart",
+    group: "business",
+    href: adminRoutes.loc.analytics,
+    items: [],
+    keywords: "overview reports revenue financial members churn visits forecast summary",
+  },
   {
     key: "billing",
     label: "Billing",

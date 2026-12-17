@@ -7,6 +7,7 @@ import { getPrisma } from "@/lib/db";
 import { adminRoutes } from "@/lib/admin/routes";
 import { audit } from "@/lib/audit";
 import { listUpcomingRenewals } from "@/services/upcoming-renewals.service";
+import { getClubMonthRevenue } from "@/services/revenue.service";
 
 /* ────────────────────────────── Payments ──────────────────────────────── */
 
@@ -22,8 +23,9 @@ export async function getPaymentsThisMonth(locationId: string, now = new Date())
 
   const [scheduled, paid, overdue] = await Promise.all([
     prisma.invoice.aggregate({ _sum: { totalCents: true }, _count: true, where: { locationId, status: "SCHEDULED", dueDate: inMonth } }),
-    // Paid = collected this month less anything refunded from those payments (GymDesk's "Collected").
-    prisma.invoice.aggregate({ _sum: { totalCents: true, refundedCents: true }, _count: true, where: { locationId, status: { in: ["PAID", "PARTIALLY_REFUNDED"] }, paidAt: inMonth } }),
+    // Paid = every payment taken this month at the club, less refunds sent back this month: revenue,
+    // counted as on Billing → Month and the organization overview, so the locations add up to the overview.
+    getClubMonthRevenue({ locationId, now }),
     // Overdue is "right now", regardless of month — anything past due or failed and not resolved.
     prisma.invoice.aggregate({ _sum: { totalCents: true }, _count: true, where: { locationId, status: { in: ["PAST_DUE", "FAILED"] } } }),
   ]);
@@ -39,7 +41,7 @@ export async function getPaymentsThisMonth(locationId: string, now = new Date())
   const invoiced = bucket(scheduled);
   return {
     scheduled: { cents: invoiced.cents + (renewals?.totalCents ?? 0), count: invoiced.count + (renewals?.rows.length ?? 0) },
-    paid: bucket(paid),
+    paid: { cents: paid.netCents, count: paid.payments },
     overdue: bucket(overdue),
     monthStart,
     monthEnd,

@@ -113,7 +113,7 @@ export default async function LocationDashboard({ params }: { params: Promise<{ 
         />
         {payments && (
           <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <MoneyTile label="Paid" tone="success" cents={payments.paid.cents} count={payments.paid.count} href={`${adminRoutes.loc.billing.payments(slug)}?tab=PAID`} />
+            <MoneyTile label="Paid, less refunds" tone="success" unit="payment" cents={payments.paid.cents} count={payments.paid.count} href={adminRoutes.loc.billing.month(slug)} />
             <MoneyTile label="Scheduled" tone="info" unit="payment" cents={payments.scheduled.cents} count={payments.scheduled.count} href={`${adminRoutes.loc.billing.payments(slug)}?tab=SCHEDULED`} />
             <MoneyTile label="Overdue" tone="danger" cents={payments.overdue.cents} count={payments.overdue.count} href={`${adminRoutes.loc.billing.payments(slug)}?tab=OVERDUE`} />
           </div>

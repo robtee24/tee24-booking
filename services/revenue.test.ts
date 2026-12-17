@@ -58,6 +58,13 @@ describe("bucketByMonth", () => {
     ]);
   });
 
+  it("goes by the club's calendar when a time zone is given", () => {
+    // 11:30 PM on Nov 30 in Louisville is already Dec 1 in UTC: it is a November payment at the club.
+    const late = new Date("2026-12-01T04:30:00Z");
+    const out = bucketByMonth(months, [{ amountCents: 9500, createdAt: late }], [{ amountCents: 2500, createdAt: late }], "America/New_York");
+    expect(out.map((m) => [m.iso, m.grossCents, m.refundedCents])).toEqual([["2026-11", 9500, 2500], ["2026-12", 0, 0]]);
+  });
+
   it("drops anything outside the months asked for", () => {
     const out = bucketByMonth(months, [{ amountCents: 5000, createdAt: new Date(2026, 9, 31, 12) }], [{ amountCents: 5000, createdAt: new Date(2027, 0, 2, 12) }]);
     expect(out.every((m) => m.netCents === 0)).toBe(true);

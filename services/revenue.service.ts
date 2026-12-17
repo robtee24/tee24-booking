@@ -18,6 +18,9 @@
 //   • card payments taken while a location's Square connection is the sandbox: test money.
 import type { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
+import { safeTz } from "@/lib/billing-day";
+import { monthWindow } from "@/lib/billing-month";
+import { ymdInTz } from "@/lib/booking-time";
 
 /** A charge that brought money in. A later refund is its own row and does not undo the charge. */
 export const COLLECTED_CHARGE_STATUSES = ["SUCCEEDED", "PARTIALLY_REFUNDED", "REFUNDED"] as const;
@@ -79,9 +82,12 @@ export async function getRevenue(opts: { locationIds: string[]; start: Date; end
 
 export type RevenueMonth = { iso: string; label: string; start: Date; end: Date };
 
-/** Put dated amounts into month buckets (`iso` = "YYYY-MM" of the month's start, in server time like `lastNMonths`). Pure. */
-export function bucketByMonth(months: RevenueMonth[], charges: { amountCents: number; createdAt: Date }[], refunds: { amountCents: number; createdAt: Date }[]) {
-  const key = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+/**
+ * Put dated amounts into month buckets (`iso` = "YYYY-MM"). With a time zone the month is the
+ * club's calendar month, as on Billing → Month; without one it is server time, like `lastNMonths`. Pure.
+ */
+export function bucketByMonth(months: RevenueMonth[], charges: { amountCents: number; createdAt: Date }[], refunds: { amountCents: number; createdAt: Date }[], timeZone?: string) {
+  const key = (d: Date) => (timeZone ? ymdInTz(d, safeTz(timeZone)).slice(0, 7) : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`);
   const gross = new Map(months.map((m) => [m.iso, 0]));
   const back = new Map(months.map((m) => [m.iso, 0]));
   for (const c of charges) { const k = key(c.createdAt); if (gross.has(k)) gross.set(k, gross.get(k)! + c.amountCents); }
@@ -89,15 +95,30 @@ export function bucketByMonth(months: RevenueMonth[], charges: { amountCents: nu
   return months.map((m) => ({ iso: m.iso, month: m.label, grossCents: gross.get(m.iso)!, refundedCents: back.get(m.iso)!, netCents: gross.get(m.iso)! - back.get(m.iso)! }));
 }
 
-/** Revenue per month for one location, for the months given (see `lastNMonths`). */
+/** Revenue per month for one location, for the months given (see `lastNMonths`), each month on the club's own calendar. */
 export async function getRevenueByMonth(opts: { locationId: string; months: RevenueMonth[] }) {
   if (opts.months.length === 0) return [];
   const prisma = getPrisma();
-  const sandbox = await sandboxLocationIds();
-  const between = { gte: opts.months[0].start, lt: opts.months[opts.months.length - 1].end };
+  const [sandbox, location] = await Promise.all([sandboxLocationIds(), prisma.location.findUnique({ where: { id: opts.locationId }, select: { timezone: true } })]);
+  const timeZone = safeTz(location?.timezone);
+  const between = { gte: monthWindow(opts.months[0].iso, timeZone).start, lt: monthWindow(opts.months[opts.months.length - 1].iso, timeZone).end };
   const [charges, refunds] = await Promise.all([
     prisma.charge.findMany({ where: { locationId: opts.locationId, createdAt: between, ...collectedChargeWhere(sandbox) }, select: { amountCents: true, createdAt: true } }),
     prisma.refund.findMany({ where: { createdAt: between, ...settledRefundWhere([opts.locationId], sandbox) }, select: { amountCents: true, createdAt: true } }),
   ]);
-  return bucketByMonth(opts.months, charges, refunds);
+  return bucketByMonth(opts.months, charges, refunds, timeZone);
+}
+
+/**
+ * One location's revenue for a calendar month at the club (this month when none is given):
+ * the figure on Billing → Month ("All payments, less refunds"), the location dashboard and the
+ * organization overview, so the locations always add up to the overview.
+ */
+export async function getClubMonthRevenue(opts: { locationId: string; month?: string | null; now?: Date }): Promise<RevenueTotals & { month: string }> {
+  const location = await getPrisma().location.findUnique({ where: { id: opts.locationId }, select: { timezone: true } });
+  const timeZone = safeTz(location?.timezone);
+  const month = opts.month ?? ymdInTz(opts.now ?? new Date(), timeZone).slice(0, 7);
+  const { start, end } = monthWindow(month, timeZone);
+  const { total } = await getRevenue({ locationIds: [opts.locationId], start, end });
+  return { ...total, month };
 }

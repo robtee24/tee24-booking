@@ -43,18 +43,16 @@ function DuesCell({ year }: { year: DuesYear | undefined }) {
 
 export async function FinancialView({ locations, now }: ViewProps) {
   const ids = locations.map((l) => l.id);
-  const yearStart = new Date(now.getFullYear(), 0, 1);
   const lastYearStart = new Date(now.getFullYear() - 1, 0, 1);
   const sameDayLastYear = new Date(now.getFullYear() - 1, now.getMonth(), now.getDate(), now.getHours(), now.getMinutes());
   const noRevenue = { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() };
 
-  const [revRows, categories, memberships, outstanding, scheduled, ytd, lastYtd, thisMonth] = await Promise.all([
+  const [revRows, categories, memberships, outstanding, scheduled, lastYtd, thisMonth] = await Promise.all([
     safe("revenue by month", () => getRevenueByMonth(ids), [] as RevenueMonthRow[]),
     safe("revenue by category", () => getRevenueByCategory(ids), [] as RevenueCategoryRow[]),
     safe("memberships", () => getMemberships(ids), [] as MembershipRow[]),
     safe("outstanding", () => getOutstanding(ids), new Map<string, { cents: number; invoices: number; members: number }>()),
     safe("scheduled", () => getScheduledRenewals(ids, 30, now), [] as ScheduledDay[]),
-    safe("ytd", () => getRevenue({ locationIds: ids, start: yearStart, end: new Date(now.getTime() + 1) }), noRevenue),
     safe("last ytd", () => getRevenue({ locationIds: ids, start: lastYearStart, end: sameDayLastYear }), noRevenue),
     // Expected against collected, this month, one location at a time (each on its own clock).
     Promise.all(locations.map((l) => safe(`month ${l.slug}`, () => getBillingMonth({ locationId: l.id, now }), null as BillingMonth | null))),
@@ -73,6 +71,8 @@ export async function FinancialView({ locations, now }: ViewProps) {
 
   // Headline figures
   const mtd = at(net, currentYm);
+  // The year so far is the year's months added up, so it is the "to date" row of By year below.
+  const ytdCents = net.reduce((s, m) => (m.ym.startsWith(`${now.getFullYear()}-`) ? s + m.value : s), 0);
   const lastMonth = at(net, lastYm);
   const twoMonthsAgo = at(net, addMonths(currentYm, -2));
   const ttmMonths = lastMonths(13, now).slice(0, 12); // the 12 finished months before this one
@@ -176,7 +176,7 @@ export async function FinancialView({ locations, now }: ViewProps) {
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <Kpi label="Revenue this month" value={usd(mtd)} hint={`${monthLabel(lastYm)} finished at ${usd(lastMonth)}`} />
         <Kpi label={`Last month · ${monthLabel(lastYm)}`} value={usd(lastMonth)} delta={change(lastMonth, twoMonthsAgo)} deltaLabel="against the month before" />
-        <Kpi label={`${now.getFullYear()} to date`} value={usd(ytd.total.netCents)} delta={change(ytd.total.netCents, lastYtd.total.netCents)} deltaLabel={`against ${usd(lastYtd.total.netCents)} by this date last year`} />
+        <Kpi label={`${now.getFullYear()} to date`} value={usd(ytdCents)} delta={change(ytdCents, lastYtd.total.netCents)} deltaLabel={`against ${usd(lastYtd.total.netCents)} by this date last year`} />
         <Kpi label="Last 12 full months" value={usd(ttm)} delta={change(ttm, priorTtm)} deltaLabel="against the 12 months before" />
         <Kpi label="Monthly recurring revenue" value={usd(history.mrrCents)} hint={`${usd(history.mrrCents * 12)} a year · ${num(history.mrrByPlan.reduce((s, p) => s + p.members, 0))} paying memberships`} />
         <Kpi label="Revenue per member" value={usd(perMember)} hint={`${monthLabel(lastYm)} revenue over ${num(membersLastMonth)} members`} />
@@ -189,7 +189,7 @@ export async function FinancialView({ locations, now }: ViewProps) {
         <div className="mt-4">
           <BarChart data={byLocation} xKey="label" series={series} stacked showLegend={locations.length > 1} yFormat="currency" height={300} />
         </div>
-        <Note>The current month is to date. Revenue is counted the same way as on each location's Billing pages.</Note>
+        <Note>The current month is to date. Revenue is counted the same way as on each location&apos;s Billing pages.</Note>
       </Card>
 
       {months.length > 0 && (

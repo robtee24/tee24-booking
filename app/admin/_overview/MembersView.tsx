@@ -1,11 +1,11 @@
 import Link from "next/link";
 import { AlertTriangle, CreditCard, DoorClosed, Trophy, UserMinus } from "lucide-react";
 import { Card, CardHeader } from "@/components/ui";
-import { AreaChart, BarChart, DonutChart, LineChart } from "@/components/ui/charts";
+import { BarChart, DonutChart } from "@/components/ui/charts";
 import { CHART_COLORS } from "@/components/ui/charts/theme";
-import { BarList, FigureTable, Kpi, LOCATION_COLORS, Note, Stat, SubHead, Tile, change, num, pct, usd } from "@/components/admin/overview/parts";
+import { BarList, FigureTable, LOCATION_COLORS, Note, Stat, SubHead, Tile, num, pct, usd } from "@/components/admin/overview/parts";
 import { adminRoutes } from "@/lib/admin/routes";
-import { addMonths, monthLabel, ymOf } from "@/lib/forecast";
+import { addMonths, ymOf } from "@/lib/forecast";
 import { RISK_RANK } from "@/lib/member-alerts";
 import { getMemberAlerts, type MemberAlerts, type TopRow } from "@/services/member-alerts.service";
 import { USAGE_TIERS, countByTier, getMemberUsage, type MemberUsageRow } from "@/services/member-usage.service";
@@ -13,7 +13,8 @@ import {
   buildMembershipHistory, getDayPassStats, getMemberships, getStatusCounts,
   type DayPassStats, type MembershipRow, type StatusCounts,
 } from "@/services/org-analytics.service";
-import { lastMonths, locationSeries, monthsBetween, safe, stackByLocation, type ViewProps } from "./shared";
+import { MemberAnalyticsPanel, loadMemberAnalytics } from "./MemberAnalyticsPanel";
+import { lastMonths, locationSeries, safe, stackByLocation, type ViewProps } from "./shared";
 
 const GAP_COLORS = [CHART_COLORS.green, CHART_COLORS.green, CHART_COLORS.yellow, CHART_COLORS.orange, CHART_COLORS.red, CHART_COLORS.red, CHART_COLORS.gray];
 const AGE_COLORS = [CHART_COLORS.yellow, CHART_COLORS.orange, CHART_COLORS.orange, CHART_COLORS.red, CHART_COLORS.red];
@@ -73,8 +74,9 @@ export async function MembersView({ locations, now }: ViewProps) {
   const alertsMissing = alertList.length - alerts.length;
 
   const history = buildMembershipHistory(memberships, now);
+  // Growth, churn, length of stay, returning members and lifetime value: the same panel as each location's Members → Analytics.
+  const analytics = await loadMemberAnalytics(locations, now, memberships);
   const currentYm = ymOf(now);
-  const lastYm = addMonths(currentYm, -1);
   const series = locationSeries(locations);
   const alertByLocation = new Map(locations.map((l, i) => [l.id, alertList[i]]));
 
@@ -112,36 +114,7 @@ export async function MembersView({ locations, now }: ViewProps) {
   const topSpend = alerts.flatMap((a) => a.top.spend.m12).sort((a, b) => b.value - a.value).slice(0, 10);
   const visitedPct = activeMembers > 0 ? Math.round((visited30 / activeMembers) * 100) : 0;
 
-  /* ── Growth ── */
-  const firstYm = history.months[0]?.ym ?? currentYm;
-  const allMonths = monthsBetween(firstYm, currentYm);
-  const membersByLocation = allMonths.map((ym) => {
-    const row: Record<string, string | number> = { label: monthLabel(ym) };
-    for (const l of locations) row[l.slug] = history.byLocation.get(l.id)?.find((m) => m.ym === ym)?.active ?? 0;
-    return row;
-  });
   const months24 = lastMonths(24, now);
-  const flow = months24.map((ym) => {
-    const m = history.months.find((x) => x.ym === ym);
-    return { label: monthLabel(ym), gained: m?.gained ?? 0, lost: -(m?.lost ?? 0), net: (m?.gained ?? 0) - (m?.lost ?? 0) };
-  });
-  const churnChart = months24.filter((ym) => ym < currentYm).map((ym) => ({ label: monthLabel(ym), churn: Math.round((history.months.find((x) => x.ym === ym)?.churnPct ?? 0) * 10) / 10 }));
-  const signups = months24.map((ym) => {
-    const row: Record<string, string | number> = { label: monthLabel(ym) };
-    for (const l of locations) row[l.slug] = history.byLocation.get(l.id)?.find((m) => m.ym === ym)?.firstTime ?? 0;
-    return row;
-  });
-
-  const thisMonth = history.months.at(-1);
-  const lastMonth = history.months.find((m) => m.ym === lastYm);
-  const yearAgo = history.months.find((m) => m.ym === addMonths(currentYm, -12));
-  const finished = history.months.filter((m) => m.ym < currentYm);
-  const recent6 = finished.slice(-6);
-  const churn6 = recent6.length ? recent6.reduce((s, m) => s + (m.churnPct ?? 0), 0) / recent6.length : 0;
-  const recent12 = finished.slice(-12);
-  const gained12 = recent12.reduce((s, m) => s + m.gained, 0);
-  const lost12 = recent12.reduce((s, m) => s + m.lost, 0);
-  const retentionAt = (k: number) => history.retention.find((r) => r.month === k);
 
   /* ── Who they are ── */
   const totals = locations.reduce((t, l) => {
@@ -250,7 +223,7 @@ export async function MembersView({ locations, now }: ViewProps) {
       </div>
 
       <Card id="top" className="scroll-mt-6">
-        <CardHeader title="Best members" subtitle="Across all locations" />
+        <CardHeader title="Best members" subtitle={locations.length > 1 ? "Across all locations" : undefined} />
         <div className="mt-4 grid gap-x-10 gap-y-6 lg:grid-cols-2">
           <div className="min-w-0">
             <SubHead>Most visits, last 90 days</SubHead>
@@ -263,58 +236,12 @@ export async function MembersView({ locations, now }: ViewProps) {
         </div>
       </Card>
 
-      {/* ── Growth ── */}
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <Kpi label="Memberships running" value={num(thisMonth?.active ?? 0)} delta={change(thisMonth?.active ?? 0, yearAgo?.active ?? 0)} deltaLabel={`against ${num(yearAgo?.active ?? 0)} a year ago`} />
-        <Kpi label="Joined this month" value={num(thisMonth?.gained ?? 0)} hint={`${num(lastMonth?.gained ?? 0)} in ${monthLabel(lastYm)} · ${num(gained12)} in 12 months`} />
-        <Kpi label="Left this month" value={num(thisMonth?.lost ?? 0)} hint={`${num(lastMonth?.lost ?? 0)} in ${monthLabel(lastYm)} · ${num(lost12)} in 12 months`} />
-        <Kpi label="Members leaving a month" value={pct(churn6, 1)} hint={churn6 > 0 ? `average of the last 6 months · about ${(100 / churn6).toFixed(1)} months a member` : "average of the last 6 months"} />
+      {/* ── Growth, churn and what a member is worth ── */}
+      <div className="pt-2">
+        <h2 className="text-apple-lg font-semibold text-apple-text">Membership analysis</h2>
+        <p className="mt-0.5 text-apple-sm text-apple-text-secondary">Growth, churn, how long members stay, who comes back and what a member is worth{locations.length > 1 ? ", for all locations together" : ""}.</p>
       </div>
-
-      <Card>
-        <CardHeader title="Members by month" subtitle="Memberships running at each month end, since the first one on record" />
-        <div className="mt-4">
-          <AreaChart data={membersByLocation} xKey="label" series={series} stacked showLegend={locations.length > 1} height={280} />
-        </div>
-        <Note>Frozen memberships are counted; complimentary ones are not. The current month is to date.</Note>
-      </Card>
-
-      <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
-        <Card>
-          <CardHeader title="Joined and left" subtitle="Members gained above the line, lost below, last 24 months" />
-          <div className="mt-4">
-            <BarChart data={flow} xKey="label" series={[{ key: "gained", label: "Joined", color: CHART_COLORS.green }, { key: "lost", label: "Left", color: CHART_COLORS.red }]} stacked showLegend height={260} />
-          </div>
-          <Note>Over the last 12 full months {num(gained12)} joined and {num(lost12)} left: {gained12 - lost12 >= 0 ? "a gain" : "a loss"} of {num(Math.abs(gained12 - lost12))}.</Note>
-        </Card>
-        <Card>
-          <CardHeader title="Members leaving" subtitle="Share of the month's starting members who were gone by its end" />
-          <div className="mt-4">
-            <LineChart data={churnChart} xKey="label" series={[{ key: "churn", label: "Left", color: CHART_COLORS.red }]} yFormat="percent" height={260} />
-          </div>
-        </Card>
-      </div>
-
-      <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
-        <Card>
-          <CardHeader title="New members" subtitle="People starting their first membership, last 24 months" />
-          <div className="mt-4">
-            <BarChart data={signups} xKey="label" series={series} stacked showLegend={locations.length > 1} height={240} />
-          </div>
-        </Card>
-        <Card>
-          <CardHeader title="How long members stay" subtitle="Share still a member this many months after joining" />
-          <div className="mt-4">
-            <AreaChart data={history.retention.map((r) => ({ label: `${r.month}`, kept: r.pct }))} xKey="label" series={[{ key: "kept", label: "Still a member", color: CHART_COLORS.indigo }]} yFormat="percent" height={200} />
-          </div>
-          <dl className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-            <Stat label="After 3 months" value={retentionAt(3) ? pct(retentionAt(3)!.pct) : "—"} />
-            <Stat label="After 6 months" value={retentionAt(6) ? pct(retentionAt(6)!.pct) : "—"} />
-            <Stat label="After 12 months" value={retentionAt(12) ? pct(retentionAt(12)!.pct) : "—"} />
-            <Stat label="Typical stay" value={history.medianLifetimeMonths != null ? `${history.medianLifetimeMonths} mo` : "—"} hint="of members who have left" />
-          </dl>
-        </Card>
-      </div>
+      <MemberAnalyticsPanel locations={locations} data={analytics} />
 
       {/* ── Who they are ── */}
       <div className="grid gap-4 lg:grid-cols-3 [&>*]:min-w-0">

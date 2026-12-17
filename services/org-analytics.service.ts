@@ -6,19 +6,18 @@
  * back, each on the day it happened), so a month here adds up to the same
  * total as the billing screens.
  *
- * Months are calendar months in server time (UTC on Vercel), the same buckets
- * `lastNMonths` and the date-range selector use.
+ * Money is put in the calendar month at the club, as on each location's Billing →
+ * Month page. Membership and visit history is by calendar month in UTC.
  */
 import { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
 import { ACTIVE_MEMBER_WHERE } from "@/lib/comp-members";
 import type { GuestSource } from "@/lib/billing-day";
 import { monthIndex, ymFromIndex, ymOf, type MonthValue } from "@/lib/forecast";
+import { TENURE_BUCKETS, firstMonthIndex, memberMonths, memberStints, membershipLength, retentionCurve, type MemberMonth } from "@/lib/member-analytics";
 import { COLLECTED_CHARGE_STATUSES, SETTLED_REFUND_STATUSES, sandboxLocationIds } from "@/services/revenue.service";
 
 const DAY_MS = 86_400_000;
-/** Average month, in days. */
-const MONTH_DAYS = 30.44;
 
 export type OrgLocation = { id: string; name: string; shortName: string; slug: string; timezone: string; disabled: boolean; city: string | null; state: string | null };
 
@@ -39,7 +38,11 @@ export async function getOrgLocations(locationIds: string[]): Promise<OrgLocatio
 
 export type RevenueMonthRow = { ym: string; locationId: string; grossCents: number; refundedCents: number; payments: number };
 
-/** Payments taken and refunds sent back, per month and location, for all recorded history. */
+/**
+ * Payments taken and refunds sent back, per month and location, for all recorded history.
+ * A month is the calendar month at the club, as on each location's Billing → Month page, so a
+ * payment late on the last evening of a month is not counted in the next one here and this one there.
+ */
 export async function getRevenueByMonth(locationIds: string[]): Promise<RevenueMonthRow[]> {
   if (locationIds.length === 0) return [];
   const prisma = getPrisma();
@@ -47,14 +50,14 @@ export async function getRevenueByMonth(locationIds: string[]): Promise<RevenueM
   const notSandbox = sandbox.length ? Prisma.sql`and not (c."locationId" in (${inList(sandbox)}) and c."squarePaymentId" is not null)` : Prisma.empty;
   const [charges, refunds] = await Promise.all([
     prisma.$queryRaw<Array<{ ym: string; loc: string; cents: number; n: number }>>`
-      select to_char(date_trunc('month', c."createdAt"), 'YYYY-MM') as ym, c."locationId" as loc,
+      select to_char(c."createdAt" at time zone 'UTC' at time zone l.timezone, 'YYYY-MM') as ym, c."locationId" as loc,
              sum(c."amountCents")::float8 as cents, count(*)::int as n
-      from "Charge" c
+      from "Charge" c join "Location" l on l.id = c."locationId"
       where c."locationId" in (${inList(locationIds)}) and c.status::text in (${inList([...COLLECTED_CHARGE_STATUSES])}) and c."amountCents" > 0 ${notSandbox}
       group by 1, 2`,
     prisma.$queryRaw<Array<{ ym: string; loc: string; cents: number }>>`
-      select to_char(date_trunc('month', r."createdAt"), 'YYYY-MM') as ym, c."locationId" as loc, sum(r."amountCents")::float8 as cents
-      from "Refund" r join "Charge" c on c.id = r."chargeId"
+      select to_char(r."createdAt" at time zone 'UTC' at time zone l.timezone, 'YYYY-MM') as ym, c."locationId" as loc, sum(r."amountCents")::float8 as cents
+      from "Refund" r join "Charge" c on c.id = r."chargeId" join "Location" l on l.id = c."locationId"
       where c."locationId" in (${inList(locationIds)}) and r.status::text in (${inList([...SETTLED_REFUND_STATUSES])}) ${notSandbox}
       group by 1, 2`,
   ]);
@@ -105,7 +108,7 @@ export async function getRevenueByCategory(locationIds: string[]): Promise<Reven
   const notSandbox = sandbox.length ? Prisma.sql`and not (c."locationId" in (${inList(sandbox)}) and c."squarePaymentId" is not null)` : Prisma.empty;
   const rows = await getPrisma().$queryRaw<Array<{ ym: string; loc: string; category: RevenueCategory; source: GuestSource | null; cents: number; refunded: number }>>`
     with paid as (
-      select c.id, c."locationId" as loc, c."createdAt" as at, c."amountCents" as cents,
+      select c.id, c."locationId" as loc, c."createdAt" as at, l.timezone as tz, c."amountCents" as cents,
         case
           when p."productType" = 'DAY_PASS' or d.t ~* '(day pass|range pass|gilmore(?! plus)|first time visit)' then 'Day passes'
           when (d.t ~* 'guest' and d.t !~* '(membership|tin cup|mcavoy|noonan|gilmore plus|party)' and coalesce(i.description, '') !~* '(^upgrade to |rest of current period)') or g.booked then 'Additional guests'
@@ -124,6 +127,7 @@ export async function getRevenueByCategory(locationIds: string[]): Promise<Reven
         -- pass_guests: on a day pass bought with guests, the share of the payment that paid for the guests
         case when p."productType" = 'DAY_PASS' and ln.total > 0 then least(c."amountCents", round(c."amountCents"::numeric * ln.guests / ln.total)::int) else 0 end as pass_guests
       from "Charge" c
+      join "Location" l on l.id = c."locationId"
       left join "Invoice" i on i.id = c."invoiceId"
       left join "MembershipSubscription" s on s.id = i."subscriptionId"
       left join "MembershipPlan" p on p.id = s."planId"
@@ -138,20 +142,21 @@ export async function getRevenueByCategory(locationIds: string[]): Promise<Reven
       where c."locationId" in (${inList(locationIds)}) and c.status::text in (${inList([...COLLECTED_CHARGE_STATUSES])}) and c."amountCents" > 0 ${notSandbox}
     ),
     parts as (
-      select id, loc, at, cents as whole, category,
+      select id, loc, at, tz, cents as whole, category,
              case when category = 'Additional guests' then source end as source,
              case when category = 'Day passes' then cents - pass_guests else cents end as part
       from paid
       union all
-      select id, loc, at, cents, 'Additional guests', 'Day pass guests', pass_guests
+      select id, loc, at, tz, cents, 'Additional guests', 'Day pass guests', pass_guests
       from paid where category = 'Day passes' and pass_guests > 0
     ),
     taken as (
-      select to_char(date_trunc('month', at), 'YYYY-MM') as ym, loc, category, source, sum(part)::float8 as cents, 0::float8 as refunded
+      -- the month at the club, as in getRevenueByMonth
+      select to_char(at at time zone 'UTC' at time zone tz, 'YYYY-MM') as ym, loc, category, source, sum(part)::float8 as cents, 0::float8 as refunded
       from parts where part > 0 group by 1, 2, 3, 4
     ),
     back as (
-      select to_char(date_trunc('month', r."createdAt"), 'YYYY-MM') as ym, x.loc, x.category, x.source, 0::float8 as cents,
+      select to_char(r."createdAt" at time zone 'UTC' at time zone x.tz, 'YYYY-MM') as ym, x.loc, x.category, x.source, 0::float8 as cents,
              sum(r."amountCents"::numeric * x.part / x.whole)::float8 as refunded
       from "Refund" r join parts x on x.id = r."chargeId"
       where r.status::text in (${inList([...SETTLED_REFUND_STATUSES])}) and x.part > 0
@@ -277,6 +282,32 @@ export async function getMemberships(locationIds: string[]): Promise<MembershipR
     where s."locationId" in (${inList(locationIds)}) and p."productType" = 'RECURRING' and s.status::text not in ('COMP', 'PENDING')`;
 }
 
+/**
+ * Everything each person who has held a membership has paid at a location, less refunds sent back,
+ * keyed `memberId|locationId`: day passes and guest fees as well as dues. For lifetime value.
+ */
+export async function getMemberPayments(locationIds: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (locationIds.length === 0) return out;
+  const sandbox = await sandboxLocationIds();
+  const notSandbox = sandbox.length ? Prisma.sql`and not (c."locationId" in (${inList(sandbox)}) and c."squarePaymentId" is not null)` : Prisma.empty;
+  const rows = await getPrisma().$queryRaw<Array<{ member: string; loc: string; cents: number }>>`
+    select c."memberId" as member, c."locationId" as loc,
+           (sum(c."amountCents") - coalesce(sum((
+             select sum(r."amountCents") from "Refund" r where r."chargeId" = c.id and r.status::text in (${inList([...SETTLED_REFUND_STATUSES])})
+           )), 0))::float8 as cents
+    from "Charge" c
+    where c."locationId" in (${inList(locationIds)}) and c."memberId" is not null
+      and c.status::text in (${inList([...COLLECTED_CHARGE_STATUSES])}) and c."amountCents" > 0 ${notSandbox}
+      and exists (
+        select 1 from "MembershipSubscription" s join "MembershipPlan" p on p.id = s."planId"
+        where s."memberId" = c."memberId" and s."locationId" = c."locationId" and p."productType" = 'RECURRING' and s.status::text not in ('COMP', 'PENDING')
+      )
+    group by 1, 2`;
+  for (const r of rows) out.set(`${r.member}|${r.loc}`, Number(r.cents));
+  return out;
+}
+
 /** A membership's price as dollars-per-month cents, whatever its billing period. */
 export function monthlyCents(priceCents: number, cadence: string): number {
   const c = cadence.toUpperCase();
@@ -286,30 +317,19 @@ export function monthlyCents(priceCents: number, cadence: string): number {
   return priceCents;
 }
 
-export type MembershipMonth = {
-  ym: string;
-  /** Members with a membership running at the end of the month (frozen ones included). */
-  active: number;
-  /** In at the end of this month, not in at the end of the last one. */
-  gained: number;
-  /** In at the end of last month, not in at the end of this one. */
-  lost: number;
-  /** People whose first ever membership started this month. */
-  firstTime: number;
-  /** Lost as a share of the members at the start of the month. */
-  churnPct: number | null;
-};
+/** One month of membership history: see lib/member-analytics.ts for how each figure is counted. */
+export type MembershipMonth = MemberMonth;
 
 export type MembershipHistory = {
   /** One row per month, first membership month through the current month. The current month is to date. */
   months: MembershipMonth[];
   /** Same shape, per location. */
   byLocation: Map<string, MembershipMonth[]>;
-  /** Share of members still with us N months after joining (N = 1…24), among those who joined at least N months ago. */
+  /** Share of memberships still running N months after they started (N = 1…24), among those started at least N months ago. */
   retention: { month: number; pct: number; members: number }[];
   /** How long today's members have been members. */
   tenure: { bucket: string; members: number }[];
-  /** Typical membership length of members who have left, in months (median). */
+  /** Typical length of a membership that has ended, in months (median). */
   medianLifetimeMonths: number | null;
   /** Recurring revenue from memberships running today, in cents per month. */
   mrrCents: number;
@@ -322,105 +342,30 @@ export type MembershipHistory = {
   endingSoon: { count: number; cents: number };
 };
 
-const TENURE_BUCKETS = ["Under 3 months", "3–6 months", "6–12 months", "1–2 years", "Over 2 years"] as const;
-
-/** Pure: turn the list of memberships into monthly history, retention and today's recurring revenue. */
+/**
+ * Pure: turn the list of memberships into monthly history, retention and today's recurring revenue.
+ * Members are counted per person per location, and a change of plan or a short lapse is one
+ * membership carrying on (lib/member-analytics.ts), so the locations add up to the total.
+ */
 export function buildMembershipHistory(rows: MembershipRow[], now = new Date()): MembershipHistory {
-  const nowYm = ymOf(now);
   const empty: MembershipHistory = {
     months: [], byLocation: new Map(), retention: [], tenure: TENURE_BUCKETS.map((bucket) => ({ bucket, members: 0 })), medianLifetimeMonths: null,
     mrrCents: 0, mrrByLocation: new Map(), mrrByPlan: [], frozenCents: 0, frozenCount: 0, endingSoon: { count: 0, cents: 0 },
   };
   if (rows.length === 0) return empty;
 
-  const firstIndex = Math.min(...rows.map((r) => monthIndex(ymOf(r.start))));
-  const lastIndex = monthIndex(nowYm);
-  const span = lastIndex - firstIndex + 1;
-  /** First instant after month `i`: a membership counts for the month when it is running at that moment. */
-  const monthEnd = (i: number) => (i >= lastIndex ? now.getTime() : Date.UTC(Math.floor((i + 1) / 12), (i + 1) % 12, 1));
-
-  type Sets = { active: Set<string>[]; firstTime: number[] };
-  const makeSets = (): Sets => ({ active: Array.from({ length: span }, () => new Set<string>()), firstTime: new Array(span).fill(0) });
-  const all = makeSets();
-  const perLocation = new Map<string, Sets>();
-  const setsFor = (loc: string) => {
-    let s = perLocation.get(loc);
-    if (!s) perLocation.set(loc, (s = makeSets()));
-    return s;
-  };
-
-  // Month-end head counts.
-  for (const r of rows) {
-    const startMs = r.start.getTime();
-    const endMs = r.end ? r.end.getTime() : Infinity;
-    const from = Math.max(0, monthIndex(ymOf(r.start)) - firstIndex);
-    const loc = setsFor(r.locationId);
-    for (let i = from; i < span; i++) {
-      const at = monthEnd(firstIndex + i);
-      if (startMs > at) continue;
-      if (endMs <= at) break;
-      all.active[i].add(r.memberId);
-      loc.active[i].add(r.memberId);
-    }
+  const stints = memberStints(rows);
+  const first = firstMonthIndex(stints, now);
+  const months = memberMonths(stints, now);
+  // Every location's months start at the first month on record, so they line up with the total.
+  const byLocation = new Map<string, MembershipMonth[]>();
+  if (first != null) {
+    for (const loc of new Set(rows.map((r) => r.locationId))) byLocation.set(loc, memberMonths(stints.filter((s) => s.locationId === loc), now, first));
   }
-
-  // One span per member: first start to final end (a gap between two memberships is ignored).
-  type Span = { first: MembershipRow; open: boolean; startMs: number; endMs: number };
-  const spans = new Map<string, Span>();
-  for (const r of rows) {
-    const startMs = r.start.getTime();
-    const endMs = r.end ? r.end.getTime() : Infinity;
-    const s = spans.get(r.memberId);
-    if (!s) {
-      spans.set(r.memberId, { first: r, open: !r.end, startMs, endMs });
-      continue;
-    }
-    if (startMs < s.startMs) { s.startMs = startMs; s.first = r; }
-    if (endMs > s.endMs) s.endMs = endMs;
-    if (!r.end) s.open = true;
-  }
-  const lifetimes: number[] = [];
-  const tenure = TENURE_BUCKETS.map((bucket) => ({ bucket, members: 0 }));
-  for (const s of spans.values()) {
-    const j = monthIndex(ymOf(new Date(s.startMs))) - firstIndex;
-    if (j >= 0 && j < span) {
-      all.firstTime[j]++;
-      setsFor(s.first.locationId).firstTime[j]++;
-    }
-    if (!s.open && Number.isFinite(s.endMs)) {
-      lifetimes.push((s.endMs - s.startMs) / DAY_MS / MONTH_DAYS);
-    } else {
-      const months = (now.getTime() - s.startMs) / DAY_MS / MONTH_DAYS;
-      tenure[months < 3 ? 0 : months < 6 ? 1 : months < 12 ? 2 : months < 24 ? 3 : 4].members++;
-    }
-  }
-
-  const toMonths = (s: Sets): MembershipMonth[] =>
-    s.active.map((set, i) => {
-      const before = i > 0 ? s.active[i - 1] : new Set<string>();
-      let gained = 0;
-      let lost = 0;
-      for (const id of set) if (!before.has(id)) gained++;
-      for (const id of before) if (!set.has(id)) lost++;
-      return { ym: ymFromIndex(firstIndex + i), active: set.size, gained, lost, firstTime: s.firstTime[i], churnPct: before.size > 0 ? (lost / before.size) * 100 : null };
-    });
-
-  // Retention: of everyone who joined at least N months ago, the share whose membership lasted N months.
-  const retention: MembershipHistory["retention"] = [];
-  for (let k = 1; k <= 24; k++) {
-    const need = k * MONTH_DAYS * DAY_MS;
-    let eligible = 0;
-    let kept = 0;
-    for (const s of spans.values()) {
-      if (now.getTime() - s.startMs < need) continue;
-      eligible++;
-      if ((s.open ? now.getTime() : s.endMs) - s.startMs >= need) kept++;
-    }
-    if (eligible >= 20) retention.push({ month: k, pct: Math.round((kept / eligible) * 1000) / 10, members: eligible });
-  }
-
-  lifetimes.sort((a, b) => a - b);
-  const medianLifetimeMonths = lifetimes.length ? Math.round(lifetimes[Math.floor(lifetimes.length / 2)] * 10) / 10 : null;
+  const length = membershipLength(stints, now);
+  const retention = retentionCurve(stints, now);
+  const tenure = length.tenure;
+  const medianLifetimeMonths = length.medianMonths;
 
   // Today's recurring revenue.
   let mrrCents = 0;
@@ -450,8 +395,8 @@ export function buildMembershipHistory(rows: MembershipRow[], now = new Date()):
   }
 
   return {
-    months: toMonths(all),
-    byLocation: new Map([...perLocation].map(([loc, s]) => [loc, toMonths(s)])),
+    months,
+    byLocation,
     retention,
     tenure,
     medianLifetimeMonths,
@@ -464,16 +409,11 @@ export function buildMembershipHistory(rows: MembershipRow[], now = new Date()):
   };
 }
 
-/** People whose first ever membership started in [start, end), counted at the location of that first membership. */
+/** People whose first membership at a location started in [start, end), per location: the "new members" of the monthly history. */
 export function firstTimeMembersBetween(rows: MembershipRow[], start: Date, end: Date): Map<string, number> {
-  const first = new Map<string, MembershipRow>();
-  for (const r of rows) {
-    const f = first.get(r.memberId);
-    if (!f || r.start < f.start) first.set(r.memberId, r);
-  }
   const out = new Map<string, number>();
-  for (const f of first.values()) {
-    if (f.start >= start && f.start < end) out.set(f.locationId, (out.get(f.locationId) ?? 0) + 1);
+  for (const s of memberStints(rows)) {
+    if (s.order === 1 && s.startMs >= start.getTime() && s.startMs < end.getTime()) out.set(s.locationId, (out.get(s.locationId) ?? 0) + 1);
   }
   return out;
 }
