@@ -89,15 +89,9 @@ export function maskEmail(email: string | null | undefined): string | null {
   return `${user.slice(0, 1)}•••@${domain}`;
 }
 
-/**
- * Look up who a verified mobile number belongs to at this club.
- * `phone` must already be verified by SMS: this is what proves the person
- * signing up is the person on the record.
- */
-export async function findReturningMember(locationId: string, phone: string, requiredDocumentIds: string[] = []): Promise<ReturningLookup> {
+/** Every member record at this club that carries this mobile number (digits only, last ten). */
+export async function memberIdsForPhone(locationId: string, digits: string): Promise<string[]> {
   const prisma = getPrisma();
-  const digits = phone.replace(/\D/g, "").slice(-10);
-  if (digits.length !== 10) return { kind: "new" };
   // Phones are stored however they were entered ("(502) 555-0142", "+15025550142"), so
   // compare digits only, and honour secondary numbers folded in by member merges.
   const ids = await prisma.$queryRaw<{ id: string }[]>`
@@ -114,9 +108,22 @@ export async function findReturningMember(locationId: string, phone: string, req
         )
       )
     LIMIT 25`;
+  return ids.map((r) => r.id);
+}
+
+/**
+ * Look up who a verified mobile number belongs to at this club.
+ * `phone` must already be verified by SMS: this is what proves the person
+ * signing up is the person on the record.
+ */
+export async function findReturningMember(locationId: string, phone: string, requiredDocumentIds: string[] = []): Promise<ReturningLookup> {
+  const prisma = getPrisma();
+  const digits = phone.replace(/\D/g, "").slice(-10);
+  if (digits.length !== 10) return { kind: "new" };
+  const ids = await memberIdsForPhone(locationId, digits);
   if (!ids.length) return { kind: "new" };
   const rows = await prisma.member.findMany({
-    where: { id: { in: ids.map((r) => r.id) } },
+    where: { id: { in: ids } },
     select: {
       id: true, status: true, firstName: true, lastName: true, email: true, dob: true, gender: true,
       addressLine1: true, addressLine2: true, city: true, state: true, zip: true, photoUrl: true, updatedAt: true,

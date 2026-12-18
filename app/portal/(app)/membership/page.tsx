@@ -5,6 +5,7 @@ import { Card, CardHeader, Money, StatusBadge } from "@/components/ui";
 import { getCurrentMember, getMemberSession } from "@/lib/member-session";
 import { getMembershipOverview } from "@/services/portal.service";
 import { listSwitchOptions } from "@/services/portal-membership.service";
+import { giftCreditBalance } from "@/services/gift-credit.service";
 import { PortalSubNav } from "@/components/portal/PortalSubNav";
 import { MembershipActions, PendingChangeBanner, RenewBanner, SwitchMembership } from "./MembershipClient";
 
@@ -19,6 +20,8 @@ export default async function PortalMembershipPage() {
   const renews = sub ? isRecurringMembership(sub.billingCadence, sub.plan.productType) : false;
   const prepaid = !!sub && sub.plan.productType === "RECURRING" && !renews;
   const giftFrom = prepaid ? (await getPrisma().giftCertificate.findFirst({ where: { redeemedSubscriptionId: sub!.id }, select: { buyerName: true } }))?.buyerName ?? null : null;
+  // A gift this member put toward the membership they already had: what is still to come off their payments.
+  const giftBalance = sub && renews ? await giftCreditBalance(member.id).catch(() => null) : null;
   const familyAddon = sub && !prepaid ? familyAddonFor(sub.plan) : null;
   const familyCount = sub && familyAddon && !sub.billedToMemberId
     ? await getPrisma().membershipSubscription.count({ where: { familyOfSubscriptionId: sub.id, status: { in: ["PENDING", "ACTIVE", "CANCEL_SCHEDULED", "FROZEN"] } } })
@@ -65,6 +68,15 @@ export default async function PortalMembershipPage() {
                   <>
                     <dt className="text-apple-text-secondary">Next invoice</dt>
                     <dd className="text-right">{sub.nextInvoiceDate.toLocaleDateString()}</dd>
+                  </>
+                )}
+                {giftBalance && giftBalance.cents > 0 && (
+                  <>
+                    <dt className="text-apple-text-secondary">Gift balance</dt>
+                    <dd className="text-right text-apple-green" data-testid="gift-balance">
+                      <Money cents={giftBalance.cents} /> from {[...new Set(giftBalance.gifts.map((g) => g.fromName))].join(" and ")}
+                      <span className="block text-apple-xs text-apple-text-tertiary">Comes off your payments before your card is charged</span>
+                    </dd>
                   </>
                 )}
                 {sub.cancelScheduledFor && (

@@ -2183,6 +2183,11 @@ model GiftCertificate {
   redeemedSubscriptionId String?
   /// The day the gifted membership or pass runs out, set when it is redeemed.
   redeemedEndsAt   DateTime?
+  /// How it was redeemed: MEMBERSHIP (started a membership or pass) | CREDIT (the recipient already had a
+  /// membership, so it goes toward their upcoming payments) | MANUAL (closed by the team).
+  redeemedAs       String?
+  /// CREDIT only: what is left of the gift to come off upcoming payments, before tax.
+  creditCents      Int       @default(0)
   adminNote        String?
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
@@ -2190,6 +2195,7 @@ model GiftCertificate {
   @@index([recipientPhone, status])
   @@index([locationId, createdAt])
   @@index([redeemedSubscriptionId])
+  @@index([redeemedMemberId])
 }
 
 model GiftCard {

@@ -6,7 +6,7 @@ import { CardForm } from "@/components/payments/CardForm";
 import { SignaturePad, type SignaturePadHandle } from "@/components/portal/SignaturePad";
 import type { SquarePublicConfig } from "@/lib/square";
 import { BadgePercent, Camera, Check, ChevronRight, CreditCard, FileCheck, Gift, RefreshCw, ShieldCheck, Upload, UserPlus, Users, X } from "lucide-react";
-import type { GiftOffer } from "@/services/gift.service";
+import type { GiftAccountPlan, GiftOffer } from "@/services/gift.service";
 import { familyAddonFor, familyMemberCents, guestCentsFor, guestIncrementCents, guestTierCents, maxGuestsFor, membershipDisplayName, type SignupPromo } from "@/lib/membership-pricing";
 import { FamilyMemberFields, familyDraftValid, newFamilyDraft, type FamilyDraft } from "./FamilyMemberFields";
 import { ageFromDob, digitsOnly, escapeHtml, fileToPhotoDataUrl, fileToUploadDataUrl, formatPhone } from "./photo-utils";
@@ -189,6 +189,13 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   const [giftDeclined, setGiftDeclined] = useState(false);
   const [giftElsewhere, setGiftElsewhere] = useState<{ locationName: string; redeemUrl: string; summary: string } | null>(null);
   const [clubPhone, setClubPhone] = useState<string | null>(null);
+  // "Redeem Gift" is ticked (or the page was opened from a certificate): look the gift up by mobile number first.
+  const [redeeming, setRedeeming] = useState(giftEntry);
+  // Already a member: how the gift goes onto the membership they have, and what happened once they added it.
+  const [giftAccount, setGiftAccount] = useState<GiftAccountPlan | null>(null);
+  const [giftAdding, setGiftAdding] = useState(false);
+  const [giftAddError, setGiftAddError] = useState<string | null>(null);
+  const [giftAdded, setGiftAdded] = useState<{ valueCents: number; coverage: string; number: string } | null>(null);
   const applyGift = React.useCallback((g: GiftOffer) => {
     setGiftDeclined(false);
     setSelectedPlanId(g.plan.id);
@@ -206,6 +213,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
       setGift(json.gift ?? null);
       setGiftElsewhere(json.giftElsewhere ?? null);
       setClubPhone(json.clubPhone ?? null);
+      setGiftAccount(json.status === "current" ? json.giftAccount ?? null : null);
       if (json.gift && json.status !== "current") applyGift(json.gift);
       setReturning(json.status === "returning" ? { firstName: json.firstName ?? "", lastName: json.lastName ?? "", emailHint: json.emailHint ?? null, onFile: json.onFile, signedDocumentIds: json.signedDocumentIds ?? [], minor: !!json.minor, card: json.card ?? null } : null);
     } catch {
@@ -255,6 +263,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   }, [refFromUrl]);
 
   const giftOn = !!gift && !giftDeclined && !hasMembership;
+  // "Redeem Gift" was ticked and the verified number has no gift: say so, and don't start an ordinary signup by accident.
+  const noGiftFound = redeeming && phoneState.status === "verified" && !lookingUp && !gift && !giftElsewhere && !hasMembership;
   // The gift's plan is used as it was bought, even if this form no longer lists it.
   const plan = useMemo(() => plans.find((p) => p.id === selectedPlanId) ?? (giftOn && gift.plan.id === selectedPlanId ? (gift.plan as Plan) : undefined), [plans, selectedPlanId, giftOn, gift]);
   const fallbackPlanId = form.defaultPlanId ?? plans[0]?.id ?? "";
@@ -429,7 +439,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
       ].filter((v): v is string => Boolean(v))
     : [];
   const profileValid =
-    nameOk && (!!onFile?.email || emailOk) && phoneVerified && !hasMembership && !lookingUp &&
+    nameOk && (!!onFile?.email || emailOk) && phoneVerified && !hasMembership && !noGiftFound && !lookingUp &&
     dobOk && (!!onFile?.gender || !!profile.gender) &&
     addressOk && photoOk && docsOk && ecOk && familyOk && smsConsent &&
     customFields.every((f) => !f.required || Boolean(custom[f.id]));
@@ -452,6 +462,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
       ? null
       : hasMembership
         ? "This number already has a membership. Sign in to your account instead."
+        : noGiftFound
+          ? "No gift certificate found for this number."
         : !nameOk
           ? "Enter your first and last name."
           : !onFile?.email && !emailOk
@@ -491,6 +503,33 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
       setGiftDeclined(false);
     }
     setGiftElsewhere(null);
+    setGiftAccount(null);
+    setGiftAdded(null);
+    setGiftAddError(null);
+  }
+
+  /** Already a member: put the gift on the membership they have. Nothing else is asked for. */
+  async function addGiftToMembership() {
+    if (!gift || phoneState.status !== "verified" || giftAdding) return;
+    setGiftAdding(true);
+    setGiftAddError(null);
+    try {
+      const res = await fetch("/api/signup/redeem-gift", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ formSlug: form.slug, phone: profile.phone, phoneToken: phoneState.token, giftId: gift.id, staging }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.redeemed) {
+        setGiftAddError(json.error ?? "Something went wrong. Your gift has not been used. Please try again.");
+        return;
+      }
+      setGiftAdded({ valueCents: json.redeemed.valueCents, coverage: json.redeemed.coverage, number: json.redeemed.number });
+    } catch {
+      setGiftAddError("We couldn't reach the club's system. Your gift has not been used. Check your connection and try again.");
+    } finally {
+      setGiftAdding(false);
+    }
   }
 
   async function sendCode() {
@@ -772,6 +811,23 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
             <Button size="sm" onClick={() => { applyGift(gift); setStep(2); }}>Use my gift</Button>
           </div>
         )}
+        {step === 1 && !booking && !(gift && giftDeclined) && (
+          <label className="mb-4 flex cursor-pointer items-start gap-3 rounded-apple border border-apple-green/40 bg-apple-green/5 p-4 text-apple-sm text-apple-text" data-testid="redeem-gift-option">
+            <input
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 rounded accent-apple-green"
+              checked={redeeming}
+              onChange={(e) => {
+                setRedeeming(e.target.checked);
+                if (e.target.checked) setStep(2);
+              }}
+            />
+            <span>
+              <span className="flex items-center gap-1.5 font-medium"><Gift className="h-4 w-4 text-apple-green" /> Redeem Gift</span>
+              <span className="mt-0.5 block text-apple-text-secondary">Tick this if someone gave you a Tee24 gift certificate. We&apos;ll find it with your mobile number. There&apos;s nothing to pay.</span>
+            </span>
+          </label>
+        )}
         {step === 1 && (
           <Card>
             <CardHeader title="Choose a pass or membership" subtitle="Every option includes 24/7 door access via the Tee24 app. Members can change plans any time." />
@@ -999,7 +1055,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
 
             <div className="mt-6 flex items-center justify-end gap-3">
               {plan && !promoOk && <p className="text-apple-xs text-apple-text-tertiary">{promoMissingId ? `Upload your ID for “${promoMissingId.title}” to continue.` : "Check the box to confirm the promotion terms."}</p>}
-              <Button disabled={!plan || !promoOk} onClick={() => setStep(2)}>Continue</Button>
+              <Button disabled={!plan || !promoOk} onClick={() => { if (!gift) setRedeeming(false); setStep(2); }}>Continue</Button>
             </div>
           </Card>
         )}
@@ -1007,12 +1063,17 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
         {/* ───────────────── Step 2: your information ───────────────── */}
         {step === 2 && (
           <div className="space-y-4">
-            {giftEntry && !phoneVerified && (
+            {redeeming && !phoneVerified && (
               <div className="flex items-start gap-3 rounded-apple border border-apple-green/40 bg-apple-green/5 p-4 text-apple-sm text-apple-text">
                 <Gift className="mt-0.5 h-5 w-5 shrink-0 text-apple-green" />
                 <div>
-                  <p className="font-medium">Redeeming a gift certificate?</p>
-                  <p className="mt-1 text-apple-text-secondary">Enter the mobile number the gift was bought for (its last four digits are printed on the certificate). We&apos;ll text it a code, then your gift appears here. Nothing to pay and no card needed.</p>
+                  <p className="font-medium">Redeeming a gift certificate</p>
+                  <p className="mt-1 text-apple-text-secondary">Enter the mobile number the gift was bought for (its last four digits are printed on the certificate). We&apos;ll text it a code, then your gift appears here. Nothing to pay and no card needed. Already a member? Use the number on your membership and the gift is added to it.</p>
+                  {!booking && (
+                    <button type="button" className="mt-2 text-apple-xs font-medium text-apple-blue hover:underline" onClick={() => { setRedeeming(false); setStep(1); }}>
+                      I don&apos;t have a gift. Show me passes and memberships
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -1080,17 +1141,56 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
             </Card>
 
             {lookingUp && <p className="px-1 text-apple-sm text-apple-text-secondary">Checking your details…</p>}
-            {hasMembership && (
+            {/* Already a member with a gift waiting: it goes toward the membership they have. No form to fill in. */}
+            {hasMembership && gift && !lookingUp && (
+              <div className="rounded-apple border border-apple-green/50 bg-apple-green/5 p-4 text-apple-sm text-apple-text" data-testid="gift-account">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-apple-green text-white">{giftAdded ? <Check className="h-5 w-5" /> : <Gift className="h-5 w-5" />}</span>
+                  {giftAdded ? (
+                    <div className="min-w-0">
+                      <p className="text-apple-base font-semibold">Your gift is on your membership</p>
+                      <p className="mt-1 text-apple-text-secondary">
+                        <Money cents={giftAdded.valueCents} currency={currency} className="font-medium text-apple-text" /> from {gift.fromName} will come off your membership payments{giftAdded.coverage ? `: that covers ${giftAdded.coverage}` : ""}. After that your card is charged as usual. There&apos;s nothing else to do.
+                      </p>
+                      <p className="mt-1 text-apple-xs text-apple-text-tertiary">Gift certificate {giftAdded.number}</p>
+                      <a href="/portal/membership" className="mt-3 inline-block font-medium text-apple-blue hover:underline">Go to my account</a>
+                    </div>
+                  ) : (
+                    <div className="min-w-0">
+                      <p className="text-apple-base font-semibold">You have a gift from {gift.fromName}</p>
+                      <p className="mt-0.5 font-medium">{gift.summary.replace(" for you and ", " with ")}</p>
+                      {gift.message && <p className="mt-1 italic text-apple-text-secondary">&ldquo;{gift.message}&rdquo;</p>}
+                      {giftAccount?.how === "credit" ? (
+                        <>
+                          <p className="mt-2 text-apple-text-secondary">
+                            You&apos;re already a member{giftAccount.firstName ? `, ${giftAccount.firstName}` : ""} ({giftAccount.membershipName}), so there&apos;s nothing to sign up for. Your gift is worth{" "}
+                            <Money cents={giftAccount.valueCents} currency={currency} className="font-medium text-apple-text" />, and it goes toward your membership payments{giftAccount.coverage ? `: enough for ${giftAccount.coverage}` : ""}.
+                            {giftAccount.frozen ? " Your membership is on hold right now; the gift is used when your payments start again." : giftAccount.nextPaymentOn ? ` Your next payment is due ${new Date(giftAccount.nextPaymentOn).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" })}.` : ""} When the gift is used up, your card is charged as usual. Nothing else about your membership changes.
+                          </p>
+                          {giftAddError && <p className="mt-2 text-apple-red" role="alert">{giftAddError}</p>}
+                          <div className="mt-3"><Button onClick={addGiftToMembership} loading={giftAdding}>Add the gift to my membership</Button></div>
+                        </>
+                      ) : giftAccount?.how === "wait" ? (
+                        <p className="mt-2 text-apple-text-secondary">
+                          Your current {giftAccount.what}{giftAccount.until ? ` runs until ${new Date(giftAccount.until).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" })}` : " is still running"}, so your gift is being kept for you. Come back to this page once it has ended and redeem it then: it starts a new {gift.months ? "membership" : "pass"} from that day.
+                          {gift.expiresAt ? ` Your gift is good until ${new Date(gift.expiresAt).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}.` : ""}
+                        </p>
+                      ) : (
+                        <p className="mt-2 text-apple-text-secondary">
+                          This number is already on a membership here that someone else pays for or that has no monthly payment, so the gift can&apos;t be added by itself. {clubPhone ? `Call or text us at ${clubPhone}` : "Get in touch"} and we&apos;ll set it up for you. Your gift stays unused until then.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+            {hasMembership && !gift && !lookingUp && (
               <div className="rounded-apple border border-apple-orange/40 bg-apple-orange/5 p-4 text-apple-sm text-apple-text">
+                {redeeming && !giftElsewhere && <p className="mb-3 border-b border-apple-orange/30 pb-3 font-medium" data-testid="no-gift">No gift certificate found for this number.</p>}
                 <p className="font-medium">This number already has a membership{form.location ? ` at ${form.location.name}` : ""}.</p>
                 <p className="mt-1 text-apple-text-secondary">Sign in to your account to book a bay or change your membership. No need to sign up again.</p>
                 <a href="/portal" className="mt-2 inline-block font-medium text-apple-blue hover:underline">Sign in to your account</a>
-                {gift && (
-                  <p className="mt-3 border-t border-apple-orange/30 pt-3 text-apple-text-secondary">
-                    <span className="font-medium text-apple-text">You also have a gift from {gift.fromName}: {gift.summary}.</span>{" "}
-                    Because this number already has a membership or pass, the gift can&apos;t be started from this form. {clubPhone ? `Call or text us at ${clubPhone}` : "Get in touch"} and we&apos;ll add it to your account.
-                  </p>
-                )}
               </div>
             )}
             {giftOn && !lookingUp && (
@@ -1121,14 +1221,16 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                 <a href={giftElsewhere.redeemUrl} className="mt-2 inline-block font-medium text-apple-blue hover:underline">Redeem it at {giftElsewhere.locationName}</a>
               </div>
             )}
-            {giftEntry && phoneVerified && !lookingUp && !gift && !giftElsewhere && !hasMembership && (
-              <div className="rounded-apple border border-apple-orange/40 bg-apple-orange/5 p-4 text-apple-sm text-apple-text">
-                <p className="font-medium">We couldn&apos;t find a gift for this number.</p>
-                <p className="mt-1 text-apple-text-secondary">A gift is tied to the mobile number it was bought for. Check the last four digits printed on your certificate and try that number, or carry on below to sign up as usual.</p>
-                <button type="button" className="mt-2 font-medium text-apple-blue hover:underline" onClick={() => setStep(1)}>Choose a pass or membership</button>
+            {noGiftFound && (
+              <div className="rounded-apple border border-apple-orange/40 bg-apple-orange/5 p-4 text-apple-sm text-apple-text" data-testid="no-gift">
+                <p className="font-medium">No gift certificate found for this number.</p>
+                <p className="mt-1 text-apple-text-secondary">A gift is tied to the mobile number it was bought for. Check the last four digits printed on your certificate and try that number above{clubPhone ? `, or call or text us at ${clubPhone}` : ""}.</p>
+                {!booking && (
+                  <button type="button" className="mt-2 font-medium text-apple-blue hover:underline" onClick={() => { setRedeeming(false); setStep(1); }}>Sign up without a gift</button>
+                )}
               </div>
             )}
-            <div className={lookingUp || hasMembership ? "hidden" : "space-y-4"}>
+            <div className={lookingUp || hasMembership || noGiftFound ? "hidden" : "space-y-4"}>
             {returning && (
               <div className="rounded-apple border border-apple-green/40 bg-apple-green/5 p-4 text-apple-sm text-apple-text">
                 <p className="font-medium">Welcome back{returning.firstName ? `, ${returning.firstName}` : ""}!</p>
@@ -1315,6 +1417,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
 
             </div>
 
+            {/* Nothing more to fill in for someone who is already a member, or when no gift was found. */}
+            {!(hasMembership || noGiftFound) && (
             <Card>
               <div className="space-y-2 text-apple-sm">
                 <label className="flex items-start gap-2">
@@ -1342,6 +1446,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                 </p>
               )}
             </Card>
+            )}
           </div>
         )}
 

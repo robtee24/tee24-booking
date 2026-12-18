@@ -29,7 +29,7 @@ export default async function GiftConfirmationPage({ params, searchParams }: { p
   const steps = [
     <>Go to <a href={gift.redeemUrl} className="font-medium text-apple-blue hover:underline">{gift.redeemShortUrl}</a>, or scan the code on the certificate.</>,
     <>Enter the mobile number the gift is for, <span className="font-medium">{formatUsPhone(gift.recipientPhone)}</span>, and the code we text to it.</>,
-    <>Fill in their details and sign the waiver. Nothing to pay and no card needed.{gift.months ? " The membership starts that day and ends by itself; it never renews." : " The 24 hours start then, so they should redeem it on the day they want to play."}</>,
+    <>Fill in their details and sign the waiver. Nothing to pay and no card needed.{gift.months ? " The membership starts that day and ends by itself; it never renews. If they're already a member there's nothing to fill in: the gift's value comes off their membership payments." : " The 24 hours start then, so they should redeem it on the day they want to play."}</>,
   ];
 
   return (

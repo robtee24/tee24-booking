@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   certificateNumber,
+  drawGiftCredit,
+  giftCoverageLabel,
+  giftCreditCoverage,
   formatUsPhone,
   giftDurationLabel,
   giftExpiry,
@@ -34,6 +37,9 @@ describe("what can be given", () => {
     expect(isGiftablePlan(tinCup)).toBe(true);
     expect(isGiftablePlan({ ...tinCup, archived: true })).toBe(false);
     expect(isGiftablePlan({ ...tinCup, cancelOfferOnly: true })).toBe(false);
+    // A plan that bills each extra visit to a card can't be given: a gifted member has no card on file.
+    expect(isGiftablePlan({ ...tinCup, extraVisitCents: 1500 })).toBe(false);
+    expect(isGiftablePlan({ ...tinCup, extraVisitCents: 0 })).toBe(true);
   });
 
   it("only takes the lengths on offer", () => {
@@ -143,5 +149,37 @@ describe("when the card doesn't go through", () => {
     expect(declineMessage("... INSUFFICIENT_FUNDS ...")).toMatch(/^Your bank said there isn't enough money/);
     expect(declineMessage("fetch failed")).toMatch(/^The payment didn't go through\. You have not been charged\./);
     for (const m of [generic, declineMessage("fetch failed")]) expect(m).not.toMatch(/square|\/v2|402|GENERIC/i);
+  });
+});
+
+describe("a gift put toward a membership the recipient already has", () => {
+  it("says how many payments the gift covers at their current price", () => {
+    // 3 months of a $100 plan, for someone paying $100 a month.
+    expect(giftCreditCoverage(30000, 10000)).toEqual({ fullPayments: 3, partCents: 0 });
+    // The same gift for someone on a $125 plan: two payments and $50 of the third.
+    expect(giftCreditCoverage(30000, 12500)).toEqual({ fullPayments: 2, partCents: 5000 });
+    // Smaller than one payment.
+    expect(giftCreditCoverage(4500, 10000)).toEqual({ fullPayments: 0, partCents: 4500 });
+    // Nothing to pay per month (shouldn't happen): no promise is made.
+    expect(giftCreditCoverage(30000, 0)).toEqual({ fullPayments: 0, partCents: 0 });
+  });
+
+  it("puts that in plain words", () => {
+    expect(giftCoverageLabel({ fullPayments: 3, partCents: 0 })).toBe("your next 3 payments in full");
+    expect(giftCoverageLabel({ fullPayments: 1, partCents: 0 })).toBe("your next payment in full");
+    expect(giftCoverageLabel({ fullPayments: 2, partCents: 5000 })).toBe("your next 2 payments in full, and $50.00 of the one after");
+    expect(giftCoverageLabel({ fullPayments: 0, partCents: 4500 })).toBe("$45.00 of your next payment");
+    expect(giftCoverageLabel({ fullPayments: 0, partCents: 0 })).toBe("");
+  });
+
+  it("uses the oldest gift first and never more than the payment or the balance", () => {
+    const a = { id: "a", creditCents: 6000 };
+    const b = { id: "b", creditCents: 30000 };
+    expect(drawGiftCredit([a, b], 10000)).toEqual([{ gift: a, cents: 6000 }, { gift: b, cents: 4000 }]);
+    expect(drawGiftCredit([a, b], 5000)).toEqual([{ gift: a, cents: 5000 }]);
+    expect(drawGiftCredit([a, b], 100000)).toEqual([{ gift: a, cents: 6000 }, { gift: b, cents: 30000 }]);
+    expect(drawGiftCredit([{ id: "c", creditCents: 0 }, a], 1000)).toEqual([{ gift: a, cents: 1000 }]);
+    expect(drawGiftCredit([a], 0)).toEqual([]);
+    expect(drawGiftCredit([], 10000)).toEqual([]);
   });
 });

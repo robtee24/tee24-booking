@@ -6,7 +6,7 @@ import { queryMembers, type MemberQuery } from "@/services/member.service";
 const COLUMNS = [
   "id", "first_name", "last_name", "email", "phone", "status", "membership", "membership_status",
   "paid_through", "joined", "dob", "gender", "last_visit", "next_invoice_due", "next_invoice_amount",
-  "overdue_amount", "card_on_file", "door_access", "tags",
+  "overdue_amount", "card_on_file", "door_access", "tags", "gift_certificates",
 ] as const;
 
 function csvCell(v: unknown): string {
@@ -37,6 +37,7 @@ export async function exportMembersCsv(q: MemberQuery, opts: { withLocation?: bo
         m.billing.nextInvoiceCents != null ? (m.billing.nextInvoiceCents / 100).toFixed(2) : "",
         (m.billing.overdueCents / 100).toFixed(2), m.billing.hasCard ? "yes" : "no", m.kisiAccessEnabled ? "enabled" : "disabled",
         m.memberTags.map((t) => t.tag.name).join("; "),
+        m.gifts.map((g) => `${g.number} ${g.role === "received" ? "from" : "bought for"} ${g.otherName} (${g.state === "REDEEMED" ? "redeemed" : g.state === "WAITING" ? "not redeemed yet" : g.state === "EXPIRED" ? "expired" : "cancelled"})`).join("; "),
       ].map(csvCell).join(","));
     }
     if (res.items.length < 200 || page * 200 >= res.total) break;

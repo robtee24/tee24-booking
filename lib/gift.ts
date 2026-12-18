@@ -20,6 +20,7 @@ export type GiftPlanFields = GuestPlanFields & {
   billingCadence: string;
   archived?: boolean;
   cancelOfferOnly?: boolean;
+  extraVisitCents?: number | null;
 };
 
 /** A monthly membership or a day pass: the two things that can be given. Null for anything else. */
@@ -30,6 +31,8 @@ export function giftKindOf(plan: Pick<GiftPlanFields, "billingCadence" | "produc
 }
 
 export function isGiftablePlan(plan: GiftPlanFields): boolean {
+  // A plan that bills each extra visit can't be given: a gift promises the recipient is never charged.
+  if ((plan.extraVisitCents ?? 0) > 0) return false;
   return !plan.archived && !plan.cancelOfferOnly && giftKindOf(plan) !== null;
 }
 
@@ -141,4 +144,40 @@ export function giftHighlights(g: GiftDescribed & { visitsPerPeriod?: number | n
   }
   const visits: [string, string] = g.visitsPerPeriod ? [String(g.visitsPerPeriod), g.visitsPerPeriod === 1 ? "visit every month" : "visits every month"] : ["Unlimited", "visits"];
   return [["24/7", "facility access"], visits, guests ?? ["$0", "due at signup"]];
+}
+
+// ---------------------------------------------------------------------------
+// A gift for someone who is already a member
+// ---------------------------------------------------------------------------
+// They don't need a second membership, so the gift's value (what was paid for it before tax) goes on
+// their account and comes off their upcoming membership payments until it is used up.
+
+/** How far a gift balance goes at the member's current price: payments covered in full, then part of the next. */
+export function giftCreditCoverage(creditCents: number, perPaymentCents: number): { fullPayments: number; partCents: number } {
+  const credit = Math.max(0, Math.floor(creditCents));
+  const each = Math.max(0, Math.floor(perPaymentCents));
+  if (each <= 0) return { fullPayments: 0, partCents: 0 };
+  return { fullPayments: Math.floor(credit / each), partCents: credit % each };
+}
+
+/** "your next 2 payments in full, and $50.00 of the one after" */
+export function giftCoverageLabel(c: { fullPayments: number; partCents: number }): string {
+  const part = `$${(c.partCents / 100).toFixed(2)}`;
+  if (c.fullPayments <= 0) return c.partCents > 0 ? `${part} of your next payment` : "";
+  const full = c.fullPayments === 1 ? "your next payment in full" : `your next ${c.fullPayments} payments in full`;
+  return c.partCents > 0 ? `${full}, and ${part} of the one after` : full;
+}
+
+/** Take up to `upToCents` from the gift balances given, in the order given (oldest first). */
+export function drawGiftCredit<T extends { id: string; creditCents: number }>(balances: T[], upToCents: number): Array<{ gift: T; cents: number }> {
+  let left = Math.max(0, Math.floor(upToCents));
+  const out: Array<{ gift: T; cents: number }> = [];
+  for (const g of balances) {
+    if (left <= 0) break;
+    const cents = Math.min(left, Math.max(0, g.creditCents));
+    if (cents <= 0) continue;
+    out.push({ gift: g, cents });
+    left -= cents;
+  }
+  return out;
 }

@@ -3,7 +3,7 @@
 import React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { CreditCard, Download, Filter, Mail, Search, Snowflake, Tag as TagIcon, Users, X, XCircle } from "lucide-react";
+import { CreditCard, Download, Filter, Gift, Mail, Search, Snowflake, Tag as TagIcon, Users, X, XCircle } from "lucide-react";
 import { CARD_HEALTH_HELP, CARD_HEALTH_LABEL, type CardHealth } from "@/lib/card-health";
 import { adminRoutes } from "@/lib/admin/routes";
 import { Badge, Button, Card, DataTable, Drawer, EmptyState, Input, Modal, Money, Select, StatusBadge, useToast, type Column } from "@/components/ui";
@@ -20,6 +20,7 @@ type Row = {
     promo: { id: string; code: string; name: string; label: string } | null;
   } | null;
   lastVisitAt: string | null;
+  gifts: Array<{ id: string; number: string; role: "received" | "given"; otherName: string; what: string; state: "WAITING" | "REDEEMED" | "EXPIRED" | "CANCELLED"; redeemedAt: string | null; leftCents: number | null }>;
   billing: { nextInvoiceDue: string | null; nextInvoiceCents: number | null; overdueCents: number; overdueCount: number; hasCard: boolean; cardIssue: Exclude<CardHealth, "OK"> | null; cardCoveredBy: string | null };
 };
 
@@ -45,9 +46,9 @@ const STATUS_TABS = [
 
 type Filters = {
   tagIds: string[]; planId: string; joinedFrom: string; joinedTo: string; membershipStartFrom: string; membershipStartTo: string; membershipEndFrom: string; membershipEndTo: string;
-  birthMonth: string; gender: string; minAge: string; maxAge: string; lastVisitBefore: string; lastVisitAfter: string; hasCard: string; missingRequiredDoc: string; emailOptIn: string; smsOptIn: string;
+  birthMonth: string; gender: string; minAge: string; maxAge: string; lastVisitBefore: string; lastVisitAfter: string; hasCard: string; hasGift: string; missingRequiredDoc: string; emailOptIn: string; smsOptIn: string;
 };
-const EMPTY_FILTERS: Filters = { tagIds: [], planId: "", joinedFrom: "", joinedTo: "", membershipStartFrom: "", membershipStartTo: "", membershipEndFrom: "", membershipEndTo: "", birthMonth: "", gender: "", minAge: "", maxAge: "", lastVisitBefore: "", lastVisitAfter: "", hasCard: "", missingRequiredDoc: "", emailOptIn: "", smsOptIn: "" };
+const EMPTY_FILTERS: Filters = { tagIds: [], planId: "", joinedFrom: "", joinedTo: "", membershipStartFrom: "", membershipStartTo: "", membershipEndFrom: "", membershipEndTo: "", birthMonth: "", gender: "", minAge: "", maxAge: "", lastVisitBefore: "", lastVisitAfter: "", hasCard: "", hasGift: "", missingRequiredDoc: "", emailOptIn: "", smsOptIn: "" };
 
 function filtersFromParams(sp: URLSearchParams): Filters {
   const f = { ...EMPTY_FILTERS };
@@ -236,6 +237,23 @@ export default function MembersListClient({ slug, plans, org }: { slug?: string;
         return cardLine;
       },
     },
+    {
+      key: "gift", header: "Gift certificate",
+      cell: (m) => m.gifts.length === 0 ? <span className="text-apple-text-tertiary">—</span> : (
+        <div className="space-y-1.5">
+          {m.gifts.map((g) => (
+            <Link key={g.id} href={`${adminRoutes.loc.sales.giftCertificates(m.location.slug)}?q=${encodeURIComponent(g.number)}`} onClick={(e) => e.stopPropagation()} className="block min-w-[11rem] hover:underline" title={`${g.number}: ${g.what}`}>
+              <span className="flex items-center gap-1 text-apple-text"><Gift className="h-3.5 w-3.5 shrink-0 text-apple-green" />{g.role === "received" ? `From ${g.otherName}` : `Bought for ${g.otherName}`}</span>
+              <span className={`block text-apple-xs ${g.state === "REDEEMED" ? "text-apple-green" : g.state === "WAITING" ? "text-apple-orange" : "text-apple-text-tertiary"}`}>
+                {g.state === "REDEEMED"
+                  ? `Redeemed${g.redeemedAt ? ` ${fmtDate(g.redeemedAt)}` : ""}${g.leftCents == null ? "" : g.leftCents > 0 ? ` · $${(g.leftCents / 100).toFixed(2)} left` : " · all used"}`
+                  : g.state === "WAITING" ? "Not redeemed yet" : g.state === "EXPIRED" ? "Expired, not redeemed" : "Cancelled"}
+              </span>
+            </Link>
+          ))}
+        </div>
+      ),
+    },
     { key: "lastVisit", header: "Last visit", sortable: true, cell: (m) => <span className={m.lastVisitAt ? "text-apple-text-secondary" : "text-apple-text-tertiary"}>{relTime(m.lastVisitAt)}</span> },
     { key: "joinDate", header: "Joined", sortable: true, cell: (m) => <span className="text-apple-text-secondary">{fmtDate(m.joinDate)}</span> },
     { key: "age", header: "Age", sortable: true, align: "right", cell: (m) => { const a = ageFromDob(m.dob); return <span className="text-apple-text-secondary">{a ?? "—"}</span>; } },
@@ -311,6 +329,7 @@ export default function MembersListClient({ slug, plans, org }: { slug?: string;
           {(filters.minAge || filters.maxAge) && <Chip label={`Age ${filters.minAge || "0"}–${filters.maxAge || "∞"}`} onClear={() => setParams({ minAge: null, maxAge: null })} />}
           {(filters.lastVisitAfter || filters.lastVisitBefore) && <Chip label={`Last visit ${filters.lastVisitAfter || "…"} → ${filters.lastVisitBefore || "…"}`} onClear={() => setParams({ lastVisitAfter: null, lastVisitBefore: null })} />}
           {filters.hasCard && <Chip label={filters.hasCard === "1" ? "Valid card" : "No valid card"} onClear={() => setParams({ hasCard: null })} />}
+          {filters.hasGift && <Chip label={filters.hasGift === "1" ? "Has a gift certificate" : "No gift certificate"} onClear={() => setParams({ hasGift: null })} />}
           {filters.missingRequiredDoc && <Chip label={filters.missingRequiredDoc === "1" ? "Missing required doc" : "All docs signed"} onClear={() => setParams({ missingRequiredDoc: null })} />}
           {filters.emailOptIn && <Chip label={filters.emailOptIn === "1" ? "Email opt-in" : "Email opt-out"} onClear={() => setParams({ emailOptIn: null })} />}
           {filters.smsOptIn && <Chip label={filters.smsOptIn === "1" ? "SMS opt-in" : "SMS opt-out"} onClear={() => setParams({ smsOptIn: null })} />}
@@ -435,6 +454,7 @@ function FiltersDrawer({ open, onClose, initial, tags, plans, onApply }: { open:
           <Range label="Last visit" from={f.lastVisitAfter} to={f.lastVisitBefore} onFrom={(v) => set("lastVisitAfter", v)} onTo={(v) => set("lastVisitBefore", v)} />
           <TriSelect label="Required documents" value={f.missingRequiredDoc} onChange={(v) => set("missingRequiredDoc", v)} yes="Missing a required doc" no="All signed" />
           <TriSelect label="Card on file" value={f.hasCard} onChange={(v) => set("hasCard", v)} yes="Valid card" no="No valid card" />
+          <TriSelect label="Gift certificate" value={f.hasGift} onChange={(v) => set("hasGift", v)} yes="Given or bought one" no="None" />
         </Group>
         <Group title="Demographics">
           <div className="grid grid-cols-2 gap-3">

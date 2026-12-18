@@ -33,6 +33,7 @@ import { keepAlive } from "@/lib/background";
 import { isGuestPlan } from "@/lib/member-standing";
 import { settleAfterSubscriptionEnded } from "./member-standing.service";
 import { ChargeInProgressError } from "./charge-attempt.service";
+import { giftCreditBalance, giftCreditLine, giveBackGiftCredit, recordGiftCreditUse, takeGiftCredit } from "./gift-credit.service";
 
 export const AD_HOC_PLAN_DESCRIPTION = "Ad-hoc recurring charge";
 
@@ -390,6 +391,11 @@ export async function issueInvoiceForSubscription(
       familySubscriptionId: f.id,
     }));
 
+  // A gift certificate this member put toward their membership pays first: it comes off the amount
+  // before tax (the buyer paid the tax when they bought it), and only what is left goes to the card.
+  const duesCents = sub.priceCents + familyLines.reduce((sum, l) => sum + l.unitCents, 0);
+  const gift = await takeGiftCredit(sub.memberId, Math.max(0, duesCents - discountCents));
+
   const invoice = await createInvoice(
     {
       organizationId: sub.member.organizationId,
@@ -399,7 +405,7 @@ export async function issueInvoiceForSubscription(
       description: `${membershipDisplayName(sub.plan.name, sub.guestCount, sub.plan.productType)}${familyLines.length ? ` + ${familyLines.length} family` : ""} — ${periodLabel(dayStart, sub.billingCadence)}`,
       dueDate: dayStart,
       scheduledFor: dayStart,
-      discountCents,
+      discountCents: discountCents + gift.cents,
       taxRateBps: sub.location.taxRateBps,
       surchargeBps: sub.location.cardSurchargeBps,
       // Memberships carried over from GymDesk keep the price they were paying there (no card surcharge).
@@ -412,10 +418,16 @@ export async function issueInvoiceForSubscription(
             ]
           : [{ description: membershipDisplayName(sub.plan.name, sub.guestCount, sub.plan.productType), unitCents: sub.priceCents }]),
         ...familyLines.map(({ description, unitCents }) => ({ description, unitCents })),
+        // Says where the money off came from. The amount itself is in the discount, so it isn't taken twice.
+        ...gift.uses.map((u) => ({ description: giftCreditLine(u), unitCents: 0 })),
       ],
     },
     opts.actorId,
-  );
+  ).catch(async (e) => {
+    await giveBackGiftCredit(gift.uses);
+    throw e;
+  });
+  recordGiftCreditUse(gift.uses, { id: invoice.id, memberId: sub.memberId, organizationId: sub.member.organizationId });
   for (const d of discounts) {
     const cents = computeDiscountCents(d, sub.priceCents);
     if (cents > 0) await prisma.discountApplication.create({ data: { discountId: d.id, memberId: sub.memberId, invoiceId: invoice.id, amountCents: Math.min(cents, discountCents) } });
@@ -568,5 +580,7 @@ export async function previewNextInvoiceCents(sub: { id?: string; memberId: stri
     ? await getPrisma().membershipSubscription.aggregate({ _sum: { priceCents: true }, where: { familyOfSubscriptionId: sub.id, billedToMemberId: sub.memberId, status: { in: ["ACTIVE", "CANCEL_SCHEDULED"] } } })
     : null;
   const subtotalCents = sub.priceCents + (family?._sum.priceCents ?? 0);
-  return computeInvoiceMath({ subtotalCents, discountCents, taxRateBps: sub.locationTaxRateBps }).totalCents;
+  // A gift certificate on the account pays first (see issueInvoiceForSubscription).
+  const giftCents = Math.min((await giftCreditBalance(sub.memberId)).cents, Math.max(0, subtotalCents - discountCents));
+  return computeInvoiceMath({ subtotalCents, discountCents: discountCents + giftCents, taxRateBps: sub.locationTaxRateBps }).totalCents;
 }

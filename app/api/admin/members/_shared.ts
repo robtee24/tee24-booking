@@ -134,6 +134,7 @@ export function memberQueryFromParams(sp: URLSearchParams, locationId: string): 
     lastVisitBefore: parseDate(sp.get("lastVisitBefore")),
     lastVisitAfter: parseDate(sp.get("lastVisitAfter")),
     hasCard: bool("hasCard"),
+    hasGift: bool("hasGift"),
     missingRequiredDoc: bool("missingRequiredDoc"),
     emailOptIn: bool("emailOptIn"),
     smsOptIn: bool("smsOptIn"),

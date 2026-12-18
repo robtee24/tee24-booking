@@ -9,12 +9,13 @@
 // on file are disclosed (the same text-message proof signs them in to their account).
 //
 // It also says whether a gift certificate is waiting for this number: the form then
-// sets the membership from the gift and charges nothing.
+// sets the membership from the gift and charges nothing. For someone who is already a
+// member it says how the gift would go onto their account instead (`giftAccount`).
 import { NextRequest, NextResponse } from "next/server";
 import { getPrisma } from "@/lib/db";
 import { SIGNUP_PHONE_AUDIENCE, verifyPhoneVerificationToken } from "@/lib/phone-verification";
 import { findReturningMember, isMinorOn, maskEmail } from "@/services/signup-returning.service";
-import { giftLookupForSignup } from "@/services/gift.service";
+import { giftAccountPlan, giftLookupForSignup } from "@/services/gift.service";
 
 export const dynamic = "force-dynamic";
 
@@ -32,8 +33,12 @@ export async function POST(req: NextRequest) {
       findReturningMember(form.locationId, verifiedPhone, (form.requiredDocumentIds as string[] | null) ?? []),
       giftLookupForSignup(form.locationId, verifiedPhone),
     ]);
-    // Someone who already has a membership can't start the gift from this form; the form tells them to get in touch.
     const gift = { gift: gifts.gift, giftElsewhere: gifts.elsewhere, clubPhone: form.location?.phone ?? null };
+    // Already a member: no second signup. The gift goes toward the membership they have (or waits until it ends).
+    if (found.kind === "current") {
+      const giftAccount = gifts.gift ? await giftAccountPlan(form.locationId, verifiedPhone) : null;
+      return NextResponse.json({ ok: true, status: "current", ...gift, giftAccount });
+    }
     if (found.kind !== "returning") return NextResponse.json({ ok: true, status: found.kind, ...gift });
     return NextResponse.json({
       ok: true,

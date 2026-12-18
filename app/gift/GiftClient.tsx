@@ -206,7 +206,7 @@ export function GiftClient({ catalog, initialClub }: { catalog: GiftCatalog; ini
             {plan && !isPass && (
               <div className="mt-6 border-t border-apple-divider pt-5">
                 <h3 className="font-medium text-apple-text">For how long?</h3>
-                <p className="mt-0.5 text-apple-xs text-apple-text-tertiary">Their membership starts the day they redeem it and ends by itself. It never renews and they&apos;re never charged.</p>
+                <p className="mt-0.5 text-apple-xs text-apple-text-tertiary">Their membership starts the day they redeem it and ends by itself. It never renews and they&apos;re never charged. If they&apos;re already a member, the gift&apos;s value comes off their membership payments instead.</p>
                 <div className="mt-3 flex flex-wrap gap-2" role="radiogroup" aria-label="Months">
                   {catalog.monthOptions.map((m) => (
                     <button key={m} type="button" role="radio" aria-checked={months === m} onClick={() => setMonths(m)} className={chip(months === m)}>

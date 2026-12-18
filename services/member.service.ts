@@ -13,6 +13,7 @@ import { membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
 import { hasValidCard, validCardWhere, type CardHealth } from "@/lib/card-health";
 import { getMemberCardStatus } from "@/services/card-health.service";
 import { ACTIVE_MEMBER_WHERE, COMP_ONLY_WHERE } from "@/lib/comp-members";
+import { giftsForMembers, memberIdsWithGifts, type MemberGiftNote } from "@/services/gift-member.service";
 
 export type MemberStatus = "PENDING" | "ACTIVE" | "VISITOR" | "FROZEN" | "CANCELLED" | "MERGED";
 
@@ -64,6 +65,8 @@ export type MemberQuery = {
   lastVisitBefore?: Date;
   lastVisitAfter?: Date;
   hasCard?: boolean;
+  /** Has been given, or has bought, a gift certificate. */
+  hasGift?: boolean;
   missingRequiredDoc?: boolean;
   emailOptIn?: boolean;
   smsOptIn?: boolean;
@@ -99,6 +102,8 @@ export type MemberListRow = {
     promo: { id: string; code: string; name: string; label: string } | null;
   } | null;
   lastVisitAt: Date | null;
+  /** Gift certificates bought for this person, or bought by them for someone else. Newest first. */
+  gifts: MemberGiftNote[];
   billing: {
     nextInvoiceDue: Date | null; nextInvoiceCents: number | null; overdueCents: number; overdueCount: number;
     /** A card that can be charged is on file (their own, or their family payer's). */
@@ -192,6 +197,11 @@ export async function buildMemberWhere(q: MemberQuery, opts: { ignoreStatus?: bo
   // "Card on file" means a card that can be charged: held by Square and not expired.
   if (q.hasCard === true) and.push({ paymentMethods: { some: validCardWhere() } });
   if (q.hasCard === false) and.push({ paymentMethods: { none: validCardWhere() } });
+
+  if (q.hasGift != null) {
+    const ids = await memberIdsWithGifts(locationIds);
+    and.push({ id: q.hasGift ? { in: ids } : { notIn: ids } });
+  }
 
   if (q.emailOptIn != null) and.push({ optInEmailMarketing: q.emailOptIn });
   if (q.smsOptIn != null) and.push({ optInSmsMarketing: q.smsOptIn });
@@ -307,6 +317,7 @@ export async function queryMembers(q: MemberQuery): Promise<{ items: MemberListR
     }
   }
 
+  const gifts = await giftsForMembers(rows.map((r) => ({ id: r.id, locationId: r.location.id, email: r.email, phone: r.phone }))).catch(() => new Map<string, MemberGiftNote[]>());
   const byId = new Map(rows.map((r) => [r.id, r]));
   const items: MemberListRow[] = pageIds.map((id) => {
     const r = byId.get(id)!;
@@ -323,6 +334,7 @@ export async function queryMembers(q: MemberQuery): Promise<{ items: MemberListR
           }
         : null,
       lastVisitAt: lastVisit.get(id) ?? null,
+      gifts: gifts.get(id) ?? [],
       billing: billing.get(id)!,
     };
   });

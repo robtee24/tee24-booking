@@ -26,10 +26,10 @@ function StatusPill({ g }: { g: GiftAdminRow }) {
   return <Badge tone="muted" size="sm">Cancelled</Badge>;
 }
 
-export function GiftCertificatesScreen({ slug }: { slug: string }) {
+export function GiftCertificatesScreen({ slug, initialSearch = "" }: { slug: string; initialSearch?: string }) {
   const [rows, setRows] = React.useState<GiftAdminRow[] | null>(null);
   const [error, setError] = React.useState<string | null>(null);
-  const [q, setQ] = React.useState("");
+  const [q, setQ] = React.useState(initialSearch);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
 
   const load = React.useCallback(async () => {
@@ -59,7 +59,7 @@ export function GiftCertificatesScreen({ slug }: { slug: string }) {
     { key: "for", header: "For", cell: (g) => <div className="min-w-0"><div className="truncate">{g.recipientName}</div><div className="truncate text-apple-xs text-apple-text-tertiary">{g.recipientPhone}</div></div> },
     { key: "from", header: "From", cell: (g) => <div className="min-w-0"><div className="truncate">{g.buyerName}</div><div className="truncate text-apple-xs text-apple-text-tertiary">{g.buyerEmail}</div></div> },
     { key: "paid", header: "Paid", align: "right", cell: (g) => <span className="tabular-nums">{formatMoney(g.totalCents)}</span> },
-    { key: "status", header: "Status", cell: (g) => <div><StatusPill g={g} />{g.status === "REDEEMED" && g.redeemedAt && <div className="mt-0.5 text-apple-xs text-apple-text-tertiary">{day(g.redeemedAt)}</div>}</div> },
+    { key: "status", header: "Status", cell: (g) => <div><StatusPill g={g} />{g.status === "REDEEMED" && g.redeemedAt && <div className="mt-0.5 text-apple-xs text-apple-text-tertiary">{day(g.redeemedAt)}{g.redeemedAs === "CREDIT" ? ` · ${g.creditCents > 0 ? `${formatMoney(g.creditCents)} left` : "all used"}` : ""}</div>}</div> },
   ];
 
   return (
@@ -119,6 +119,12 @@ function ManageDrawer({ slug, gift, onClose, onChanged }: { slug: string; gift: 
             Paid {formatMoney(gift.totalCents)}{gift.expiresAt && open ? ` · redeem by ${day(gift.expiresAt)}` : ""}
             {gift.status === "REDEEMED" && gift.redeemedAt ? ` · redeemed ${day(gift.redeemedAt)}${gift.redeemedEndsAt ? `, membership ends ${day(gift.redeemedEndsAt)}` : ""}` : ""}
           </div>
+          {gift.status === "REDEEMED" && gift.redeemedAs === "CREDIT" && (
+            <p className="mt-2 text-apple-sm text-apple-text">
+              {gift.recipientName} was already a member, so this gift went toward their membership payments. {gift.creditCents > 0 ? `${formatMoney(gift.creditCents)} is still to come off their next payments.` : "It has all been used."}
+            </p>
+          )}
+          {gift.status === "REDEEMED" && gift.redeemedAs === "MANUAL" && <p className="mt-2 text-apple-sm text-apple-text">Marked as used by the team.</p>}
           {gift.redeemedMemberId && <Link href={adminRoutes.loc.members.detail(slug, gift.redeemedMemberId)} className="mt-2 inline-block text-apple-sm font-medium text-apple-blue hover:underline">Open {gift.redeemedMemberName ?? "the member"}&apos;s account</Link>}
           {gift.adminNote && <p className="mt-2 rounded-apple-sm bg-apple-fill-secondary p-2 text-apple-xs text-apple-text-secondary">{gift.adminNote}</p>}
         </div>
@@ -162,7 +168,7 @@ function ManageDrawer({ slug, gift, onClose, onChanged }: { slug: string; gift: 
           <section className="space-y-3">
             <h3 className="text-apple-xs font-semibold uppercase tracking-wide text-apple-text-tertiary">Close it by hand</h3>
             <p className="text-apple-xs text-apple-text-secondary">
-              Someone who already has a membership can&apos;t redeem by signing up. Add the gift to their account yourself, then mark it as used here so it can&apos;t be redeemed twice.
+              The recipient redeems this themselves by ticking &ldquo;Redeem Gift&rdquo; on the signup form, whether or not they are already a member. Only mark it as used if you have honoured the gift some other way (for example, on a family member&apos;s account that someone else pays for).
               To give the money back, refund the sale under <Link href={adminRoutes.loc.sales.list(slug)} className="font-medium text-apple-blue hover:underline">Sales history</Link>; that cancels the certificate too.
             </p>
             <div className="flex flex-wrap gap-2">
@@ -175,7 +181,7 @@ function ManageDrawer({ slug, gift, onClose, onChanged }: { slug: string; gift: 
 
       <Modal open={confirm !== null} onClose={() => !busy && setConfirm(null)}
         title={confirm === "void" ? "Cancel this gift certificate?" : "Mark this gift certificate as used?"}
-        description={confirm === "void" ? "It can no longer be redeemed. This doesn't refund the buyer: do that from the sale under Sales history." : "Use this once you've added the gift to the recipient's account yourself. It can no longer be redeemed on the signup form."}
+        description={confirm === "void" ? "It can no longer be redeemed. This doesn't refund the buyer: do that from the sale under Sales history." : "Only do this if you've honoured the gift yourself some other way. It can no longer be redeemed on the signup form."}
         footer={<div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><Button variant="secondary" onClick={() => setConfirm(null)} disabled={!!busy}>Keep as it is</Button><Button variant={confirm === "void" ? "danger" : "primary"} loading={!!busy} onClick={() => confirm && void act({ action: confirm, note }, confirm === "void" ? "Certificate cancelled" : "Marked as used")}>{confirm === "void" ? "Cancel certificate" : "Mark as used"}</Button></div>}>
         <Input label="Note (optional, kept with the certificate)" value={note} onChange={(e) => setNote(e.target.value)} placeholder={confirm === "void" ? "Bought by mistake" : "Added 2 free months to their membership"} />
       </Modal>

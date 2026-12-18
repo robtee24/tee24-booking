@@ -284,7 +284,7 @@ export async function renderGiftCertificatePdf(d: GiftCertificateData): Promise<
   const steps: Array<[string, string]> = [
     [`Go to ${d.redeemShortUrl}`, "Or point your phone's camera at the code on the right."],
     ["Enter your mobile number", `This gift is waiting for the number ending in ${ending}. We text it a code to confirm it's you.`],
-    [isPass ? "Finish and play" : "Finish signing up", isPass ? "Add your details and sign the waiver. Your 24 hours start then, so redeem it on the day you want to play." : "Add your details and sign the waiver. Your membership starts that day."],
+    [isPass ? "Finish and play" : "Finish up", isPass ? "Add your details and sign the waiver. Your 24 hours start then, so redeem it on the day you want to play." : "New here? Add your details and your membership starts that day. Already a member? It goes toward your payments."],
   ];
   const stepsLeft = panelX + 20;
   const stepsRight = qrX - qrPad - 22;

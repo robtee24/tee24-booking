@@ -213,6 +213,8 @@ export async function sendUpcomingPaymentReminders(now = new Date()) {
   });
   for (const s of subs) {
     const amountCents = await previewNextInvoiceCents({ id: s.id, memberId: s.memberId, planId: s.planId, priceCents: s.priceCents, locationTaxRateBps: s.location.taxRateBps });
+    // Nothing will be charged (a gift certificate on the account covers it): no "upcoming charge" notice.
+    if (amountCents <= 0) continue;
     const card = await prisma.paymentMethod.findFirst({ where: { memberId: s.memberId, isDefault: true }, select: { brand: true, last4: true } });
     await emitMemberEvent("payment.upcoming", {
       memberId: s.memberId,
