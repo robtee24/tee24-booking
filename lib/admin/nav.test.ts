@@ -135,6 +135,17 @@ describe("menu search", () => {
     expect(searchNav(index, "gift zzz", { currentSlug: "louisville" })).toEqual([]);
   });
 
+  it("finds gift certificates under Members as well as Sales", () => {
+    const members = LOCATION_NAV.find((s) => s.key === "members")!;
+    expect(members.items.map((i) => i.label)).toContain("Gift certificates");
+    expect(activeSectionKey(adminRoutes.loc.members.giftCertificates("louisville"), "louisville")).toBe("members");
+    const found = searchNav(index, "louisville gift certificates", { currentSlug: "louisville" });
+    expect(found.map((e) => `${e.context}:${e.href}`)).toEqual([
+      `Members:${adminRoutes.loc.members.giftCertificates("louisville")}`,
+      `Sales:${adminRoutes.loc.sales.giftCertificates("louisville")}`,
+    ]);
+  });
+
   it("tells same-named pages apart by where they live", () => {
     const found = searchNav(index, "inbox", { currentSlug: "louisville" });
     expect(found.map((e) => `${e.scope}/${e.context}`)).toEqual([

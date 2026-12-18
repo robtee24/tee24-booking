@@ -100,6 +100,8 @@ export const adminRoutes = {
       import: (slug: string) => `/admin/locations/${enc(slug)}/members/settings/import`,
       merge: (slug: string) => `/admin/locations/${enc(slug)}/members/settings/merge`,
       memberships: (slug: string) => `/admin/locations/${enc(slug)}/members/memberships`,
+      /** Same screen as sales.giftCertificates, kept with the members so it is easy to find. */
+      giftCertificates: (slug: string) => `/admin/locations/${enc(slug)}/members/gift-certificates`,
       membershipNew: (slug: string) => `/admin/locations/${enc(slug)}/members/memberships/new`,
       documents: (slug: string) => `/admin/locations/${enc(slug)}/members/documents`,
       documentNew: (slug: string) => `/admin/locations/${enc(slug)}/members/documents/new`,
@@ -265,6 +267,7 @@ export const LOCATION_NAV: NavSection[] = [
       { label: "Alerts", href: adminRoutes.loc.members.alerts },
       { label: "Analytics", href: adminRoutes.loc.members.analytics, keywords: "churn growth retention new members lifetime value ltv returning history" },
       { label: "Memberships", href: adminRoutes.loc.members.memberships, keywords: "plans pricing" },
+      { label: "Gift certificates", href: adminRoutes.loc.members.giftCertificates, keywords: "gifted membership day pass present bought buyer recipient redeem redeemed" },
       { label: "Documents", href: adminRoutes.loc.members.documents, keywords: "waivers agreements signatures" },
       { label: "Attendance", href: adminRoutes.loc.members.attendance, keywords: "visits heatmap" },
       { label: "Tags", href: adminRoutes.loc.members.tags },

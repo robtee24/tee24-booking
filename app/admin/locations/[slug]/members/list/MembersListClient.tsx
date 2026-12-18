@@ -242,7 +242,7 @@ export default function MembersListClient({ slug, plans, org }: { slug?: string;
       cell: (m) => m.gifts.length === 0 ? <span className="text-apple-text-tertiary">—</span> : (
         <div className="space-y-1.5">
           {m.gifts.map((g) => (
-            <Link key={g.id} href={`${adminRoutes.loc.sales.giftCertificates(m.location.slug)}?q=${encodeURIComponent(g.number)}`} onClick={(e) => e.stopPropagation()} className="block min-w-[11rem] hover:underline" title={`${g.number}: ${g.what}`}>
+            <Link key={g.id} href={`${adminRoutes.loc.members.giftCertificates(m.location.slug)}?q=${encodeURIComponent(g.number)}`} onClick={(e) => e.stopPropagation()} className="block min-w-[11rem] hover:underline" title={`${g.number}: ${g.what}`}>
               <span className="flex items-center gap-1 text-apple-text"><Gift className="h-3.5 w-3.5 shrink-0 text-apple-green" />{g.role === "received" ? `From ${g.otherName}` : `Bought for ${g.otherName}`}</span>
               <span className={`block text-apple-xs ${g.state === "REDEEMED" ? "text-apple-green" : g.state === "WAITING" ? "text-apple-orange" : "text-apple-text-tertiary"}`}>
                 {g.state === "REDEEMED"

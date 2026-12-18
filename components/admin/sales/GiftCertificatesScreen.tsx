@@ -4,8 +4,9 @@
  * Gift certificates sold on the public gift page: a membership for a number of
  * months, or a day pass, bought for someone else. The recipient redeems one by
  * signing up with the mobile number it was bought for. Here the team can see
- * what has been sold and redeemed, resend or reprint a certificate, fix the
- * recipient's number, or close one that was handled by hand.
+ * who bought each one, who it is for and whether it has been redeemed, resend
+ * or reprint a certificate, fix the recipient's number, or close one that was
+ * handled by hand. Shown under both Members and Sales in the menu.
  */
 import React from "react";
 import Link from "next/link";
@@ -26,11 +27,30 @@ function StatusPill({ g }: { g: GiftAdminRow }) {
   return <Badge tone="muted" size="sm">Cancelled</Badge>;
 }
 
+type Filter = "all" | "waiting" | "redeemed" | "closed" | "check";
+
+/** Which list a certificate belongs in. "waiting" = bought and paid for, the recipient can still redeem it. */
+function filterOf(g: GiftAdminRow): Exclude<Filter, "all"> {
+  if (g.status === "UNCONFIRMED") return "check";
+  if (g.status === "PAID") return "waiting";
+  if (g.status === "REDEEMED") return "redeemed";
+  return "closed";
+}
+
+const EMPTY: Record<Filter, string> = {
+  all: "No gift certificates have been sold yet.",
+  waiting: "Nobody is waiting to redeem a gift right now.",
+  redeemed: "No gift certificates have been redeemed yet.",
+  closed: "No gift certificates have been refunded, cancelled or left to expire.",
+  check: "No payments need checking.",
+};
+
 export function GiftCertificatesScreen({ slug, initialSearch = "" }: { slug: string; initialSearch?: string }) {
   const [rows, setRows] = React.useState<GiftAdminRow[] | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [q, setQ] = React.useState(initialSearch);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  const [filter, setFilter] = React.useState<Filter>("all");
 
   const load = React.useCallback(async () => {
     try {
@@ -48,7 +68,18 @@ export function GiftCertificatesScreen({ slug, initialSearch = "" }: { slug: str
 
   const needle = q.trim().toLowerCase();
   const digits = needle.replace(/\D/g, "");
-  const shown = (rows ?? []).filter((g) => !needle || [g.number, g.recipientName, g.buyerName, g.buyerEmail, g.what].some((v) => v.toLowerCase().includes(needle)) || (digits.length >= 3 && g.recipientPhone.replace(/\D/g, "").includes(digits)));
+  const counts = { all: rows?.length ?? 0, waiting: 0, redeemed: 0, closed: 0, check: 0 };
+  for (const g of rows ?? []) counts[filterOf(g)] += 1;
+  const filters: { key: Filter; label: string }[] = [
+    { key: "all", label: "All" },
+    { key: "waiting", label: "Can still redeem" },
+    { key: "redeemed", label: "Redeemed" },
+    { key: "closed", label: "Refunded, cancelled or expired" },
+    ...(counts.check > 0 ? [{ key: "check" as const, label: "Payment to check" }] : []),
+  ];
+  // "Payment to check" disappears once the last one is dealt with: fall back to everything.
+  const activeFilter: Filter = filter === "check" && counts.check === 0 ? "all" : filter;
+  const shown = (rows ?? []).filter((g) => activeFilter === "all" || filterOf(g) === activeFilter).filter((g) => !needle || [g.number, g.recipientName, g.buyerName, g.buyerEmail, g.what].some((v) => v.toLowerCase().includes(needle)) || (digits.length >= 3 && g.recipientPhone.replace(/\D/g, "").includes(digits)));
   const waiting = (rows ?? []).filter((g) => g.status === "PAID");
   const selected = rows?.find((g) => g.id === selectedId) ?? null;
 
@@ -56,23 +87,35 @@ export function GiftCertificatesScreen({ slug, initialSearch = "" }: { slug: str
     { key: "number", header: "No.", cell: (g) => <span className="whitespace-nowrap font-mono text-apple-sm">{g.number}</span> },
     { key: "bought", header: "Bought", cell: (g) => <span className="whitespace-nowrap text-apple-text-secondary">{day(g.createdAt)}</span> },
     { key: "what", header: "Gift", cell: (g) => <span className="font-medium">{g.what}</span> },
-    { key: "for", header: "For", cell: (g) => <div className="min-w-0"><div className="truncate">{g.recipientName}</div><div className="truncate text-apple-xs text-apple-text-tertiary">{g.recipientPhone}</div></div> },
-    { key: "from", header: "From", cell: (g) => <div className="min-w-0"><div className="truncate">{g.buyerName}</div><div className="truncate text-apple-xs text-apple-text-tertiary">{g.buyerEmail}</div></div> },
+    { key: "for", header: "Gift for", cell: (g) => <div className="min-w-0"><div className="truncate">{g.recipientName}</div><div className="truncate text-apple-xs text-apple-text-tertiary">{g.recipientPhone}</div></div> },
+    { key: "from", header: "Bought by", cell: (g) => <div className="min-w-0"><div className="truncate">{g.buyerName}</div><div className="truncate text-apple-xs text-apple-text-tertiary">{g.buyerEmail}</div></div> },
     { key: "paid", header: "Paid", align: "right", cell: (g) => <span className="tabular-nums">{formatMoney(g.totalCents)}</span> },
-    { key: "status", header: "Status", cell: (g) => <div><StatusPill g={g} />{g.status === "REDEEMED" && g.redeemedAt && <div className="mt-0.5 text-apple-xs text-apple-text-tertiary">{day(g.redeemedAt)}{g.redeemedAs === "CREDIT" ? ` · ${g.creditCents > 0 ? `${formatMoney(g.creditCents)} left` : "all used"}` : ""}</div>}</div> },
+    { key: "status", header: "Status", cell: (g) => <div><StatusPill g={g} />{g.status === "REDEEMED" && g.redeemedAt && <div className="mt-0.5 text-apple-xs text-apple-text-tertiary">{day(g.redeemedAt)}{g.redeemedAs === "CREDIT" ? ` · ${g.creditCents > 0 ? `${formatMoney(g.creditCents)} left` : "all used"}` : ""}</div>}{g.status === "PAID" && g.expiresAt && <div className="mt-0.5 whitespace-nowrap text-apple-xs text-apple-text-tertiary">Redeem by {day(g.expiresAt)}</div>}</div> },
   ];
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Gift certificates"
-        description="Memberships and day passes bought as gifts on the gift page. The recipient redeems one by signing up with the mobile number it was bought for; nothing is charged and it never renews."
+        description="Memberships and day passes bought as gifts on the gift page: who bought each one, who it is for, and whether it has been redeemed. The recipient redeems by ticking Redeem Gift on the signup form with the mobile number it was bought for."
         meta={rows && <><Badge tone="muted">{rows.filter((g) => g.status !== "UNCONFIRMED").length} sold</Badge><Badge tone="info">{waiting.length} not redeemed yet</Badge>{rows.some((g) => g.status === "UNCONFIRMED") && <Badge tone="danger">{rows.filter((g) => g.status === "UNCONFIRMED").length} to check</Badge>}</>}
         actions={<a href="/gift" target="_blank" rel="noopener"><Button variant="secondary" iconLeft={<ExternalLink className="h-4 w-4" />}>Open the gift page</Button></a>}
       />
+      <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Show">
+        {filters.map((f) => {
+          const on = activeFilter === f.key;
+          return (
+            <button key={f.key} type="button" aria-pressed={on} data-testid={`gift-filter-${f.key}`} onClick={() => setFilter(f.key)}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-apple-pill border px-3 py-1.5 text-apple-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-apple-blue/30 ${on ? "border-apple-blue bg-apple-blue text-white" : "border-apple-border bg-white text-apple-text hover:bg-apple-fill-secondary"}`}>
+              {f.label}
+              <span className={`tabular-nums text-apple-xs ${on ? "text-white/80" : "text-apple-text-tertiary"}`}>{rows ? counts[f.key] : ""}</span>
+            </button>
+          );
+        })}
+      </div>
       <div className="max-w-md"><Input prefix={<Search className="h-4 w-4" />} placeholder="Name, mobile number, email or certificate number…" value={q} onChange={(e) => setQ(e.target.value)} /></div>
       {error && <div className="rounded-apple border border-apple-red/30 bg-apple-red/5 p-4 text-apple-sm text-apple-red">{error}</div>}
-      <DataTable columns={columns} rows={shown} rowKey={(g) => g.id} loading={!rows && !error} onRowClick={(g) => setSelectedId(g.id)} empty={<span className="inline-flex items-center gap-2"><Gift className="h-4 w-4" /> {rows?.length ? "Nothing matches that search." : "No gift certificates have been sold yet."}</span>} />
+      <DataTable columns={columns} rows={shown} rowKey={(g) => g.id} loading={!rows && !error} onRowClick={(g) => setSelectedId(g.id)} empty={<span className="inline-flex items-center gap-2"><Gift className="h-4 w-4" /> {needle && rows?.length ? "Nothing matches that search." : EMPTY[activeFilter]}</span>} />
       <ManageDrawer key={selected ? `${selected.id}:${selected.recipientName}:${selected.recipientPhone}` : "none"} slug={slug} gift={selected} onClose={() => setSelectedId(null)} onChanged={load} />
     </div>
   );
