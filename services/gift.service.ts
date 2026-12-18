@@ -535,7 +535,7 @@ ${rows.map(([l, v]) => `<tr><td style="padding:6px 0;border-bottom:1px solid #e2
 <ol style="margin:0 0 14px;padding-left:20px;color:#475569;">
 <li>Go to <a href="${view.redeemUrl}">${esc(view.redeemShortUrl)}</a> (or scan the code on the certificate).</li>
 <li>Enter the mobile number this gift is for, ${esc(formatUsPhone(view.recipientPhone))}, and the code we text to it.</li>
-<li>Fill in their details and sign the waiver. Nothing to pay and no card needed.</li>
+<li>Fill in their details and sign the waiver. Nothing to pay and no card needed.${view.months ? " If they're already a member there's nothing to fill in: the gift's value comes off their membership payments." : ""}</li>
 </ol>
 <p style="margin:0;font-size:12px;color:#94a3b8;">Certificate ${esc(view.number)} · ${esc(view.locationName)}${view.expiresAt ? ` · redeem by ${view.expiresAt.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}` : ""}</p>`;
   const res = await sendEmail({
