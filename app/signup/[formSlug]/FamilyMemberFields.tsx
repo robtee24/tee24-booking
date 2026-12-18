@@ -59,7 +59,7 @@ export function familyDraftValid(d: FamilyDraft, opts: { requiredFields: string[
   if (!d.dob || age === null || age < 0 || age > 120) return `${who}: date of birth`;
   if (!d.gender) return `${who}: sex`;
   if ((opts.photoRequired || opts.requiredFields.includes("photo")) && !d.photo) return `${who}: a profile photo`;
-  if (!opts.docsSigned) return `${who}: signature`;
+  if (!opts.docsSigned) return `${who}: a signature on the waiver (draw it in the box under their details)`;
   return null;
 }
 
@@ -97,7 +97,16 @@ export function FamilyMemberFields({
   const [photoBusy, setPhotoBusy] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const photoInputRef = React.useRef<HTMLInputElement>(null);
-  const set = <K extends keyof FamilyDraft>(k: K, v: FamilyDraft[K]) => onChange({ ...draft, [k]: v });
+  // Changes are applied to the newest copy of the details, not the copy this render started with: a photo
+  // that finishes converting, or a code that finishes checking, must not undo what was typed meanwhile.
+  const latest = React.useRef(draft);
+  latest.current = draft;
+  const patch = (changes: Partial<FamilyDraft>) => {
+    const next = { ...latest.current, ...changes };
+    latest.current = next;
+    onChange(next);
+  };
+  const set = <K extends keyof FamilyDraft>(k: K, v: FamilyDraft[K]) => patch({ [k]: v } as Partial<FamilyDraft>);
   const age = ageFromDob(draft.dob);
   const isMinor = age !== null && age < 18;
   const name = `${draft.firstName} ${draft.lastName}`.trim();
@@ -155,9 +164,9 @@ export function FamilyMemberFields({
         <div className="sm:col-span-2">
           <PhoneVerifyField
             phone={draft.phone}
-            onPhoneChange={(v) => onChange({ ...draft, phone: v, verifiedPhone: null, phoneToken: null })}
+            onPhoneChange={(v) => patch({ phone: v, verifiedPhone: null, phoneToken: null })}
             verified={draft.phoneToken && draft.verifiedPhone ? { phone: draft.verifiedPhone, token: draft.phoneToken } : null}
-            onVerified={(v) => onChange({ ...draft, verifiedPhone: v?.phone ?? null, phoneToken: v?.token ?? null })}
+            onVerified={(v) => patch({ verifiedPhone: v?.phone ?? null, phoneToken: v?.token ?? null })}
             whose={draft.firstName.trim() || "them"}
             hint={`Their own number — it's how ${draft.firstName.trim() || "they"} will sign in to the Tee24 app. We'll text them a 6-digit code now to confirm it; they'll need to read it to you.`}
           />

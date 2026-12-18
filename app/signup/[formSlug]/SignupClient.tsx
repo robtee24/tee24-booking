@@ -383,7 +383,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   const takenPhones = [digitsOnly(profile.phone), ...family.map((f) => digitsOnly(f.phone))];
   const familyProblem = family.length && isMinor
     ? "You must be 18 or older to add family members."
-    : family.map((f) => familyDraftValid(f, { requiredFields: form.requiredFields, photoRequired: form.photoRequired || isRequired("photo"), docsSigned: documents.every((d) => !familySigEmpty[`${f.key}:${d.id}`]), takenEmails, takenPhones })).find(Boolean) ?? null;
+    : family.map((f) => familyDraftValid(f, { requiredFields: form.requiredFields, photoRequired: form.photoRequired || isRequired("photo"), docsSigned: documents.every((d) => familySigEmpty[`${f.key}:${d.id}`] === false), takenEmails, takenPhones })).find(Boolean) ?? null;
   const familyOk = !familyProblem;
   const returningMissing = returning
     ? [
@@ -402,6 +402,42 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
     dobOk && (!!onFile?.gender || !!profile.gender) &&
     addressOk && photoOk && docsOk && ecOk && familyOk && smsConsent &&
     customFields.every((f) => !f.required || Boolean(custom[f.id]));
+
+  // What is still missing, said exactly: "sign the waiver" is no help to someone who has signed and missed the tick box.
+  const waiverName = docsToSign.length === 1 ? docsToSign[0]!.name.toLowerCase() : "agreements";
+  const waiverProblem = docsToSign.some((d) => sigEmpty[d.id])
+    ? `Sign the ${waiverName}: draw your signature in the box under it.`
+    : needsGuardian && !guardianName.trim()
+      ? "Enter the parent or guardian's full name under the waiver."
+      : needsGuardian && guardianEmpty
+        ? "A parent or guardian needs to sign under the waiver too."
+        : docsToSign.length > 0 && !agree
+          ? `Tick the box "I have read and agree to the ${waiverName}" under your signature.`
+          : null;
+  const missingCustom = customFields.find((f) => f.required && !custom[f.id]);
+  const blocker = !phoneVerified
+    ? "Verify your mobile number to continue."
+    : lookingUp
+      ? null
+      : hasMembership
+        ? "This number already has a membership. Sign in to your account instead."
+        : !nameOk
+          ? "Enter your first and last name."
+          : !onFile?.email && !emailOk
+            ? "Enter a valid email address."
+            : !addressOk
+              ? "Enter your home address: street, city, state and ZIP."
+              : !dobOk
+                ? "Enter your date of birth."
+                : !onFile?.gender && !profile.gender
+                  ? "Choose an option under Sex."
+                  : missingCustom
+                    ? `Fill in "${missingCustom.name}".`
+                    : !ecOk
+                      ? "Add an emergency contact: a name and a 10-digit phone number."
+                      : !photoOk
+                        ? "Add a profile photo."
+                        : waiverProblem ?? (familyProblem ? `Family: ${familyProblem}.` : !smsConsent ? "Agree to text notifications to continue." : null);
 
   function set<K extends keyof typeof profile>(k: K, v: (typeof profile)[K]) {
     setProfile((p) => ({ ...p, [k]: v }));
@@ -1205,9 +1241,9 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                   {totals.total > 0 ? "Continue to payment" : "Continue"}
                 </Button>
               </div>
-              {!profileValid && (
-                <p className="mt-2 text-right text-apple-xs text-apple-text-tertiary">
-                  {!phoneVerified ? "Verify your mobile number to continue." : hasMembership ? "This number already has a membership. Sign in to your account instead." : !docsOk ? "Sign the waiver to continue." : !smsConsent ? "Agree to text notifications to continue." : familyProblem ? `Family: ${familyProblem}.` : "Complete the required fields to continue."}
+              {!profileValid && !lookingUp && (
+                <p role="status" className="mt-2 text-right text-apple-sm font-medium text-apple-orange">
+                  {blocker ?? "Complete the required fields to continue."}
                 </p>
               )}
             </Card>

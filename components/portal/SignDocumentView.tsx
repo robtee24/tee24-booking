@@ -85,7 +85,17 @@ export function SignDocumentView({ token, view, backHref, backLabel, loggedIn }:
     );
   }
 
-  const canSubmit = typedName.trim().length >= 2 && !sigEmpty && consent && (!view.isMinor || guardianName.trim().length >= 2) && !submitting;
+  // The button stays off until all of these are done, so say which one is left.
+  const stillNeeded = sigEmpty
+    ? "your signature, drawn in the box above"
+    : typedName.trim().length < 2
+      ? "your full legal name, typed under your signature"
+      : view.isMinor && guardianName.trim().length < 2
+        ? "the parent or guardian's full name"
+        : !consent
+          ? "the tick box saying you have read and agree"
+          : null;
+  const canSubmit = !stillNeeded && !submitting;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -176,9 +186,12 @@ export function SignDocumentView({ token, view, backHref, backLabel, loggedIn }:
           <p className="flex items-center gap-1.5 text-apple-xs text-apple-text-tertiary">
             <ShieldCheck className="h-3.5 w-3.5" /> We record the time, IP address, and device used to sign.
           </p>
-          <Button type="submit" size="lg" disabled={!canSubmit} loading={submitting}>
-            Sign {view.documentName}
-          </Button>
+          <div className="flex flex-col items-stretch gap-1.5 sm:items-end">
+            <Button type="submit" size="lg" disabled={!canSubmit} loading={submitting}>
+              Sign {view.documentName}
+            </Button>
+            {stillNeeded && <p role="status" className="text-apple-sm font-medium text-apple-orange sm:text-right">Still needed: {stillNeeded}</p>}
+          </div>
         </div>
       </form>
     </div>
