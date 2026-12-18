@@ -12,14 +12,38 @@
  *
  * The likely range comes from how far the last year's months sat from their own trend line, and widens the
  * further out the forecast goes.
+ *
+ * Two things keep a new location from throwing this off:
+ *
+ *   - Opening months. A location takes about six months to reach normal trading. Those months say how fast it
+ *     filled up, not what a normal month or a normal season looks like, so they are left out of the season,
+ *     the level, the trend and the range (`rampUp`).
+ *   - A short record. It takes two settled years to see a location's own season. Until then it follows the
+ *     calendar of the locations that have one (`seasonal`): as it is with under a settled year, and mixed
+ *     half and half with its own year once it has one.
+ *
+ * Several locations are forecast one by one and added up (`forecastParts`), so they always add up to the total.
  */
 
 export type MonthValue = { ym: string; value: number };
 export type ForecastPoint = { ym: string; value: number; low: number; high: number };
 export type ForecastMethod = "seasonal" | "trend" | "average" | "none";
 
+/** Where the time-of-year pattern came from. */
+export type SeasonSource =
+  /** The series' own history: two settled years or more. */
+  | "own"
+  /** Half its own last settled year, half the calendar it was given: a settled year, but not yet two. */
+  | "blended"
+  /** The calendar it was given, as it is: under a year of settled months. */
+  | "borrowed"
+  | "none";
+
 export type Forecast = {
   method: ForecastMethod;
+  seasonSource: SeasonSource;
+  /** Months the level, trend and range were worked out from (history less the opening months). */
+  settledMonths: number;
   points: ForecastPoint[];
   /** Where the series is now, season taken out. */
   level: number;
@@ -38,6 +62,10 @@ export type ForecastOptions = {
   annualGrowth?: number | null;
   /** Seasonal factors to use when the series is too short to work out its own (index 0 = January). */
   seasonal?: number[] | null;
+  /** Months ("YYYY-MM") when the business, or a part of it, was still opening. Left out of everything that is fitted. */
+  rampUp?: string[] | null;
+  /** See `OWN_YEAR_WEIGHT`. */
+  ownYearWeight?: number;
   /** Round values to whole numbers (head counts, visits). */
   integer?: boolean;
   /** Skip the self-test that widens the likely range (used by the self-test itself). */
@@ -46,6 +74,13 @@ export type ForecastOptions = {
 
 /** Months needed before a series can show its own seasonality: two full years. */
 export const SEASONAL_MIN_MONTHS = 24;
+/** How long a new location takes to reach normal trading. */
+export const RAMP_UP_MONTHS = 6;
+/**
+ * How much a location's one settled year counts against the calendar it is given. One year is one look at
+ * each month, good and bad luck included, so it gets half the say.
+ */
+export const OWN_YEAR_WEIGHT = 0.5;
 const TREND_WINDOW = 12;
 /** Each further month keeps this share of the trend, so growth fades instead of compounding forever. */
 const TREND_DAMPING = 0.9;
@@ -108,30 +143,111 @@ export function trimLeadingZeros(rows: MonthValue[]): MonthValue[] {
 const mean = (xs: number[]) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : 0);
 
 /**
- * Seasonal factor for each calendar month, or null when there is not enough history.
- * `firstMonth` is the calendar month (0–11) of values[0].
+ * The months a series was still opening: anything before the opening month (pre-sales), and the first
+ * `months` from it. `openedYm` is the month the doors opened; without it, the first month with anything in it.
  */
-export function seasonalFactors(values: number[], firstMonth: number): number[] | null {
+export function rampUpMonths(history: MonthValue[], openedYm?: string | null, months = RAMP_UP_MONTHS): string[] {
+  const first = history.find((h) => h.value > 0)?.ym;
+  if (!first || months <= 0) return [];
+  const settledFrom = addMonths(openedYm && /^\d{4}-\d{2}$/.test(openedYm) ? openedYm : first, months);
+  return history.filter((h) => h.ym < settledFrom).map((h) => h.ym);
+}
+
+/**
+ * Each month as a share of the 12 months centred on it. A month is left out when any of those 13 months is
+ * marked in `skip` (an opening month), so a location filling up is not mistaken for a season.
+ */
+function seasonalRatios(values: number[], skip?: boolean[]): { t: number; ratio: number }[] {
   const n = values.length;
-  if (n < SEASONAL_MIN_MONTHS) return null;
-  const sums = new Array<number>(12).fill(0);
-  const weights = new Array<number>(12).fill(0);
+  const out: { t: number; ratio: number }[] = [];
   for (let t = 6; t <= n - 7; t++) {
+    if (skip) {
+      let touched = false;
+      for (let k = t - 6; k <= t + 6 && !touched; k++) touched = skip[k] === true;
+      if (touched) continue;
+    }
     // Average of the 12 months centred on t (half weight on the two ends, so it is centred on a month).
     let total = 0.5 * values[t - 6] + 0.5 * values[t + 6];
     for (let k = t - 5; k <= t + 5; k++) total += values[k];
     const around = total / 12;
-    if (around <= 0) continue;
-    const month = (firstMonth + t) % 12;
-    const weight = 1 + t / n; // recent years count for more
-    sums[month] += weight * (values[t] / around);
-    weights[month] += weight;
+    if (around > 0) out.push({ t, ratio: values[t] / around });
   }
+  return out;
+}
+
+/** Twelve factors that average 1, each kept within sensible bounds. Null when a calendar month has nothing to go on. */
+function factorsFrom(sums: number[], weights: number[]): number[] | null {
   if (weights.some((w) => w === 0)) return null;
   const raw = sums.map((s, i) => s / weights[i]);
   const avg = mean(raw);
   if (avg <= 0) return null;
   return raw.map((r) => Math.min(3, Math.max(0.3, r / avg)));
+}
+
+/**
+ * Seasonal factor for each calendar month, or null when there is not enough history.
+ * `firstMonth` is the calendar month (0–11) of values[0]; `skip` marks opening months to leave out.
+ */
+export function seasonalFactors(values: number[], firstMonth: number, skip?: boolean[]): number[] | null {
+  const n = values.length;
+  if (n < SEASONAL_MIN_MONTHS) return null;
+  const sums = new Array<number>(12).fill(0);
+  const weights = new Array<number>(12).fill(0);
+  for (const { t, ratio } of seasonalRatios(values, skip)) {
+    const month = (firstMonth + t) % 12;
+    const weight = 1 + t / n; // recent years count for more
+    sums[month] += weight * ratio;
+    weights[month] += weight;
+  }
+  return factorsFrom(sums, weights);
+}
+
+/**
+ * One calendar for a group of series (the locations of a business), from every settled month any of them has.
+ * This is what a location with a short record follows. Null until every calendar month has been seen settled.
+ */
+export function pooledSeasonalFactors(series: Array<{ history: MonthValue[]; rampUp?: string[] | null }>): number[] | null {
+  const usable = series.filter((s) => s.history.length > 0);
+  if (usable.length === 0) return null;
+  const earliest = Math.min(...usable.map((s) => monthIndex(s.history[0].ym)));
+  const latest = Math.max(...usable.map((s) => monthIndex(s.history[s.history.length - 1].ym)));
+  const sums = new Array<number>(12).fill(0);
+  const weights = new Array<number>(12).fill(0);
+  for (const s of usable) {
+    const ramp = new Set(s.rampUp ?? []);
+    const start = monthIndex(s.history[0].ym);
+    const ratios = seasonalRatios(s.history.map((h) => Math.max(0, h.value)), s.history.map((h) => ramp.has(h.ym)));
+    for (const { t, ratio } of ratios) {
+      const weight = 1 + (start + t - earliest) / (latest - earliest + 1); // recent years count for more
+      sums[(start + t) % 12] += weight * ratio;
+      weights[(start + t) % 12] += weight;
+    }
+  }
+  return factorsFrom(sums, weights);
+}
+
+/**
+ * The shape of one settled year: each of the last 12 months over their average (index 0 = January).
+ * `month` is the calendar month (0–11) of values[0]. Null with under a year to go on.
+ */
+export function lastYearShape(values: number[], month: number): number[] | null {
+  const n = values.length;
+  if (n < 12) return null;
+  const year = values.slice(-12);
+  const avg = mean(year);
+  if (avg <= 0) return null;
+  const shape = new Array<number>(12).fill(1);
+  year.forEach((v, i) => {
+    shape[(month + n - 12 + i) % 12] = Math.min(3, Math.max(0.3, v / avg));
+  });
+  return shape;
+}
+
+/** Two calendars mixed, `weight` of the first (in proportions, so 2× and ½× meet at 1×), averaging 1. */
+function blendSeasons(a: number[], b: number[], weight: number): number[] {
+  const raw = a.map((f, i) => Math.exp(weight * Math.log(Math.max(0.01, f)) + (1 - weight) * Math.log(Math.max(0.01, b[i]))));
+  const avg = mean(raw);
+  return raw.map((r) => r / avg);
 }
 
 /** Least-squares line through y[0..n-1] against 0..n-1. */
@@ -165,31 +281,47 @@ function dampedMonths(h: number): number {
 export function forecastMonthly(history: MonthValue[], horizon: number, opts: ForecastOptions = {}): Forecast {
   const n = history.length;
   const flat = new Array<number>(12).fill(1);
-  if (n === 0 || horizon <= 0) return { method: "none", points: [], level: 0, annualGrowth: 0, seasonal: flat, noise: 0, months: n };
+  if (n === 0 || horizon <= 0) return { method: "none", seasonSource: "none", settledMonths: 0, points: [], level: 0, annualGrowth: 0, seasonal: flat, noise: 0, months: n };
 
   const values = history.map((h) => Math.max(0, h.value));
   const firstMonth = monthIndex(history[0].ym) % 12;
-  const own = seasonalFactors(values, firstMonth);
-  const borrowed = !own && opts.seasonal?.length === 12 ? opts.seasonal : null;
-  const seasonal = own ?? borrowed ?? flat;
-  const method: ForecastMethod = own || borrowed ? "seasonal" : n >= 6 ? "trend" : "average";
 
-  const adjusted = values.map((v, t) => v / seasonal[(firstMonth + t) % 12]);
-  const window = adjusted.slice(-Math.min(TREND_WINDOW, n));
-  const level = mean(adjusted.slice(-Math.min(3, n)));
+  // Opening months are left out of everything that is fitted. What is left to fit on is the stretch after the
+  // last of them, as long as there are three months of it; a location still opening has only its opening to go on.
+  const ramp = new Set(opts.rampUp ?? []);
+  const isRamp = history.map((h) => ramp.has(h.ym));
+  const afterRamp = isRamp.lastIndexOf(true) + 1;
+  const settled = n - afterRamp;
+  const from = settled >= 3 ? afterRamp : 0;
+  const m = n - from;
 
-  // Trend per month, as a share of the level.
+  const own = seasonalFactors(values, firstMonth, isRamp);
+  const given = !own && opts.seasonal?.length === 12 ? opts.seasonal : null;
+  // A short record follows the calendar it is given, mixed with its own year once it has a settled one.
+  const ownYear = given && settled >= 12 ? lastYearShape(values.slice(from), (firstMonth + from) % 12) : null;
+  const seasonal = own ?? (given ? (ownYear ? blendSeasons(ownYear, given, opts.ownYearWeight ?? OWN_YEAR_WEIGHT) : given) : flat);
+  const seasonSource: SeasonSource = own ? "own" : given ? (ownYear ? "blended" : "borrowed") : "none";
+  const method: ForecastMethod = own || given ? "seasonal" : m >= 6 ? "trend" : "average";
+
+  const adjusted = values.map((v, t) => v / seasonal[(firstMonth + t) % 12]).slice(from);
+  const window = adjusted.slice(-Math.min(TREND_WINDOW, m));
+  const level = mean(adjusted.slice(-Math.min(3, m)));
+
+  // Trend per month, as a share of the level. Under six months is too little to call a direction.
   let monthlyGrowth = 0;
-  if (method !== "average" && level > 0) {
+  if (window.length >= 6 && level > 0) {
     const cap = MAX_FITTED_GROWTH / 12;
     monthlyGrowth = Math.min(cap, Math.max(-cap, fitLine(window).slope / level));
   }
 
-  // How far the season-adjusted months sat from their own trend line.
+  // How far the season-adjusted months sat from their own trend line. Where the season is half the series'
+  // own year, that year would fit itself, so the months are measured against the calendar it was given alone:
+  // how far the two disagree is how unsure the season is.
+  const measured = ownYear && given ? values.map((v, t) => v / given[(firstMonth + t) % 12]).slice(from).slice(-window.length) : window;
   let noise = MIN_NOISE;
-  if (window.length >= 4) {
-    const line = fitLine(window);
-    const errors = window
+  if (measured.length >= 4) {
+    const line = fitLine(measured);
+    const errors = measured
       .map((v, i) => {
         const fitted = line.intercept + line.slope * i;
         return v > 0 && fitted > 0 ? Math.log(v / fitted) : null;
@@ -202,10 +334,12 @@ export function forecastMonthly(history: MonthValue[], horizon: number, opts: Fo
   }
 
   // Self-test: forecast the last six months from the months before them. If the method missed by more than
-  // the trend line suggests, the range is widened to match what actually happened.
-  if (!opts.skipSelfTest && n - SELF_TEST_MONTHS >= (own ? SEASONAL_MIN_MONTHS : 6)) {
-    const past = forecastMonthly(history.slice(0, n - SELF_TEST_MONTHS), SELF_TEST_MONTHS, { seasonal: opts.seasonal, skipSelfTest: true });
-    const misses = past.points
+  // the trend line suggests, the range is widened to match what actually happened. It only counts when the
+  // months before are enough to work the same way (the same source for the season): a test of a cruder
+  // method says nothing about this one.
+  if (!opts.skipSelfTest && (own ? n - SELF_TEST_MONTHS >= SEASONAL_MIN_MONTHS : m - SELF_TEST_MONTHS >= 6)) {
+    const past = forecastMonthly(history.slice(0, n - SELF_TEST_MONTHS), SELF_TEST_MONTHS, { seasonal: opts.seasonal, rampUp: opts.rampUp, ownYearWeight: opts.ownYearWeight, skipSelfTest: true });
+    const misses = (past.seasonSource === seasonSource ? past.points : [])
       .map((p, i) => {
         const actual = values[n - SELF_TEST_MONTHS + i];
         return actual > 0 && p.value > 0 ? Math.log(p.value / actual) : null;
@@ -234,12 +368,138 @@ export function forecastMonthly(history: MonthValue[], horizon: number, opts: Fo
 
   return {
     method,
+    seasonSource,
+    settledMonths: settled,
     points,
     level,
     annualGrowth: fixed != null ? fixed : level > 0 ? levelAt(12) / level - 1 : 0,
     seasonal,
     noise,
     months: n,
+  };
+}
+
+/* ── Several locations ────────────────────────────────────────────────────── */
+
+/** One location's months, to be forecast on its own. */
+export type ForecastPart = {
+  label?: string;
+  /** Finished months, oldest first, no gaps. Every part ends on the same month. */
+  history: MonthValue[];
+  /** Its opening months (see `rampUpMonths`). */
+  rampUp?: string[] | null;
+  /** The current month so far (a running total) or the figure as of now (a head count). */
+  toDate?: number | null;
+};
+
+export type PartsOptions = {
+  annualGrowth?: number | null;
+  integer?: boolean;
+  /**
+   * The calendar a part with a short record follows. Left out, it is worked out from the parts themselves;
+   * pass it when the parts are not the whole business (one location's own page).
+   */
+  seasonal?: number[] | null;
+  /** The month in progress: its figure leans on the pace so far (see `blendCurrentMonth`). */
+  current?: { ym: string; progress: number; mode: "sum" | "last" } | null;
+};
+
+export type PartsForecast = Forecast & { parts: Forecast[] };
+
+/**
+ * Forecast each part on its own, up to and including `endYm`, and add them up, so the locations always add
+ * up to the total. With one part this is that part's forecast.
+ */
+export function forecastParts(parts: ForecastPart[], endYm: string, opts: PartsOptions = {}): PartsForecast {
+  const usable = parts.filter((p) => p.history.length > 0);
+  const flat = new Array<number>(12).fill(1);
+  const none: PartsForecast = { method: "none", seasonSource: "none", settledMonths: 0, points: [], level: 0, annualGrowth: 0, seasonal: flat, noise: 0, months: 0, parts: [] };
+  if (usable.length === 0) return none;
+  const calendar = opts.seasonal !== undefined ? opts.seasonal : pooledSeasonalFactors(usable);
+
+  const each = usable.map((part) => {
+    const last = part.history[part.history.length - 1];
+    const fc = forecastMonthly(part.history, monthIndex(endYm) - monthIndex(last.ym), { seasonal: calendar, rampUp: part.rampUp, annualGrowth: opts.annualGrowth, integer: opts.integer });
+    const points = fc.points.map((p) => ({ ...p }));
+    if (opts.current && part.toDate != null && points[0]?.ym === opts.current.ym) {
+      points[0] = blendCurrentMonth(points[0], { toDate: part.toDate, progress: opts.current.progress, mode: opts.current.mode, previous: last.value, integer: opts.integer });
+    }
+    return { ...fc, points };
+  });
+  if (each.length === 1) return { ...each[0], parts: each };
+
+  // Month by month, the parts added up. The range adds up too: locations in the same market have good and bad months together.
+  const byMonth = new Map<string, ForecastPoint>();
+  for (const fc of each) {
+    for (const p of fc.points) {
+      const t = byMonth.get(p.ym);
+      if (t) {
+        t.value += p.value;
+        t.low += p.low;
+        t.high += p.high;
+      } else byMonth.set(p.ym, { ...p });
+    }
+  }
+  const points = [...byMonth.values()].sort((a, b) => a.ym.localeCompare(b.ym));
+  if (points.length === 0) return none;
+
+  const level = each.reduce((s, f) => s + f.level, 0);
+  const weighted = (pick: (f: Forecast) => number) => (level > 0 ? each.reduce((s, f) => s + f.level * pick(f), 0) / level : mean(each.map(pick)));
+  const sources = new Set(each.map((f) => f.seasonSource));
+  return {
+    method: each.some((f) => f.method === "seasonal") ? "seasonal" : each.some((f) => f.method === "trend") ? "trend" : "average",
+    seasonSource: sources.size === 1 ? each[0].seasonSource : each.some((f) => f.method === "seasonal") ? "blended" : "none",
+    settledMonths: Math.max(...each.map((f) => f.settledMonths)),
+    points,
+    level,
+    annualGrowth: weighted((f) => f.annualGrowth),
+    seasonal: flat.map((_, i) => weighted((f) => f.seasonal[i])),
+    noise: weighted((f) => f.noise),
+    months: Math.max(...each.map((f) => f.months)),
+    parts: each,
+  };
+}
+
+/**
+ * `backtest` for several parts: hide the last `holdout` months of each, forecast them from what came before
+ * (the calendar included, unless one is given), add the parts up and compare. A part is left out of both
+ * sides when it cannot be tested fairly: under six settled months before the hidden ones, or too few to
+ * work the way its forecast does now (a location forecast from its own year cannot be tested on months
+ * from before it had one). Null when none can.
+ */
+export function backtestParts(parts: ForecastPart[], holdout = 6, opts: { seasonal?: number[] | null; integer?: boolean } = {}): Backtest | null {
+  const of = parts.filter((p) => p.history.length > 0).length;
+  const trains = parts.filter((p) => p.history.length > holdout).map((p) => ({ part: p, train: { history: p.history.slice(0, p.history.length - holdout), rampUp: p.rampUp } }));
+  if (trains.length === 0) return null;
+  const calendar = opts.seasonal !== undefined ? opts.seasonal : pooledSeasonalFactors(trains.map((t) => t.train));
+  const rows = new Map<string, { ym: string; actual: number; forecast: number }>();
+  let tested = 0;
+  for (const { part, train } of trains) {
+    const fc = forecastMonthly(train.history, holdout, { seasonal: calendar, rampUp: train.rampUp, integer: opts.integer });
+    // Fair only with six settled months to go on, and the same way of working as the forecast in use.
+    const inUse = forecastMonthly(part.history, 1, { seasonal: calendar, rampUp: part.rampUp, skipSelfTest: true });
+    if (fc.settledMonths < 6 || fc.seasonSource !== inUse.seasonSource) continue;
+    tested++;
+    part.history.slice(-holdout).forEach((a, i) => {
+      const row = rows.get(a.ym) ?? { ym: a.ym, actual: 0, forecast: 0 };
+      row.actual += a.value;
+      row.forecast += fc.points[i]?.value ?? 0;
+      rows.set(a.ym, row);
+    });
+  }
+  if (tested === 0) return null;
+  const list = [...rows.values()].sort((a, b) => a.ym.localeCompare(b.ym));
+  const usable = list.filter((r) => r.actual > 0);
+  if (!usable.length) return null;
+  const actualTotal = usable.reduce((s, r) => s + r.actual, 0);
+  const forecastTotal = usable.reduce((s, r) => s + r.forecast, 0);
+  return {
+    months: holdout,
+    averageMissPct: (usable.reduce((s, r) => s + Math.abs(r.forecast - r.actual) / r.actual, 0) / usable.length) * 100,
+    totalMissPct: ((forecastTotal - actualTotal) / actualTotal) * 100,
+    rows: list,
+    tested,
+    of,
   };
 }
 
@@ -276,7 +536,15 @@ export function blendCurrentMonth(
   return { ym: point.ym, value: round(value), low: round(low), high: round(high) };
 }
 
-export type Backtest = { months: number; averageMissPct: number; totalMissPct: number; rows: { ym: string; actual: number; forecast: number }[] };
+export type Backtest = {
+  months: number;
+  averageMissPct: number;
+  totalMissPct: number;
+  rows: { ym: string; actual: number; forecast: number }[];
+  /** With several locations: how many could be tested, and how many there are. */
+  tested?: number;
+  of?: number;
+};
 
 /**
  * Hide the last `holdout` months, forecast them from what came before, and compare.

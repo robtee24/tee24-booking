@@ -1,13 +1,14 @@
 "use client";
 /**
- * Forecast explorer for the organization overview. The server sends the monthly history; the forecast is
- * worked out here, so changing the growth assumption redraws straight away.
+ * Forecast explorer for the overview. The server sends the monthly history; the forecast is worked out
+ * here, so changing the growth assumption redraws straight away. Each location is forecast on its own
+ * and "All locations" is those forecasts added up, so the locations always add up to it.
  */
 import { useMemo, useState } from "react";
 import { Card, CardHeader } from "@/components/ui";
 import { ForecastChart, type ForecastChartRow } from "@/components/ui/charts";
 import { CHART_COLORS } from "@/components/ui/charts/theme";
-import { backtest, blendCurrentMonth, forecastMonthly, monthIndex, monthLabel, yearTotals, type MonthValue } from "@/lib/forecast";
+import { RAMP_UP_MONTHS, backtestParts, forecastParts, monthIndex, monthLabel, yearTotals, type ForecastPart, type MonthValue } from "@/lib/forecast";
 import { FigureTable, Note, Stat } from "./parts";
 
 export type ForecastScope = {
@@ -17,6 +18,8 @@ export type ForecastScope = {
   history: MonthValue[];
   /** The current month so far (for a running total) or the figure as of now (for a head count). */
   toDate: number | null;
+  /** The locations behind it, each forecast on its own: one for a single location, all of them for the total. */
+  parts: ForecastPart[];
 };
 
 export type ForecastMetric = {
@@ -30,6 +33,10 @@ export type ForecastMetric = {
   color?: string;
   note?: string;
   scopes: ForecastScope[];
+  /** The time-of-year pattern of the whole business, which a location with a short record follows. */
+  season: number[] | null;
+  /** The same pattern as it stood before the months the forecast is checked against. */
+  seasonHeldOut: number[] | null;
 };
 
 const GROWTH_CHOICES: { key: string; label: string; value: number | null }[] = [
@@ -70,20 +77,13 @@ export function ForecastPanel({ metrics, currentYm, endYm, monthProgress }: { me
     if (!metric || !scope) return null;
     const history = scope.history;
     if (history.length === 0) return null;
-    const horizon = monthIndex(endYm) - monthIndex(history[history.length - 1].ym);
     const integer = metric.unit === "number";
-    // A location with under two years of history borrows the season of the whole business.
-    const whole = metric.scopes.find((s) => s.key === "all") ?? metric.scopes[0];
-    const wholeSeasonal = whole && whole !== scope && whole.history.length ? forecastMonthly(whole.history, 1, { skipSelfTest: true }).seasonal : null;
-    const borrowed = wholeSeasonal && wholeSeasonal.some((f) => f !== 1) ? wholeSeasonal : null;
-    const base = forecastMonthly(history, horizon, { seasonal: borrowed, integer });
-    const fc = growth == null ? base : forecastMonthly(history, horizon, { seasonal: borrowed, integer, annualGrowth: growth });
-    const points = fc.points.map((p) => ({ ...p }));
+    const opts = { seasonal: metric.season, integer, current: { ym: currentYm, progress: monthProgress, mode: metric.mode } };
+    const base = forecastParts(scope.parts, endYm, opts);
     // The month in progress leans on the pace so far, more so as the month goes on, and cannot finish below what is already in.
-    if (scope.toDate != null && points[0]?.ym === currentYm) {
-      points[0] = blendCurrentMonth(points[0], { toDate: scope.toDate, progress: monthProgress, mode: metric.mode, previous: history[history.length - 1].value, integer });
-    }
-    return { history, fc, base, points, years: yearTotals(history, points, metric.mode), test: backtest(history, 6, { seasonal: borrowed, integer }), borrowedSeason: fc.method === "seasonal" && history.length < 24 };
+    const fc = growth == null ? base : forecastParts(scope.parts, endYm, { ...opts, annualGrowth: growth });
+    const points = fc.points;
+    return { history, fc, base, points, years: yearTotals(history, points, metric.mode), test: backtestParts(scope.parts, 6, { seasonal: metric.seasonHeldOut, integer }) };
   }, [metric, scope, growth, currentYm, endYm, monthProgress]);
 
   if (!metric || !scope) return null;
@@ -136,6 +136,17 @@ export function ForecastPanel({ metrics, currentYm, endYm, monthProgress }: { me
   const ranked = fc.seasonal.map((f, i) => ({ f, name: MONTH_NAMES[i] })).sort((a, b) => b.f - a.f);
   const seasonal = fc.method === "seasonal";
   const current = points[0]?.ym === currentYm ? points[0] : null;
+  const several = fc.parts.length > 1;
+  // Opening months that fall inside the history shown, by location: "Louisville up to Oct '25".
+  const openings = scope.parts
+    .filter((p) => p.history.length > 0 && p.rampUp?.length)
+    .map((p) => `${several && p.label ? `${p.label} ` : ""}up to ${monthLabel(p.rampUp![p.rampUp!.length - 1])}`);
+  const settled = Math.min(...fc.parts.map((f) => f.settledMonths));
+  const seasonNote =
+    several ? " This is the locations together; each one follows its own pattern."
+    : fc.seasonSource === "blended" ? ` This location has one settled year, not yet the two it takes to trust its own pattern, so this is half its own last 12 months and half the pattern of the business as a whole.`
+    : fc.seasonSource === "borrowed" ? " This location has under a year of settled months, so the pattern of the business as a whole is used."
+    : "";
 
   return (
     <div className="space-y-4">
@@ -161,7 +172,7 @@ export function ForecastPanel({ metrics, currentYm, endYm, monthProgress }: { me
         </div>
         <Note>
           {growth == null
-            ? `Growth is taken from the last 12 months: ${Number(growthPct) >= 0 ? "+" : "−"}${Math.abs(Number(growthPct))}% over the coming year, fading after that.`
+            ? `Growth is taken from the last ${several || settled >= 12 ? 12 : Math.max(settled, 0)} months: ${Number(growthPct) >= 0 ? "+" : "−"}${Math.abs(Number(growthPct))}% over the coming year, fading after that.`
             : `Using your assumption of ${growth >= 0 ? "+" : "−"}${Math.abs(growth * 100).toFixed(0)}% a year. History alone points to ${Number(modelPct) >= 0 ? "+" : "−"}${Math.abs(Number(modelPct))}%.`}{" "}
           {metric.note}
         </Note>
@@ -197,12 +208,24 @@ export function ForecastPanel({ metrics, currentYm, endYm, monthProgress }: { me
             <li>
               <span className="font-medium text-apple-text">Time of year: </span>
               {seasonal
-                ? `${ranked.slice(0, 3).map((r) => `${r.name} ${Math.round(r.f * 100)}%`).join(", ")} of an average month at the top; ${ranked.slice(-3).reverse().map((r) => `${r.name} ${Math.round(r.f * 100)}%`).join(", ")} at the bottom.${result.borrowedSeason ? " This location has under two years of history, so the pattern of the whole business is used." : ""}`
+                ? `${ranked.slice(0, 3).map((r) => `${r.name} ${Math.round(r.f * 100)}%`).join(", ")} of an average month at the top; ${ranked.slice(-3).reverse().map((r) => `${r.name} ${Math.round(r.f * 100)}%`).join(", ")} at the bottom.${seasonNote}`
                 : "Not enough history to see a yearly pattern yet (two full years are needed), so every month is treated alike."}
             </li>
+            {openings.length > 0 && (
+              <li>
+                <span className="font-medium text-apple-text">Opening months: </span>
+                a new location takes about {RAMP_UP_MONTHS} months to reach normal trading, so {several ? `each location's first months (${openings.join(", ")})` : `the months ${openings[0]}`} are left out of the time of year, the direction and the range. They show how fast a location filled up, not what a normal month looks like.
+              </li>
+            )}
+            {several && (
+              <li>
+                <span className="font-medium text-apple-text">Adding up: </span>
+                each location is forecast on its own and the forecasts are added together, so the locations always add up to this figure.
+              </li>
+            )}
             <li>
               <span className="font-medium text-apple-text">Direction: </span>
-              {growth == null ? `the slope of the last 12 months, which fades out so one good year is not carried on forever.` : `your own figure, applied every year.`}
+              {growth == null ? `the slope of the last ${several || settled >= 12 ? "12" : Math.max(settled, 0)} ${several || settled >= 12 ? "" : "settled "}months once the time of year is taken out, which fades out so one good year is not carried on forever.` : `your own figure, applied every year.`}
             </li>
             {current && monthProgress >= 0.1 && (
               <li>
@@ -213,8 +236,10 @@ export function ForecastPanel({ metrics, currentYm, endYm, monthProgress }: { me
             <li>
               <span className="font-medium text-apple-text">Checked against the past: </span>
               {test
-                ? `hiding the last ${test.months} months and forecasting them from the months before, the months were off by ${test.averageMissPct.toFixed(0)}% on average and the total came out ${Math.abs(test.totalMissPct).toFixed(0)}% ${test.totalMissPct >= 0 ? "too high" : "too low"}. The likely range is set wide enough to cover a miss of that size.`
-                : "there is not enough history yet to test the method against months that have already happened, so treat the range as a rough guide."}
+                ? `hiding the last ${test.months} months and forecasting them from the months before, the months were off by ${test.averageMissPct.toFixed(0)}% on average and the total came out ${Math.abs(test.totalMissPct).toFixed(0)}% ${test.totalMissPct >= 0 ? "too high" : "too low"}. The likely range is set wide enough to cover a miss of that size.${test.tested != null && test.of != null && test.tested < test.of ? ` Only ${test.tested} of the ${test.of} locations could be checked this way; the other${test.of - test.tested === 1 ? " has" : "s have"} too few settled months.` : ""}`
+                : fc.seasonSource === "blended" && !several
+                  ? "not possible yet. This forecast leans on the location's one settled year, and hiding six months of it leaves too little to forecast the same way, so treat the range as a rough guide until there are 18 settled months."
+                  : "there is not enough history yet to test the method against months that have already happened, so treat the range as a rough guide."}
             </li>
           </ul>
           <Note>A forecast assumes nothing big changes: no new location, price change or closure. Use the growth buttons to see what such a change would do.</Note>

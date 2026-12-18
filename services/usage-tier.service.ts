@@ -15,7 +15,8 @@ export async function computeUsageTierSnapshots(now = new Date()) {
   const cutoff30 = new Date(now.getTime() - 30 * 86_400_000);
 
   const members = await prisma.member.findMany({
-    where: { status: { in: ["ACTIVE", "FROZEN"] } },
+    // Active members only: a frozen member cannot visit, and would drag every group's usual usage down.
+    where: { status: "ACTIVE" },
     select: {
       id: true,
       joinDate: true,

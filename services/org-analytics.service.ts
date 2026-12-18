@@ -19,19 +19,35 @@ import { COLLECTED_CHARGE_STATUSES, SETTLED_REFUND_STATUSES, sandboxLocationIds 
 
 const DAY_MS = 86_400_000;
 
-export type OrgLocation = { id: string; name: string; shortName: string; slug: string; timezone: string; disabled: boolean; city: string | null; state: string | null };
+export type OrgLocation = {
+  id: string; name: string; shortName: string; slug: string; timezone: string; disabled: boolean; city: string | null; state: string | null;
+  /** The month the doors opened, "YYYY-MM". Null when it has not been recorded. */
+  openedYm: string | null;
+};
 
 const inList = (ids: string[]) => Prisma.join(ids);
 
 /** The locations behind the ids, oldest first (the first one is HQ). */
 export async function getOrgLocations(locationIds: string[]): Promise<OrgLocation[]> {
   if (locationIds.length === 0) return [];
+  return findLocations({ id: { in: locationIds } });
+}
+
+/**
+ * Every location of the business, whoever is looking. Only for working out the time-of-year pattern a
+ * new location follows (twelve relative factors); none of their figures may be shown from this.
+ */
+export async function getAllOrgLocations(): Promise<OrgLocation[]> {
+  return findLocations({});
+}
+
+async function findLocations(where: Prisma.LocationWhereInput): Promise<OrgLocation[]> {
   const rows = await getPrisma().location.findMany({
-    where: { id: { in: locationIds } },
+    where,
     orderBy: { createdAt: "asc" },
-    select: { id: true, name: true, slug: true, timezone: true, disabled: true, city: true, state: true },
+    select: { id: true, name: true, slug: true, timezone: true, disabled: true, city: true, state: true, openedOn: true },
   });
-  return rows.map((l) => ({ ...l, shortName: l.name.replace(/^tee\s?24\s+/i, "") || l.name }));
+  return rows.map(({ openedOn, ...l }) => ({ ...l, shortName: l.name.replace(/^tee\s?24\s+/i, "") || l.name, openedYm: openedOn ? openedOn.toISOString().slice(0, 7) : null }));
 }
 
 /* ───────────────────────────── Revenue ─────────────────────────────────── */
@@ -265,18 +281,26 @@ export type MembershipRow = {
   planName: string;
   status: string;
   start: Date;
-  /** When the membership ended. Null while it is still running. */
+  /**
+   * When the membership stopped counting: the day it ended, or, for one that is frozen now, the day it
+   * was frozen. Null while it is running. A frozen membership counts again from its start once it resumes.
+   */
   end: Date | null;
   priceCents: number;
   cadence: string;
 };
 
-/** Every recurring membership ever held at the locations, except complimentary ones. */
+/**
+ * Every recurring membership ever held at the locations, except complimentary ones.
+ * A frozen member is not an active member: a membership that is frozen now stops on its freeze date.
+ */
 export async function getMemberships(locationIds: string[]): Promise<MembershipRow[]> {
   if (locationIds.length === 0) return [];
   return getPrisma().$queryRaw<MembershipRow[]>`
     select s."memberId" as "memberId", s."locationId" as "locationId", p.name as "planName", s.status::text as status, s."startDate" as start,
-           case when s.status::text = 'CANCELLED' then coalesce(s."cancelledAt", s."endDate", s."updatedAt") else null end as "end",
+           case when s.status::text = 'CANCELLED' then coalesce(s."cancelledAt", s."endDate", s."updatedAt")
+                when s.status::text = 'FROZEN' then least(greatest(coalesce(s."freezeStartDate", s."updatedAt"), s."startDate"), now())
+                else null end as "end",
            s."priceCents" as "priceCents", s."billingCadence" as cadence
     from "MembershipSubscription" s join "MembershipPlan" p on p.id = s."planId"
     where s."locationId" in (${inList(locationIds)}) and p."productType" = 'RECURRING' and s.status::text not in ('COMP', 'PENDING')`;
@@ -375,13 +399,13 @@ export function buildMembershipHistory(rows: MembershipRow[], now = new Date()):
   const byPlan = new Map<string, { plan: string; cents: number; members: number }>();
   const endingSoon = { count: 0, cents: 0 };
   for (const r of rows) {
-    if (r.end) continue;
     const cents = monthlyCents(r.priceCents, r.cadence);
     if (r.status === "FROZEN") {
       frozenCents += cents;
       frozenCount++;
       continue;
     }
+    if (r.end) continue;
     if (r.status === "CANCEL_SCHEDULED") {
       endingSoon.count++;
       endingSoon.cents += cents;

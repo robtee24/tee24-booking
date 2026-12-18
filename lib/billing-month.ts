@@ -1,11 +1,13 @@
 /**
  * Pure pieces of the billing "Month" page: which calendar month is being looked
- * at, and what its membership renewals have brought in, day by day. No database
+ * at, and what its membership dues have brought in, day by day. No database
  * or server imports, so all of it can be unit tested.
  *
- * Only membership renewals are looked at: money the club knew was coming on a
- * given day. A new membership, a day pass or a guest fee is never expected, so
- * those only show in what was taken that day.
+ * Membership dues are recurring revenue: renewals, each on the day it was due,
+ * and the first payment on a new membership on the day it started (a new
+ * member, or one coming back: a member from that day, renewing from the next month on). A first payment only counts
+ * once it is in hand, since nobody knows a sign-up is coming. A day pass or a
+ * guest fee is not dues, so those only show in what was taken that day.
  *
  * Expected is money that can be counted on: what has been collected and kept,
  * plus renewals that have not been charged yet. A renewal that is past due (the
@@ -74,10 +76,12 @@ const UNPAID = new Set(["SCHEDULED", "PAST_DUE", "FAILED"]);
 /** Unpaid because the payment did not go through, rather than not having been charged yet. */
 const PAYMENT_FAILED = new Set(["PAST_DUE", "FAILED"]);
 
-/** A renewal that has been invoiced. */
+/** A membership invoice: a renewal, or a new member's first payment. */
 export type RenewalInvoice = {
   /** The day it was due, YYYY-MM-DD. */
   dueDay: string;
+  /** The first payment on a new membership (a new or returning member), not a renewal. Counted only for what was paid and kept. */
+  first?: boolean;
   status: string;
   totalCents: number;
   /** Payments taken on it so far. */
@@ -87,14 +91,17 @@ export type RenewalInvoice = {
 };
 
 export type MonthFigures = {
-  /** Renewals due: invoiced ones and ones still to be billed. */
+  /** Membership payments due: renewals (invoiced, and still to be billed) and new members' first payments. */
   due: number;
   /** What all of them add up to, collected or not. The base for the collection rate, not what is expected. */
   dueCents: number;
   /** What can be counted on: collected and kept, plus not charged yet. Past due, written off and refunded renewals are left out. */
   expectedCents: number;
-  /** The money that came in on these renewals and was kept. */
+  /** The money that came in on these payments and was kept. */
   collectedCents: number;
+  /** First payments on new memberships, paid and kept. Already part of due, expected and collected. */
+  firstPayments: number;
+  firstPaymentCents: number;
   /** Invoiced and still unpaid. */
   owed: number;
   owedCents: number;
@@ -114,7 +121,7 @@ export type MonthFigures = {
 };
 
 export const NO_MONTH_FIGURES: MonthFigures = {
-  due: 0, dueCents: 0, expectedCents: 0, collectedCents: 0, owed: 0, owedCents: 0, failed: 0, failedCents: 0, writtenOff: 0, writtenOffCents: 0, refundedCents: 0, toBill: 0, toBillCents: 0, takenCents: 0,
+  due: 0, dueCents: 0, expectedCents: 0, collectedCents: 0, firstPayments: 0, firstPaymentCents: 0, owed: 0, owedCents: 0, failed: 0, failedCents: 0, writtenOff: 0, writtenOffCents: 0, refundedCents: 0, toBill: 0, toBillCents: 0, takenCents: 0,
 };
 
 export type MonthDayLine = MonthFigures & { day: string; future: boolean; isToday: boolean };
@@ -130,7 +137,7 @@ export type MonthSummary = {
 /**
  * Lays a month out day by day.
  *
- * - `invoices`: the month's renewal invoices, each on the day it was due.
+ * - `invoices`: the month's membership invoices (renewals and first payments), each on the day it was due.
  * - `toBill`: renewals with no invoice yet, on the day they are due.
  * - `money`: every payment (positive) and refund (negative) in the month, on the day it happened.
  *
@@ -149,7 +156,19 @@ export function summarizeMonth(input: {
   for (const inv of input.invoices) {
     const line = lines.get(inv.dueDay);
     if (!line || inv.totalCents <= 0) continue;
-    const collected = Math.max(0, Math.min(inv.totalCents, inv.paidCents) - Math.max(0, inv.refundedCents));
+    // What was paid and kept. A payment taken twice and sent back once still leaves the invoice paid.
+    const collected = Math.max(0, Math.min(inv.totalCents, inv.paidCents - Math.max(0, inv.refundedCents)));
+    if (inv.first) {
+      // A sign-up that was never paid, or was refunded in full, is not a member's dues: it is left out altogether.
+      if (collected <= 0) continue;
+      line.due += 1;
+      line.dueCents += collected;
+      line.collectedCents += collected;
+      line.expectedCents += collected;
+      line.firstPayments += 1;
+      line.firstPaymentCents += collected;
+      continue;
+    }
     const rest = inv.totalCents - collected;
     line.due += 1;
     line.dueCents += inv.totalCents;
@@ -197,7 +216,7 @@ export function summarizeMonth(input: {
   return { days, toDate: add(days.filter((d) => !d.future)), month: add(days) };
 }
 
-type Outcome = Pick<MonthFigures, "collectedCents" | "failedCents" | "writtenOffCents" | "refundedCents">;
+type Outcome = Pick<MonthFigures, "collectedCents" | "failedCents" | "writtenOffCents" | "refundedCents"> & Partial<Pick<MonthFigures, "firstPaymentCents">>;
 
 /** Charged, or tried, and not in hand: past due, written off, or refunded. Never part of expected. */
 export const notCollectedCents = (f: Omit<Outcome, "collectedCents">): number => f.failedCents + f.writtenOffCents + f.refundedCents;
@@ -205,8 +224,12 @@ export const notCollectedCents = (f: Omit<Outcome, "collectedCents">): number =>
 /** Not charged yet: renewals still to be billed, and invoices raised and waiting. Expected is collected plus this. */
 export const toComeCents = (f: Pick<MonthFigures, "toBillCents" | "owedCents" | "failedCents">): number => f.toBillCents + (f.owedCents - f.failedCents);
 
-/** Of the renewals that have been charged or tried, the share collected, 0–100. Null when none has been. */
+/**
+ * Of the renewals that have been charged or tried, the share collected, 0–100. Null when none has been.
+ * New members' first payments are left out: they are paid on the spot, so they say nothing about how renewals go.
+ */
 export const collectionRate = (f: Outcome): number | null => {
-  const tried = f.collectedCents + notCollectedCents(f);
-  return tried > 0 ? (f.collectedCents / tried) * 100 : null;
+  const renewals = f.collectedCents - (f.firstPaymentCents ?? 0);
+  const tried = renewals + notCollectedCents(f);
+  return tried > 0 ? (renewals / tried) * 100 : null;
 };

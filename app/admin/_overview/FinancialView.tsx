@@ -196,7 +196,7 @@ export async function FinancialView({ locations, now }: ViewProps) {
         <Card>
           <CardHeader
             title="Expected and collected this month"
-            subtitle={`${monthLongLabel(months[0].when.month)} · membership renewals: what has come in through ${dayShortLabel(months[0].when.today)} and what is still to be charged`}
+            subtitle={`${monthLongLabel(months[0].when.month)} · membership dues (renewals and the first payment on new memberships): what has come in through ${dayShortLabel(months[0].when.today)} and what is still to be charged`}
           />
           <div className="mt-3">
             <FigureTable
@@ -224,6 +224,7 @@ export async function FinancialView({ locations, now }: ViewProps) {
                         failedCents: sum((m) => m.summary.month.failedCents),
                         writtenOffCents: sum((m) => m.summary.month.writtenOffCents),
                         refundedCents: sum((m) => m.summary.month.refundedCents),
+                        firstPaymentCents: sum((m) => m.summary.month.firstPaymentCents),
                       };
                       const r = collectionRate(all);
                       return [
@@ -241,8 +242,8 @@ export async function FinancialView({ locations, now }: ViewProps) {
             />
           </div>
           <Note>
-            Expected is what has been collected on the month&apos;s renewals plus the renewals still to be charged. Not collected is past due, written off or refunded: it is never counted as expected.
-            Rate is collected as a share of the renewals charged so far. A member&apos;s first payment, day passes and guest fees are not renewals.
+            Expected is what has been collected on the month&apos;s membership dues plus the renewals still to be charged. Not collected is past due, written off or refunded: it is never counted as expected.
+            The first payment on a new membership, whether the member is new or coming back, counts as dues collected on the day it started. Rate is collected as a share of the renewals charged so far. Day passes and guest fees are not dues.
             All payments this month is everything taken, less refunds. Open a location for the day by day breakdown.
           </Note>
         </Card>

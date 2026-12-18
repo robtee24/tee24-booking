@@ -18,7 +18,8 @@ export default async function MembershipsPage({ params }: { params: Promise<{ sl
     prisma.membershipPlan.findMany({
       where: { OR: [{ organizationId: location.organizationId }, { organizationId: null }] },
       orderBy: [{ archived: "asc" }, { sortOrder: "asc" }, { name: "asc" }],
-      include: { _count: { select: { subscriptions: { where: { status: { in: ["ACTIVE", "FROZEN", "CANCEL_SCHEDULED", "FREEZE_SCHEDULED"] } } } } } },
+      // Members on the plan now. Frozen memberships are not active members, so they are not counted.
+      include: { _count: { select: { subscriptions: { where: { status: { in: ["ACTIVE", "CANCEL_SCHEDULED", "FREEZE_SCHEDULED"] } } } } } },
     }) as unknown as Promise<PlanRow[]>,
     subscriptionsByPlan({ locationId: location.id }),
     subscriptionStatusOverTime({ locationId: location.id, months: 12 }),

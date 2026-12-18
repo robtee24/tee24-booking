@@ -7,17 +7,20 @@
  * the Forecast tab, visits per member as on Visits and bays, lifetime value as on Financial.
  */
 import { toComeCents, type MonthFigures } from "@/lib/billing-month";
-import { addMonths, blendCurrentMonth, forecastMonthly, monthIndex, yearTotals, type MonthValue } from "@/lib/forecast";
+import { addMonths, forecastParts, monthIndex, yearTotals, type ForecastPart, type MonthValue } from "@/lib/forecast";
 
 /* ── This calendar month's recurring payments ───────────────────────────── */
 
 export type RecurringMonth = {
-  /** Renewals due in the month: already billed and still to come. */
+  /** Membership payments due in the month: renewals (billed and still to come) and new members' first payments. */
   due: number;
   /** What can be counted on for the month: collected, plus not charged yet. Past due, written off and refunded renewals are not in it. */
   expectedCents: number;
-  /** Money taken on this month's renewals and kept. */
+  /** Money taken on this month's renewals and new members' first payments, and kept. */
   collectedCents: number;
+  /** First payments on new memberships, paid and kept. Already part of due, expected and collected. */
+  firstPayments: number;
+  firstPaymentCents: number;
   /** Renewals due this month whose payment did not go through and that are still unpaid (past due). Not part of expected. */
   failed: number;
   failedCents: number;
@@ -29,13 +32,15 @@ export type RecurringMonth = {
   refundedCents: number;
 };
 
-/** Adds up the locations' months. Only renewals due in the month count, so a balance left over from an earlier month never does. */
+/** Adds up the locations' months. Only dues that fell in the month count, so a balance left over from an earlier month never does. */
 export function recurringThisMonth(months: Array<{ month: MonthFigures }>): RecurringMonth {
-  const t: RecurringMonth = { due: 0, expectedCents: 0, collectedCents: 0, failed: 0, failedCents: 0, toComeCents: 0, writtenOffCents: 0, refundedCents: 0 };
+  const t: RecurringMonth = { due: 0, expectedCents: 0, collectedCents: 0, firstPayments: 0, firstPaymentCents: 0, failed: 0, failedCents: 0, toComeCents: 0, writtenOffCents: 0, refundedCents: 0 };
   for (const { month } of months) {
     t.due += month.due;
     t.expectedCents += month.expectedCents;
     t.collectedCents += month.collectedCents;
+    t.firstPayments += month.firstPayments;
+    t.firstPaymentCents += month.firstPaymentCents;
     t.failed += month.failed;
     t.failedCents += month.failedCents;
     t.toComeCents += toComeCents(month);
@@ -68,17 +73,24 @@ export type YearOutlook = {
  * `history` is finished months, oldest first, no gaps; `toDate` is the current month so far.
  * Null when there is no finished month to forecast from.
  */
-export function yearOutlook(input: { history: MonthValue[]; currentYm: string; toDate: number; progress: number }): YearOutlook | null {
+export function yearOutlook(input: {
+  history: MonthValue[];
+  currentYm: string;
+  toDate: number;
+  progress: number;
+  /** The locations behind `history`, each forecast on its own and added up, as on the Forecast tab. Left out, `history` is forecast as one. */
+  parts?: ForecastPart[];
+  /** The time-of-year pattern a location with a short record follows (see `forecastParts`). */
+  seasonal?: number[] | null;
+}): YearOutlook | null {
   const { history, currentYm } = input;
   if (history.length === 0) return null;
   const year = Number(currentYm.slice(0, 4));
   const last = history[history.length - 1];
   const horizon = monthIndex(`${year}-12`) - monthIndex(last.ym);
   if (horizon <= 0) return null;
-  const points = forecastMonthly(history, horizon).points.map((p) => ({ ...p }));
-  if (points[0]?.ym === currentYm) {
-    points[0] = blendCurrentMonth(points[0], { toDate: input.toDate, progress: input.progress, mode: "sum", previous: last.value });
-  }
+  const parts = input.parts ?? [{ history, toDate: input.toDate }];
+  const points = forecastParts(parts, `${year}-12`, { seasonal: input.seasonal, current: { ym: currentYm, progress: input.progress, mode: "sum" } }).points;
   const row = yearTotals(history, points, "sum").find((y) => y.year === year);
   if (!row) return null;
   return { year, expected: row.total, low: row.low, high: row.high, finished: row.actual, finishedMonths: row.actualMonths, forecast: row.forecast, forecastMonths: row.forecastMonths };

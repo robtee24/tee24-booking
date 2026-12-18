@@ -130,7 +130,8 @@ export async function memberGrowth(opts: { locationId: string; months: number })
 /** Subscription counts grouped by plan name. */
 export async function subscriptionsByPlan(opts: { locationId: string }) {
   const subs = await getPrisma().membershipSubscription.findMany({
-    where: { locationId: opts.locationId, status: { in: ["ACTIVE", "FROZEN"] } },
+    // Members on each plan now. A frozen membership is not an active one, so it is left out.
+    where: { locationId: opts.locationId, status: { in: ["ACTIVE", "CANCEL_SCHEDULED", "FREEZE_SCHEDULED"] } },
     select: { plan: { select: { name: true } } },
   });
   const byPlan = new Map<string, number>();

@@ -149,9 +149,64 @@ describe("summarizeMonth", () => {
   });
 });
 
+describe("a new member's first payment", () => {
+  const days = daysOfMonth("2026-12");
+  const first = (dueDay: string, totalCents: number, paidCents: number, refundedCents = 0, status = "PAID") => ({ dueDay, status, totalCents, paidCents, refundedCents, first: true });
+
+  it("counts as membership dues collected on the day they joined, and so as expected", () => {
+    const s = summarizeMonth({
+      days,
+      today: "2026-12-13",
+      invoices: [
+        { dueDay: "2026-12-02", status: "PAID", totalCents: 10000, paidCents: 10000, refundedCents: 0 },
+        first("2026-12-05", 12500, 12500),
+        first("2026-12-05", 6000, 6000),
+      ],
+      toBill: [{ day: "2026-12-20", cents: 10000 }],
+      money: [],
+    });
+    expect(s.days.find((d) => d.day === "2026-12-05")).toMatchObject({ due: 2, collectedCents: 18500, expectedCents: 18500, firstPayments: 2, firstPaymentCents: 18500 });
+    expect(s.month).toMatchObject({ due: 4, dueCents: 38500, collectedCents: 28500, expectedCents: 38500, firstPayments: 2, firstPaymentCents: 18500 });
+    expect(toComeCents(s.month)).toBe(10000);
+  });
+
+  it("is left out when the sign-up was never paid or was refunded in full: nobody was expecting it", () => {
+    const s = summarizeMonth({
+      days,
+      today: "2026-12-13",
+      invoices: [first("2026-12-05", 12500, 0, 0, "FAILED"), first("2026-12-06", 12500, 0, 0, "SCHEDULED"), first("2026-12-07", 12500, 12500, 12500, "REFUNDED"), first("2026-12-08", 12500, 0, 0, "CANCELLED")],
+      toBill: [],
+      money: [],
+    });
+    expect(s.month).toMatchObject({ due: 0, dueCents: 0, expectedCents: 0, collectedCents: 0, failed: 0, failedCents: 0, owed: 0, writtenOffCents: 0, refundedCents: 0, firstPayments: 0 });
+  });
+
+  it("is counted once when the card was charged twice and one charge was sent back", () => {
+    const s = summarizeMonth({ days, today: "2026-12-13", invoices: [first("2026-12-12", 10600, 21200, 10600)], toBill: [], money: [] });
+    expect(s.month).toMatchObject({ due: 1, collectedCents: 10600, expectedCents: 10600, firstPaymentCents: 10600, refundedCents: 0 });
+  });
+
+  it("counts only what was kept of a part refund", () => {
+    const s = summarizeMonth({ days, today: "2026-12-13", invoices: [first("2026-12-12", 10000, 10000, 4000, "PARTIALLY_REFUNDED")], toBill: [], money: [] });
+    expect(s.month).toMatchObject({ due: 1, dueCents: 6000, collectedCents: 6000, expectedCents: 6000, refundedCents: 0 });
+  });
+});
+
+describe("a renewal charged twice", () => {
+  it("is still collected once the second charge has been sent back", () => {
+    const s = summarizeMonth({ days: daysOfMonth("2026-12"), today: "2026-12-13", invoices: [{ dueDay: "2026-12-02", status: "PAID", totalCents: 10000, paidCents: 20000, refundedCents: 10000 }], toBill: [], money: [] });
+    expect(s.month).toMatchObject({ dueCents: 10000, collectedCents: 10000, expectedCents: 10000, refundedCents: 0 });
+  });
+});
+
 describe("collectionRate", () => {
   it("is collected over everything charged or tried, and nothing when nothing has been", () => {
     expect(collectionRate({ collectedCents: 32000, failedCents: 10000, writtenOffCents: 6000, refundedCents: 16000 })).toBe(50);
     expect(collectionRate({ collectedCents: 0, failedCents: 0, writtenOffCents: 0, refundedCents: 0 })).toBeNull();
+  });
+
+  it("is about renewals: first payments are paid on the spot and are left out", () => {
+    expect(collectionRate({ collectedCents: 52000, firstPaymentCents: 20000, failedCents: 10000, writtenOffCents: 6000, refundedCents: 16000 })).toBe(50);
+    expect(collectionRate({ collectedCents: 20000, firstPaymentCents: 20000, failedCents: 0, writtenOffCents: 0, refundedCents: 0 })).toBeNull();
   });
 });

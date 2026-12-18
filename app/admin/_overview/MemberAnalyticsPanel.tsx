@@ -167,7 +167,7 @@ export function MemberAnalyticsPanel({ locations, data }: { locations: OrgLocati
         <div className="mt-4">
           <AreaChart data={membersChart} xKey="label" series={series} stacked showLegend={many} height={280} />
         </div>
-        <Note>Frozen memberships are counted; complimentary ones are not. The current month is to date.</Note>
+        <Note>Frozen and complimentary memberships are not counted: a membership stops counting on the day it is frozen and counts again once it resumes. The current month is to date.</Note>
       </Card>
 
       <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
@@ -258,7 +258,7 @@ export function MemberAnalyticsPanel({ locations, data }: { locations: OrgLocati
         </div>
         <Note>
           New is a person&apos;s first membership{many ? " at a location" : " here"}; returning is someone starting again after more than {RETURN_GAP_DAYS} days away. A change of plan, or a lapse of {RETURN_GAP_DAYS} days or less, is the same
-          membership carrying on. Churn is the members who left as a share of the members the month started with.{many ? " A member who moves from one location to another counts as leaving one and joining the other, so the locations add up to these figures." : ""}
+          membership carrying on. A membership that is frozen now is counted under Left in the month it was frozen. Churn is the members who left as a share of the members the month started with.{many ? " A member who moves from one location to another counts as leaving one and joining the other, so the locations add up to these figures." : ""}
         </Note>
       </Card>
 

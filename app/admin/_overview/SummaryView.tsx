@@ -8,16 +8,16 @@ import { LocationRowActions } from "@/components/admin/staff/LocationRowActions"
 import { rangeBounds, rangeDates, type RangeKey } from "@/components/admin/staff/DateRangeSelect";
 import { adminRoutes } from "@/lib/admin/routes";
 import { collectionRate } from "@/lib/billing-month";
-import { addMonths, blendCurrentMonth, fillMonths, forecastMonthly, monthLabel, trimLeadingZeros, ymOf, type MonthValue } from "@/lib/forecast";
+import { addMonths, forecastParts, monthLabel, ymOf, type MonthValue } from "@/lib/forecast";
 import { memberLifetimeValue, recurringThisMonth, visitsPerMember, yearOutlook } from "@/lib/overview-summary";
 import { getBillingMonth, type BillingMonth } from "@/services/billing-month.service";
 import { getScheduledThisMonth } from "@/services/dashboard.service";
 import {
-  buildMembershipHistory, firstTimeMembersBetween, getMemberships, getOutstanding, getRevenueByMonth, getStatusCounts, getTodayStats, getVisitPatterns, getVisitsByMonth, monthProgress, sumByMonth,
+  buildMembershipHistory, firstTimeMembersBetween, getAllOrgLocations, getMemberships, getOutstanding, getRevenueByMonth, getStatusCounts, getTodayStats, getVisitPatterns, getVisitsByMonth, monthProgress, sumByMonth,
   type MembershipRow, type RevenueMonthRow, type StatusCounts, type TodayStats, type VisitMonthRow, type VisitPatterns,
 } from "@/services/org-analytics.service";
 import { getRevenue, NO_REVENUE, type RevenueTotals } from "@/services/revenue.service";
-import { lastMonths, locationSeries, safe, stackByLocation, type ViewProps } from "./shared";
+import { addUpParts, forecastPart, lastMonths, locationMonths, locationSeries, safe, seasonCalendars, stackByLocation, type ViewProps } from "./shared";
 
 const EMPTY_TODAY: TodayStats = { visitsToday: new Map(), leads30d: new Map(), unassignedLeads30d: 0, atRisk: new Map() };
 const EMPTY_PATTERNS: VisitPatterns = { byHour: [], byDay: [], days: 30 };
@@ -34,7 +34,7 @@ export async function SummaryView({ locations, now, range, viewHref, scope = "or
 
   const noRevenue = { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() };
 
-  const [revenue, pending, status, today, revRows, memberships, patterns, outstanding, billing, visitMonths] = await Promise.all([
+  const [revenue, pending, status, today, revRows, memberships, patterns, outstanding, billing, visitMonths, everyLocation] = await Promise.all([
     safe("revenue", () => getRevenue({ locationIds: ids, start: bounds.start, end: bounds.end }), noRevenue),
     showPending ? safe("scheduled", () => getScheduledThisMonth(ids, now), { cents: 0, count: 0 }) : Promise.resolve({ cents: 0, count: 0 }),
     safe("status", () => getStatusCounts(ids), new Map<string, StatusCounts>()),
@@ -46,6 +46,7 @@ export async function SummaryView({ locations, now, range, viewHref, scope = "or
     // This calendar month's renewals, one location at a time (each on its own clock): the figures on Billing → Month.
     Promise.all(locations.map((l) => safe(`month ${l.slug}`, () => getBillingMonth({ locationId: l.id, now }), null as BillingMonth | null))),
     safe("visits by month", () => getVisitsByMonth(ids), { rows: [] as VisitMonthRow[], uniqueMembers: [] as MonthValue[] }),
+    safe("every location", () => getAllOrgLocations(), locations),
   ]);
 
   const history = buildMembershipHistory(memberships, now);
@@ -92,18 +93,20 @@ export async function SummaryView({ locations, now, range, viewHref, scope = "or
   const visits30 = patterns.byDay.reduce((s, d) => s + d.visits, 0);
   const visits7 = patterns.byDay.filter((d) => d.day >= new Date(now.getTime() - 7 * 86_400_000).toISOString().slice(0, 10)).reduce((s, d) => s + d.visits, 0);
 
-  // A first look at what is coming: the next three months of revenue.
-  const netDone = sumByMonth(revRows, (r) => (r.grossCents - r.refundedCents) / 100).filter((m) => m.ym < currentYm);
-  // Every month from the first to last month, so a month with no payments counts as zero instead of being skipped.
-  const netByMonth = netDone.length ? trimLeadingZeros(fillMonths(netDone, netDone[0].ym, addMonths(currentYm, -1))) : [];
-  const outlook = forecastMonthly(netByMonth, 3, { integer: true });
-  // The month in progress leans on the pace so far (the same figure the Forecast view shows).
-  if (outlook.points[0]?.ym === currentYm && netByMonth.length) {
-    const toDate = sumByMonth(revRows, (r) => (r.grossCents - r.refundedCents) / 100).find((m) => m.ym === currentYm)?.value ?? 0;
-    outlook.points[0] = blendCurrentMonth(outlook.points[0], { toDate, progress: monthProgress(now), mode: "sum", previous: netByMonth[netByMonth.length - 1].value, integer: true });
-  }
+  // A first look at what is coming: the next three months of revenue, worked out as on the Forecast tab.
+  // Each location is forecast on its own (its opening months left out) and the forecasts are added up;
+  // the month in progress leans on the pace so far.
+  const net = (r: RevenueMonthRow) => (r.grossCents - r.refundedCents) / 100;
+  const revenueParts = locations.map((l) => forecastPart(l, locationMonths(revRows, net, l.id), currentYm));
+  // A location with a short record follows the time-of-year pattern of the whole business.
+  const everyone = everyLocation.length ? everyLocation : locations;
+  const revEveryone = everyone.every((l) => ids.includes(l.id)) ? revRows : await safe("revenue by month, every location", () => getRevenueByMonth(everyone.map((l) => l.id)), revRows);
+  const { season } = seasonCalendars(everyone.map((l) => forecastPart(l, locationMonths(revEveryone, net, l.id), currentYm)));
+  const netByMonth = addUpParts(revenueParts);
+  const thisMonth = { ym: currentYm, progress: monthProgress(now), mode: "sum" as const };
+  const outlook = forecastParts(revenueParts, addMonths(currentYm, 2), { integer: true, seasonal: season, current: thisMonth });
 
-  // This calendar month's recurring payments: renewals due in the month, and what has become of them.
+  // This calendar month's recurring payments: renewals due in the month and the first payment on new memberships, and what has become of them.
   // Expected is what is in hand plus what is still to be charged; a past due renewal is never counted on.
   const billingMonths = billing.filter((m): m is BillingMonth => m != null);
   const hasMonth = billingMonths.length > 0;
@@ -117,8 +120,8 @@ export async function SummaryView({ locations, now, range, viewHref, scope = "or
   const thisYear = Number(currentYm.slice(0, 4));
   // The year so far: the year's months added up, each on its club's calendar, as on the Financial tab.
   const ytdCents = revRows.reduce((s, r) => (r.ym.startsWith(`${thisYear}-`) ? s + r.grossCents - r.refundedCents : s), 0);
-  const netToDate = sumByMonth(revRows, (r) => (r.grossCents - r.refundedCents) / 100).find((m) => m.ym === currentYm)?.value ?? 0;
-  const yearForecast = yearOutlook({ history: netByMonth.map((m) => ({ ym: m.ym, value: Math.round(m.value) })), currentYm, toDate: Math.round(netToDate), progress: monthProgress(now) });
+  const netToDate = revenueParts.reduce((s, p) => s + (p.toDate ?? 0), 0);
+  const yearForecast = yearOutlook({ history: netByMonth, currentYm, toDate: netToDate, progress: monthProgress(now), parts: revenueParts, seasonal: season });
   // Never less than what has already been collected.
   const yearExpectedCents = yearForecast ? Math.max(yearForecast.expected * 100, ytdCents) : null;
 
@@ -145,7 +148,7 @@ export async function SummaryView({ locations, now, range, viewHref, scope = "or
         <Kpi
           label={`Recurring revenue expected · ${monthName}`}
           value={hasMonth ? usd(recurring.expectedCents) : "—"}
-          hint={hasMonth ? `${usd(recurring.collectedCents)} collected${recurring.toComeCents > 0 ? ` + ${usd(recurring.toComeCents)} still to be charged` : ""} · past due not counted` : "Could not be loaded"}
+          hint={hasMonth ? [`${usd(recurring.collectedCents)} collected${recurring.toComeCents > 0 ? ` + ${usd(recurring.toComeCents)} still to be charged` : ""}`, recurring.firstPayments > 0 ? `${usd(recurring.firstPaymentCents)} of it from ${num(recurring.firstPayments)} new membership${recurring.firstPayments === 1 ? "" : "s"}` : null, "past due not counted"].filter(Boolean).join(" · ") : "Could not be loaded"}
           href={viewHref("financial")}
         />
         <Kpi
@@ -212,7 +215,7 @@ export async function SummaryView({ locations, now, range, viewHref, scope = "or
           <div className="mt-4">
             <LineChart data={memberChart} xKey="label" series={[...(locations.length > 1 ? [{ key: "total", label: "All locations", color: CHART_COLORS.gray }] : []), ...series]} showLegend={locations.length > 1} height={260} />
           </div>
-          <Note>Frozen memberships are counted. The current month is to date.</Note>
+          <Note>Frozen memberships are not counted. The current month is to date.</Note>
         </Card>
       </div>
 
@@ -224,7 +227,7 @@ export async function SummaryView({ locations, now, range, viewHref, scope = "or
       </Card>
 
       <Card padded={false}>
-        <CardHeader title={org ? "By location" : "At a glance"} subtitle={`Revenue and new members for ${rangeLabel} · recurring expected is ${monthName}'s renewals, past due left out · everything else as of now`} className="p-5 pb-3" />
+        <CardHeader title={org ? "By location" : "At a glance"} subtitle={`Revenue and new members for ${rangeLabel} · recurring expected is ${monthName}'s renewals and new memberships, past due left out · everything else as of now`} className="p-5 pb-3" />
         {locations.length === 0 ? (
           <p className="px-5 pb-5 text-apple-sm text-apple-text-tertiary">No locations accessible.</p>
         ) : (

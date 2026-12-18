@@ -19,6 +19,8 @@ export type LocationSettings = {
   zip?: string | null;
   country?: string | null;
   timezone?: string | null;
+  /** The day the doors opened, as the server sends it (an ISO date or timestamp). */
+  openedOn?: string | null;
   logoUrl?: string | null;
   latitude?: number | null;
   longitude?: number | null;

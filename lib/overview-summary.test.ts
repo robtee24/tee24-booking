@@ -34,6 +34,8 @@ describe("recurringThisMonth", () => {
       // 16,000 in hand and 26,000 not charged yet. The 16,000 past due, 6,000 written off and 6,000 refunded are not expected.
       expectedCents: 42000,
       collectedCents: 16000,
+      firstPayments: 0,
+      firstPaymentCents: 0,
       failed: 2,
       failedCents: 16000,
       toComeCents: 26000,

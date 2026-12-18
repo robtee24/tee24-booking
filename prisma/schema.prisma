@@ -88,6 +88,8 @@ model Location {
   name                           String
   slug                           String        @unique
   disabled                       Boolean       @default(false)
+  /// The day the doors opened. Forecasts leave the first six months after it out of what they are fitted on.
+  openedOn                       DateTime?     @db.Date
   bookingNote                    String?
   passAccessUrl                  String?
   open24Hours                    Boolean       @default(false)

@@ -42,6 +42,8 @@ type Draft = {
   zip: string;
   country: string;
   timezone: string;
+  /** "YYYY-MM-DD", or empty when it has not been recorded. */
+  openedOn: string;
   logoUrl: string;
   disabled: boolean;
   latitude: string;
@@ -61,6 +63,7 @@ function fromData(d: LocationSettings): Draft {
     zip: d.zip ?? "",
     country: d.country ?? "US",
     timezone: d.timezone ?? "America/New_York",
+    openedOn: d.openedOn ? String(d.openedOn).slice(0, 10) : "",
     logoUrl: d.logoUrl ?? "",
     disabled: Boolean(d.disabled),
     latitude: d.latitude != null ? String(d.latitude) : "",
@@ -115,6 +118,7 @@ export function DetailsSettings({
         zip: d.zip.trim() || null,
         country: d.country.trim() || null,
         timezone: d.timezone.trim(),
+        openedOn: d.openedOn.trim() || null,
         logoUrl: d.logoUrl.trim() || null,
         latitude: lat,
         longitude: lng,
@@ -153,6 +157,10 @@ export function DetailsSettings({
             />
           </div>
           <Field label="Timezone" value={COMMON_TIMEZONES.find((t) => t.value === data.timezone)?.label ?? data.timezone} />
+          <Field
+            label="Opened"
+            value={data.openedOn ? new Date(`${String(data.openedOn).slice(0, 10)}T12:00:00Z`).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" }) : null}
+          />
           <Field
             label="Logo"
             value={
@@ -238,6 +246,9 @@ export function DetailsSettings({
                     <option value="__custom__">Other (enter IANA name)…</option>
                   </Select>
                 )}
+              </div>
+              <div className="sm:col-span-3">
+                <Input label="Opened" type="date" value={d.openedOn} onChange={(e) => set("openedOn", e.target.value)} hint="The day the doors opened. Forecasts leave the first six months after it out, as the location was still filling up." />
               </div>
             </div>
           </div>

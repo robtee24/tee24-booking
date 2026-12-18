@@ -2,9 +2,10 @@
  * Billing → Month: for one location, what was expected against what was collected,
  * day by day and for the month, and what the month's payments were for.
  *
- * Expected is membership renewals, each on the day it was due: renewals already
- * invoiced (paid or not), plus, for the current month, renewals that have no
- * invoice yet. Collected is the money taken on those invoices, less refunds.
+ * Expected is membership dues: renewals, each on the day it was due (already
+ * invoiced, paid or not, plus, for the current month, renewals that have no
+ * invoice yet), and new members' first payments on the day they joined, once
+ * paid. Collected is the money taken on those invoices, less refunds.
  * "Taken" is every payment that day less refunds, counted exactly as on the Today
  * page and every other admin screen (services/revenue.service.ts).
  *
@@ -77,14 +78,15 @@ export async function getBillingMonth(input: { locationId: string; month?: strin
     const kind = categorizePayment({
       description: inv.description ?? inv.subscription?.plan.name,
       productType: inv.subscription?.plan.productType,
-      // A membership's first invoice is a new membership, not a renewal anyone was expecting.
+      // A membership's first invoice is a new member's first payment, not a renewal.
       startedThatDay: started != null && (utcDay(started) === dueDay || ymdInTz(started, found.timezone) === dueDay),
     });
-    if (kind !== "Renewals") continue;
+    if (kind !== "Renewals" && kind !== "New memberships") continue;
     if (inv.id.startsWith("gdi_") || inv.adminNotes?.startsWith("GymDesk invoice")) fromGymDesk += 1;
     const refundRows = inv.charges.reduce((s, c) => s + c.refunds.reduce((x, r) => x + r.amountCents, 0), 0);
     renewals.push({
       dueDay,
+      first: kind === "New memberships",
       status: inv.status,
       totalCents: inv.totalCents,
       paidCents: inv.charges.reduce((s, c) => s + c.amountCents, 0),

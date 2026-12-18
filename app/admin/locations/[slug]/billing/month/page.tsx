@@ -32,7 +32,7 @@ export default async function BillingMonthPage({ params, searchParams }: { param
     <div className="space-y-6">
       <PageHeader
         title={when.isCurrent ? "This month" : monthLongLabel(when.month)}
-        description={`${when.isCurrent ? `${monthLongLabel(when.month)} · ` : ""}What renewals have brought in, what was not collected and what is still expected, day by day and for the month.`}
+        description={`${when.isCurrent ? `${monthLongLabel(when.month)} · ` : ""}What membership dues have brought in, what was not collected and what is still expected, day by day and for the month.`}
         actions={<MonthPicker month={when.month} thisMonth={when.thisMonth} prev={when.prev} next={when.next} basePath={adminRoutes.loc.billing.month(slug)} options={options} />}
       />
       <BillingMonthView data={data} />
