@@ -40,7 +40,7 @@ import { adminNotify } from "@/lib/admin-notify";
 import { emitMemberEvent } from "@/lib/events";
 import { isMigrationFrozen } from "@/lib/migration-freeze";
 import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
-import { addPeriods, guestCentsFor, guestTotalsCents, maxGuestsFor, membershipDisplayName, promoTagLabel } from "@/lib/membership-pricing";
+import { addPeriods, guestCentsFor, guestTotalsCents, maxGuestsFor, membershipDisplayName, promoTagLabel, isRecurringMembership } from "@/lib/membership-pricing";
 import { computeDiscountCents, findRecurringDiscountsForMember, redeemDiscountForMember, stackedDiscountCents } from "@/services/discount.service";
 import { splitDiscountCents, switchDiscountLabel, type SwitchDiscountInput, type SwitchDiscountTerms, type SwitchDiscountTiming } from "@/lib/switch-discounts";
 import { backdatedStart, type SwitchStart } from "@/lib/switch-start";
@@ -488,6 +488,8 @@ async function computeChange(
   if (isMigrationFrozen()) requestReason = "Online plan changes open soon — for now a team member will apply this for you.";
   else if (!ACTIVE_FOR_CHANGE.has(sub.status)) requestReason = sub.status === "FROZEN" ? "Your membership is frozen. Ask the front desk to resume it before changing plans." : sub.status === "CANCEL_SCHEDULED" ? "Your membership is set to end. Ask the front desk to undo the cancellation first." : sub.status === "PENDING" ? "Your first payment hasn't cleared yet." : "This membership can't be changed online.";
   else if (sub.plan.productType !== "RECURRING") requestReason = "Day passes can't be changed online.";
+  // A gift or other prepaid block has no renewal to change at and no card behind it.
+  else if (!isRecurringMembership(sub.billingCadence, sub.plan.productType)) requestReason = "This membership was paid for up front, so it can't be changed online. A team member will help you.";
 
   const period = currentPeriod(sub, now);
   const location = await prisma.location.findUnique({ where: { id: sub.locationId }, select: { taxRateBps: true, timezone: true } });
@@ -596,7 +598,7 @@ async function computeChange(
  */
 export async function listSwitchOptions(memberId: string, now = new Date()): Promise<SwitchOption[]> {
   const sub = await loadSub(memberId);
-  if (!sub || sub.billedToMemberId || sub.plan.productType !== "RECURRING") return [];
+  if (!sub || sub.billedToMemberId || !isRecurringMembership(sub.billingCadence, sub.plan.productType)) return [];
   const { plans } = await listSelfServicePlans(memberId);
   const built = await Promise.all(plans.map(async (plan): Promise<SwitchOption | null> => {
     const guestCount = plan.id === sub.planId ? sub.guestCount : Math.min(sub.guestCount, plan.maxGuests);

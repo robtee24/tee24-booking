@@ -124,5 +124,7 @@ export async function loadSignupProps({ formSlug, sp, staging = false }: { formS
       referralCode,
       square,
       staging,
+      // The link and the code on a gift certificate open the form ready to redeem it.
+      giftEntry: sp.gift === "1",
   };
 }

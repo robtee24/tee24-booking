@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { familyAddonFor, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
+import { familyAddonFor, isRecurringMembership, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
 import { getPrisma } from "@/lib/db";
 import { Card, CardHeader, Money, StatusBadge } from "@/components/ui";
 import { getCurrentMember, getMemberSession } from "@/lib/member-session";
@@ -15,7 +15,11 @@ export default async function PortalMembershipPage() {
   if (!member) return null;
   const { sub, openInvoice, lastPaid, history, pendingChange } = await getMembershipOverview(member.id);
   const canRequest = session?.role !== "IMPERSONATED";
-  const familyAddon = sub ? familyAddonFor(sub.plan) : null;
+  // A gift (or any membership paid for up front) doesn't renew: there is no price per month to show and nothing to switch or add to.
+  const renews = sub ? isRecurringMembership(sub.billingCadence, sub.plan.productType) : false;
+  const prepaid = !!sub && sub.plan.productType === "RECURRING" && !renews;
+  const giftFrom = prepaid ? (await getPrisma().giftCertificate.findFirst({ where: { redeemedSubscriptionId: sub!.id }, select: { buyerName: true } }))?.buyerName ?? null : null;
+  const familyAddon = sub && !prepaid ? familyAddonFor(sub.plan) : null;
   const familyCount = sub && familyAddon && !sub.billedToMemberId
     ? await getPrisma().membershipSubscription.count({ where: { familyOfSubscriptionId: sub.id, status: { in: ["PENDING", "ACTIVE", "CANCEL_SCHEDULED", "FROZEN"] } } })
     : 0;
@@ -46,15 +50,15 @@ export default async function PortalMembershipPage() {
               </div>
               <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-apple-sm">
                 <dt className="text-apple-text-secondary">Price</dt>
-                <dd className="text-right"><Money cents={sub.priceCents} /> / {sub.billingCadence.toLowerCase()}</dd>
+                <dd className="text-right">{prepaid ? (giftFrom ? `A gift from ${giftFrom}, paid in full` : "Paid in full") : <><Money cents={sub.priceCents} /> / {sub.billingCadence.toLowerCase()}</>}</dd>
                 <dt className="text-apple-text-secondary">Guests</dt>
                 <dd className="text-right">{sub.guestCount > 0 ? `${sub.guestCount} complimentary guest${sub.guestCount === 1 ? "" : "s"} every visit` : "Member only"}</dd>
                 <dt className="text-apple-text-secondary">Started</dt>
                 <dd className="text-right">{sub.startDate.toLocaleDateString()}</dd>
                 {sub.paidThroughDate && (
                   <>
-                    <dt className="text-apple-text-secondary">Paid through</dt>
-                    <dd className="text-right">{sub.paidThroughDate.toLocaleDateString()}</dd>
+                    <dt className="text-apple-text-secondary">{prepaid ? "Ends" : "Paid through"}</dt>
+                    <dd className="text-right">{sub.paidThroughDate.toLocaleDateString()}{prepaid ? " (doesn't renew)" : ""}</dd>
                   </>
                 )}
                 {sub.nextInvoiceDate && sub.status === "ACTIVE" && (
@@ -107,7 +111,20 @@ export default async function PortalMembershipPage() {
 
       {switchOptions.length > 0 && <SwitchMembership options={switchOptions} canRequest={canRequest} pendingPlanId={pendingChange?.planId ?? null} />}
 
-      {sub && (
+      {sub && prepaid && (
+        <Card>
+          <CardHeader title={giftFrom ? "About your gift" : "About your membership"} />
+          <p className="mt-2 text-apple-sm text-apple-text-secondary">
+            {giftFrom ? "Your gift membership" : "Your membership"} is paid in full{sub.paidThroughDate ? <> and ends by itself on {sub.paidThroughDate.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}</> : null}.
+            Nothing will be charged and there is nothing to cancel.
+          </p>
+          <p className="mt-2 text-apple-sm text-apple-text-secondary">
+            Want to keep playing after that, add a guest, or change anything before then? Ask the front desk and we&apos;ll set it up.
+          </p>
+        </Card>
+      )}
+
+      {sub && !prepaid && (
         <MembershipActions
           showSwitch={switchOptions.length === 0}
           canRequest={canRequest}
@@ -116,7 +133,7 @@ export default async function PortalMembershipPage() {
           currentGuestCount={sub.guestCount}
           maxGuests={maxGuestsFor(sub.plan)}
           frozen={sub.status === "FROZEN"}
-          recurring={sub.plan.productType === "RECURRING"}
+          recurring={renews}
           family={family}
         />
       )}

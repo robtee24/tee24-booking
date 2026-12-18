@@ -33,4 +33,4 @@ export function bookingUrl(locationSlug?: string | null): string {
 }
 
 /** Paths that belong to the member-facing site (used by middleware to redirect off the reservations host). */
-export const MEMBER_PATH_PREFIXES = ["/signup", "/signup-staging", "/daypass", "/pay", "/sign", "/portal"] as const;
+export const MEMBER_PATH_PREFIXES = ["/signup", "/signup-staging", "/daypass", "/pay", "/sign", "/portal", "/gift", "/redeem"] as const;

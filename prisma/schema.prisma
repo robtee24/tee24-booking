@@ -2137,6 +2137,61 @@ model SaleLineItem {
   product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
 }
 
+/// A membership or day pass bought for someone else on the public gift page (/gift).
+/// The buyer pays up front (a Sale, with the card Charge); the recipient redeems it by
+/// signing up with the mobile number it was bought for: nothing to pay, no card needed,
+/// and a gifted membership ends by itself after the months that were paid for.
+/// Not to be confused with GiftCard, the stored-value card sold at the counter.
+model GiftCertificate {
+  id               String    @id @default(cuid())
+  /// Printed on the certificate as "GC-1042".
+  number           Int       @unique @default(autoincrement())
+  /// Unguessable key for the buyer's confirmation page and the PDF.
+  token            String    @unique
+  /// One per checkout attempt, sent by the browser, so a retried or double-clicked payment can't sell (or charge) twice.
+  attemptId        String    @unique
+  organizationId   String?
+  locationId       String
+  planId           String
+  /// The plan's name and kind when it was bought, in case the plan is renamed later.
+  planName         String
+  productType      String
+  guestCount       Int       @default(0)
+  /// Months of membership paid for; null for a day pass.
+  months           Int?
+  /// Price of one month (or one pass) including guests, before tax.
+  unitCents        Int
+  subtotalCents    Int
+  taxCents         Int       @default(0)
+  surchargeCents   Int       @default(0)
+  totalCents       Int
+  recipientName    String
+  /// E.164. The gift is found by this number when the recipient signs up.
+  recipientPhone   String
+  message          String?
+  buyerName        String
+  buyerEmail       String
+  buyerPhone       String?
+  // STATUS: PENDING (payment in progress) | PAID (waiting to be redeemed) | REDEEMED | REFUNDED | VOID
+  status           String    @default("PENDING")
+  saleId           String?
+  chargeId         String?
+  paidAt           DateTime?
+  expiresAt        DateTime?
+  redeemedAt       DateTime?
+  redeemedMemberId String?
+  redeemedSubscriptionId String?
+  /// The day the gifted membership or pass runs out, set when it is redeemed.
+  redeemedEndsAt   DateTime?
+  adminNote        String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([recipientPhone, status])
+  @@index([locationId, createdAt])
+  @@index([redeemedSubscriptionId])
+}
+
 model GiftCard {
   id                String    @id @default(cuid())
   organizationId    String?

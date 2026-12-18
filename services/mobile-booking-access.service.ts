@@ -42,6 +42,8 @@ export type BookingAccess = {
 
 const ACTIVE = new Set(["ACTIVE", "COMP", "CANCEL_SCHEDULED"]);
 const RECURRING = new Set(["RECURRING", "COMP"]);
+/** Renews (or is complimentary), as opposed to a pass or a membership paid for up front (a gift), which is good only through its end date. */
+const renews = (s: { billingCadence: string; plan: { productType: string } }) => RECURRING.has(s.plan.productType) && !(s.plan.productType === "RECURRING" && s.billingCadence.toUpperCase() === "ONE_OFF");
 
 export async function getBookingAccess(memberId: string, forDate: Date = new Date()): Promise<BookingAccess> {
   const prisma = getPrisma();
@@ -62,7 +64,7 @@ export async function getBookingAccess(memberId: string, forDate: Date = new Dat
     // A pass bought ahead for a later reservation doesn't cover an earlier day.
     if (passNotStartedYet(s, forDate)) return false;
     // Passes / one-offs are only good through their paid-through date.
-    if (!RECURRING.has(s.plan.productType) && s.paidThroughDate && s.paidThroughDate.getTime() < now) return false;
+    if (!renews(s) && s.paidThroughDate && s.paidThroughDate.getTime() < now) return false;
     return true;
   });
   const live = allLive[0];
@@ -75,7 +77,7 @@ export async function getBookingAccess(memberId: string, forDate: Date = new Dat
   const guests = { included: includedGuests(live), unlimited: allLive.some((s) => s.plan.bayUnlimitedGuests === true), extraFeeCents: GUEST_PLAY_FEE_CENTS, unauthorizedFeeCents: UNAUTHORIZED_GUEST_FEE_CENTS, maxExtra: MAX_EXTRA_GUESTS };
 
   if (live) {
-    const validThrough = live.status === "CANCEL_SCHEDULED" ? live.cancelScheduledFor : !RECURRING.has(live.plan.productType) ? live.paidThroughDate : null;
+    const validThrough = live.status === "CANCEL_SCHEDULED" ? live.cancelScheduledFor : !renews(live) ? live.paidThroughDate : null;
     return {
       eligible: true,
       reason: "ACTIVE",
@@ -91,7 +93,7 @@ export async function getBookingAccess(memberId: string, forDate: Date = new Dat
   // Not eligible — work out why and what to offer.
   const frozen = subs.find((s) => s.status === "FROZEN");
   const pending = subs.find((s) => s.status === "PENDING");
-  const expiredPass = subs.find((s) => ACTIVE.has(s.status) && !RECURRING.has(s.plan.productType));
+  const expiredPass = subs.find((s) => ACTIVE.has(s.status) && !renews(s));
   const reason: AccessReason = frozen ? "FROZEN" : pending ? "PENDING_PAYMENT" : expiredPass ? "EXPIRED" : "NO_MEMBERSHIP";
 
   const copy: Record<AccessReason, { title: string; message: string }> = {

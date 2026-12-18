@@ -22,6 +22,9 @@ import { BAY_PARTY_LIMIT, MEMBER_DURATIONS, createMemberBooking } from "@/servic
 import { keepAlive } from "@/lib/background";
 import { applyOnFile, findReturningMember } from "@/services/signup-returning.service";
 import { signupInvoiceDescription } from "@/lib/signup-invoice";
+import { claimGift, findRedeemableGift, recordGiftRedemption, releaseGift } from "@/services/gift.service";
+import { certificateNumber, giftMembershipEnd } from "@/lib/gift";
+import { adminNotify } from "@/lib/admin-notify";
 
 const GENDERS = new Set(["MALE", "FEMALE", "OTHER", "UNSPECIFIED"]);
 
@@ -61,6 +64,12 @@ export const dynamic = "force-dynamic";
  * reservation, and once the payment clears the reservation is made and returned
  * as `booking`. If the bay was taken in the meantime the response carries
  * `bookingError` instead and the pass stays valid for that day.
+ *
+ * Redeeming a gift certificate: the body carries `giftId` (from /api/signup/returning,
+ * which finds the gift bought for the verified mobile number). The plan and guests then
+ * come from the gift, never from the form; no discount, family add-on or card applies;
+ * nothing is charged. A gifted membership is a prepaid block: it starts today, never
+ * renews and ends by itself after the months that were bought.
  *
  * GET /api/signup?formSlug=&planId=&guestCount=&code=     → discount code preview
  * GET /api/signup?formSlug=&planId=&guestCount=&promoId=  → signup promotion preview
@@ -102,6 +111,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  // A gift certificate taken for this signup, and whether the membership it pays for has started.
+  let claimedGift: { id: string; number: number; locationId: string; organizationId: string | null } | null = null;
+  let giftRedeemed = false;
   try {
     const body = await req.json();
     const prisma = getPrisma();
@@ -133,6 +145,24 @@ export async function POST(req: NextRequest) {
     }
     const returning = lookup.kind === "returning" ? lookup : null;
     if (returning) applyOnFile(body, returning);
+
+    // A gift certificate bought for this number decides the plan and guests, and is paid in full.
+    // It is looked up again here by the verified number, so the id from the form can't pick someone else's.
+    const gift = body.giftId ? await findRedeemableGift(location.id, verifiedPhone) : null;
+    if (body.giftId && (!gift || gift.id !== String(body.giftId))) {
+      return NextResponse.json({ error: "That gift certificate is no longer available. Refresh the page and verify your number again." }, { status: 409 });
+    }
+    if (gift) {
+      body.planId = gift.planId;
+      body.guestCount = gift.guestCount;
+      body.discountCode = null;
+      body.discountCodes = [];
+      body.promoDiscountId = null;
+      body.promoDiscountIds = [];
+      body.familyMembers = [];
+      body.sourceId = null;
+      body.useCardOnFile = false;
+    }
     const cardOnFile = body.useCardOnFile === true ? returning?.card ?? null : null;
     if (body.useCardOnFile === true && !cardOnFile) {
       return NextResponse.json({ error: "We couldn't find a card on file for you. Enter a card to continue." }, { status: 400 });
@@ -193,9 +223,10 @@ export async function POST(req: NextRequest) {
 
     const plan = await prisma.membershipPlan.findUnique({ where: { id: planId } });
     if (!plan) return NextResponse.json({ error: "Plan not found" }, { status: 404 });
-    if (plan.cancelOfferOnly) return NextResponse.json({ error: "Plan not available on this form" }, { status: 400 });
+    // A gift is honoured for the plan it was bought for, even if the form has stopped selling that plan since.
+    if (!gift && plan.cancelOfferOnly) return NextResponse.json({ error: "Plan not available on this form" }, { status: 400 });
     const allowed = (form.allowedPlanIds as string[] | null) ?? null;
-    if (allowed && allowed.length && !allowed.includes(plan.id)) return NextResponse.json({ error: "Plan not available on this form" }, { status: 400 });
+    if (!gift && allowed && allowed.length && !allowed.includes(plan.id)) return NextResponse.json({ error: "Plan not available on this form" }, { status: 400 });
 
     // Waivers configured on the form must be signed inline, unless a returning member's signed copy is already on file.
     const requiredDocs = requiredDocIds.length ? await prisma.document.findMany({ where: { id: { in: requiredDocIds }, active: true } }) : [];
@@ -220,11 +251,11 @@ export async function POST(req: NextRequest) {
     // Location pricing override
     const override = await prisma.membershipPricingOverride.findUnique({ where: { planId_locationId: { planId: plan.id, locationId: location.id } } });
     const basePriceCents = override?.priceCents ?? plan.priceCents;
-    const signupFeeCents = override?.signupFeeCents ?? plan.signupFeeCents;
+    const signupFeeCents = gift ? 0 : override?.signupFeeCents ?? plan.signupFeeCents;
 
     // Guests: "+ Guest" add-on on memberships, tiered guest pricing on day passes
     const guestCount = Math.max(0, Math.floor(Number(guestCountRaw ?? 0)) || 0);
-    if (guestCount > maxGuestsFor(plan)) return NextResponse.json({ error: `${plan.name} allows up to ${maxGuestsFor(plan)} guest${maxGuestsFor(plan) === 1 ? "" : "s"}` }, { status: 400 });
+    if (!gift && guestCount > maxGuestsFor(plan)) return NextResponse.json({ error: `${plan.name} allows up to ${maxGuestsFor(plan)} guest${maxGuestsFor(plan) === 1 ? "" : "s"}` }, { status: 400 });
     const guestCents = guestCentsFor(plan, guestCount);
     const priceCents = basePriceCents + guestCents;
     const displayName = membershipDisplayName(plan.name, guestCount, plan.productType);
@@ -275,7 +306,7 @@ export async function POST(req: NextRequest) {
         applied.push({ discount: v.discount, promo: null });
       }
     }
-    if (form.autoApplyDiscountId && !seenDiscountIds.has(form.autoApplyDiscountId)) {
+    if (!gift && form.autoApplyDiscountId && !seenDiscountIds.has(form.autoApplyDiscountId)) {
       const auto = await prisma.discount.findUnique({ where: { id: form.autoApplyDiscountId } });
       if (auto?.active) {
         const v = await validateDiscount(auto.code, { planId: plan.id, signupFormId: form.id, organizationId: location.organizationId });
@@ -296,7 +327,9 @@ export async function POST(req: NextRequest) {
     const discountCents = stackedDiscountCents(applied.map((a) => a.discount), priceCents);
     const promos = applied.filter((a) => a.promo).map((a) => a.promo!);
     const promo = promos[0] ?? null; // kept on the subscription for the admin "promo" tag
-    const isRecurringPlan = isRecurringCadence(plan.billingCadence) && plan.productType === "RECURRING";
+    // A gifted membership is prepaid for a set number of months, so it is not billed like a recurring one.
+    const giftedMonths = gift && isRecurringCadence(plan.billingCadence) && plan.productType === "RECURRING" ? Math.max(1, gift.months ?? 1) : null;
+    const isRecurringPlan = !giftedMonths && isRecurringCadence(plan.billingCadence) && plan.productType === "RECURRING";
     const commitmentMonths = isRecurringPlan ? promos.reduce<number | null>((m, p) => (p.commitmentMonths && p.commitmentMonths > (m ?? 0) ? p.commitmentMonths : m), null) : null;
     const earlyCancelFeeCents = commitmentMonths
       ? Math.min(discountCents, promos.filter((p) => p.commitmentMonths && p.earlyCancelPolicy !== "NONE").reduce((sum, p) => sum + computeDiscountCents(p, priceCents), 0))
@@ -376,6 +409,12 @@ export async function POST(req: NextRequest) {
         return { bookingError: e instanceof Error ? e.message : "We couldn't hold that bay." };
       }
     };
+
+    // Everything has been checked: take the gift, so two signups can never spend the same one.
+    if (gift) {
+      if (!(await claimGift(gift.id))) return NextResponse.json({ error: "This gift certificate has already been redeemed." }, { status: 409 });
+      claimedGift = { id: gift.id, number: gift.number, locationId: location.id, organizationId: location.organizationId };
+    }
 
     // Optional referrer lookup
     const referrer = referralCode
@@ -508,8 +547,9 @@ export async function POST(req: NextRequest) {
         startDate,
         priceCents,
         signupFeeCents,
-        billingCadence: plan.billingCadence,
+        billingCadence: giftedMonths ? "ONE_OFF" : plan.billingCadence,
         autoRenew: isRecurringPlan,
+        ...(giftedMonths ? { paidThroughDate: giftMembershipEnd(periodStart, giftedMonths), endDate: giftMembershipEnd(periodStart, giftedMonths), nextInvoiceDate: null } : {}),
         guestCount,
         guestCents,
         promoDiscountId: promo?.id ?? null,
@@ -539,9 +579,11 @@ export async function POST(req: NextRequest) {
       primaryForFamily.familyAccountId = primaryForFamily.familyAccountId ?? (await prisma.member.findUnique({ where: { id: member.id }, select: { familyAccountId: true } }))?.familyAccountId ?? null;
     }
     // One-off plans (passes, prepaid blocks) are good for plan.durationDays, not a billing period.
-    const oneOffPaidThrough = !isRecurringCadence(plan.billingCadence) || plan.productType !== "RECURRING"
-      ? new Date(periodStart.getTime() + Math.max(1, plan.durationDays ?? 30) * 86_400_000)
-      : null;
+    const oneOffPaidThrough = giftedMonths
+      ? giftMembershipEnd(periodStart, giftedMonths)
+      : !isRecurringCadence(plan.billingCadence) || plan.productType !== "RECURRING"
+        ? new Date(periodStart.getTime() + Math.max(1, plan.durationDays ?? 30) * 86_400_000)
+        : null;
     const fixOneOffDates = async () => {
       if (!oneOffPaidThrough) return;
       await prisma.membershipSubscription.update({ where: { id: sub.id }, data: { paidThroughDate: oneOffPaidThrough, endDate: oneOffPaidThrough, nextInvoiceDate: null, autoRenew: false } });
@@ -550,8 +592,12 @@ export async function POST(req: NextRequest) {
     // First invoice: first period + signup fee (− discount, + tax, + surcharge when paying by card)
     const squareReady = await isSquareConfigured(location.id);
     const payingByCard = squareReady && (Boolean(sourceId) || Boolean(cardOnFile));
-    const lines = [{ description: oneOffPaidThrough ? plan.name : `${plan.name} — first ${plan.billingCadence === "YEARLY" ? "year" : plan.billingCadence === "WEEKLY" ? "week" : "month"}`, unitCents: basePriceCents }];
-    if (guestCents > 0) lines.push({ description: `Guest add-on — ${guestLineLabel(guestCount, plan.productType)}`, unitCents: guestCents });
+    // A gift was paid for when it was bought (it is under Sales), so this invoice is for nothing:
+    // one line saying what was redeemed, at no charge, rather than a price with a discount against it.
+    const lines = gift
+      ? [{ description: `${displayName}${giftedMonths ? ` — ${giftedMonths} month${giftedMonths === 1 ? "" : "s"}` : ""}, gift certificate ${certificateNumber(gift.number)} from ${gift.buyerName}`, unitCents: 0 }]
+      : [{ description: oneOffPaidThrough ? plan.name : `${plan.name} — first ${plan.billingCadence === "YEARLY" ? "year" : plan.billingCadence === "WEEKLY" ? "week" : "month"}`, unitCents: basePriceCents }];
+    if (!gift && guestCents > 0) lines.push({ description: `Guest add-on — ${guestLineLabel(guestCount, plan.productType)}`, unitCents: guestCents });
     for (const fc of familyCreated) lines.push({ description: fc.lineLabel, unitCents: fc.priceCents });
     if (signupFeeCents > 0) lines.push({ description: "Signup fee", unitCents: signupFeeCents });
     const invoice = await createInvoice({
@@ -621,7 +667,7 @@ export async function POST(req: NextRequest) {
       entityType: "MembershipSubscription",
       entityId: sub.id,
       after: { memberId: member.id, planId: plan.id, status: "PENDING", invoiceId: invoice.id },
-      metadata: { signupFormId: form.id, utm, referralCode, discountCodes: applied.map((a) => a.discount.code), promoDiscountIds: promos.map((p) => p.id), guestCount, familyMemberIds: familyCreated.map((f) => f.member.id), commitmentMonths, payingByCard, returningMember: Boolean(returning), cardOnFile: Boolean(cardOnFile) },
+      metadata: { signupFormId: form.id, utm, referralCode, giftCertificateId: gift?.id ?? null, discountCodes: applied.map((a) => a.discount.code), promoDiscountIds: promos.map((p) => p.id), guestCount, familyMemberIds: familyCreated.map((f) => f.member.id), commitmentMonths, payingByCard, returningMember: Boolean(returning), cardOnFile: Boolean(cardOnFile) },
     });
 
     await emitMemberEvent("member.signup", {
@@ -669,7 +715,10 @@ export async function POST(req: NextRequest) {
     if (invoice.totalCents <= 0) {
       const { onInvoicePaid } = await import("@/services/billing.service");
       await onInvoicePaid(invoice.id, { paidCents: 0, method: "COMP", receipt: false });
+      // The membership is live from here, so the gift is spent whatever happens next.
+      if (gift) giftRedeemed = true;
       await fixOneOffDates();
+      if (gift) await recordGiftRedemption(gift.id, { memberId: member.id, subscriptionId: sub.id, endsAt: oneOffPaidThrough }).catch((e) => console.error("[signup] gift redemption record failed", gift.id, e));
       return NextResponse.json({ ok: true, memberId: member.id, subscriptionId: sub.id, invoiceId: invoice.id, paid: true, payUrl, redirectUrl, familyMemberIds: familyCreated.map((f) => f.member.id), ...(await reserve(member.id)) });
     }
 
@@ -690,5 +739,20 @@ export async function POST(req: NextRequest) {
   } catch (e: unknown) {
     console.error("[signup] error", e);
     return NextResponse.json({ error: e instanceof Error ? e.message : "Server error" }, { status: 500 });
+  } finally {
+    // The signup stopped before the gifted membership started: the certificate goes back to being
+    // unused, and the team is told, because an account may have been left half set up.
+    if (claimedGift && !giftRedeemed) {
+      await releaseGift(claimedGift.id);
+      void adminNotify({
+        organizationId: claimedGift.organizationId,
+        locationId: claimedGift.locationId,
+        kind: "integration.alert",
+        severity: "WARN",
+        title: `Gift certificate ${certificateNumber(claimedGift.number)} could not be redeemed`,
+        body: "Someone tried to redeem it on the signup form and the signup did not finish. The certificate is still unused. Check for a half-finished account under their number and help them complete it.",
+        data: { giftCertificateId: claimedGift.id },
+      });
+    }
   }
 }

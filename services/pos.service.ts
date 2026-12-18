@@ -18,6 +18,7 @@ import { audit } from "@/lib/audit";
 import { emitMemberEvent } from "@/lib/events";
 import { getSquareCreds, publicConfigFromCreds, squareCreatePayment, squareCreateRefund, squareSupportsCardEntry } from "@/lib/square";
 import { addCredit, getCreditBalanceCents } from "@/services/billing.service";
+import { onGiftSaleRefunded } from "@/services/gift.service";
 import { sendSaleReceipt, type ReceiptLocation } from "@/lib/pos-receipt";
 import { computeSaleTotals } from "@/components/admin/sales/pos-math";
 import type {
@@ -823,6 +824,9 @@ export async function refundSale(
     },
     include: { lineItems: true },
   });
+
+  // A gift certificate whose sale is refunded in full can no longer be redeemed.
+  if (isVoid || fullyRefunded) await onGiftSaleRefunded(sale.id);
 
   void audit({
     organizationId: loc.organizationId, actorId: actor.id, action: "billing.refund", entityType: "Sale", entityId: sale.id,

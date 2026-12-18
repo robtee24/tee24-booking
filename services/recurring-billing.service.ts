@@ -206,8 +206,10 @@ export async function expireLapsedOneOffSubscriptions(now = new Date()): Promise
     await prisma.membershipSubscription.update({ where: { id: sub.id }, data: { status: "CANCELLED", cancelledAt: now, endDate: sub.paidThroughDate ?? now, autoRenew: false } });
     expired.push(sub.id);
     void audit({ action: "membership.cancel-immediate", entityType: "MembershipSubscription", entityId: sub.id, metadata: { reason: "one-off plan lapsed", paidThroughDate: sub.paidThroughDate } });
-    // A lapsed guest pass leaves a guest, never an "active member" with nothing live.
-    if (isGuestPlan(sub.plan)) await settleAfterSubscriptionEnded(sub.memberId, { subscriptionId: sub.id, plan: sub.plan }).catch(() => undefined);
+    // A lapsed guest pass leaves a guest, never an "active member" with nothing live. The same goes for a
+    // membership given as a gift: when its months are up the person becomes a past member, free to rejoin.
+    const gifted = !isGuestPlan(sub.plan) && (await prisma.giftCertificate.count({ where: { redeemedSubscriptionId: sub.id } }).catch(() => 0)) > 0;
+    if (isGuestPlan(sub.plan) || gifted) await settleAfterSubscriptionEnded(sub.memberId, { subscriptionId: sub.id, plan: sub.plan }).catch(() => undefined);
     const desired = await computeDesiredAccessState(sub.memberId);
     void applyAccessState(sub.memberId, desired);
   }

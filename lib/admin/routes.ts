@@ -149,6 +149,7 @@ export const adminRoutes = {
       productNew: (slug: string) => `/admin/locations/${enc(slug)}/sales/products/new`,
       productDetail: (slug: string, id: string) => `/admin/locations/${enc(slug)}/sales/products/${enc(id)}`,
       giftCards: (slug: string) => `/admin/locations/${enc(slug)}/sales/gift-cards`,
+      giftCertificates: (slug: string) => `/admin/locations/${enc(slug)}/sales/gift-certificates`,
       report: (slug: string) => `/admin/locations/${enc(slug)}/sales/report`,
     },
 
@@ -322,6 +323,7 @@ export const LOCATION_NAV: NavSection[] = [
       { label: "Sales history", href: adminRoutes.loc.sales.list },
       { label: "Products", href: adminRoutes.loc.sales.products, keywords: "inventory items" },
       { label: "Gift cards", href: adminRoutes.loc.sales.giftCards },
+      { label: "Gift certificates", href: adminRoutes.loc.sales.giftCertificates, keywords: "gifted membership day pass present redeem" },
       { label: "Sales report", href: adminRoutes.loc.sales.report },
     ],
   },
@@ -530,6 +532,7 @@ export const SEGMENT_LABELS: Record<string, string> = {
   sales: "Sales",
   products: "Products",
   "gift-cards": "Gift cards",
+  "gift-certificates": "Gift certificates",
   report: "Report",
   inbox: "Inbox",
   invoices: "Invoices",

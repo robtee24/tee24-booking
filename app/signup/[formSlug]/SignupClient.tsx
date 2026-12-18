@@ -5,7 +5,8 @@ import { Button, Card, CardHeader, Input, Money, Select } from "@/components/ui"
 import { CardForm } from "@/components/payments/CardForm";
 import { SignaturePad, type SignaturePadHandle } from "@/components/portal/SignaturePad";
 import type { SquarePublicConfig } from "@/lib/square";
-import { BadgePercent, Camera, Check, ChevronRight, CreditCard, FileCheck, RefreshCw, ShieldCheck, Upload, UserPlus, Users, X } from "lucide-react";
+import { BadgePercent, Camera, Check, ChevronRight, CreditCard, FileCheck, Gift, RefreshCw, ShieldCheck, Upload, UserPlus, Users, X } from "lucide-react";
+import type { GiftOffer } from "@/services/gift.service";
 import { familyAddonFor, familyMemberCents, guestCentsFor, guestIncrementCents, guestTierCents, maxGuestsFor, membershipDisplayName, type SignupPromo } from "@/lib/membership-pricing";
 import { FamilyMemberFields, familyDraftValid, newFamilyDraft, type FamilyDraft } from "./FamilyMemberFields";
 import { ageFromDob, digitsOnly, escapeHtml, fileToPhotoDataUrl, fileToUploadDataUrl, formatPhone } from "./photo-utils";
@@ -56,6 +57,8 @@ export type SignupFormProps = {
   staging?: boolean;
   /** Shown inside the reservation flow: a new guest fills this in, pays, and the bay is reserved. */
   booking?: SignupBookingContext;
+  /** Opened from a gift certificate (?gift=1): start by verifying the mobile number the gift was bought for. */
+  giftEntry?: boolean;
 };
 type FormProps = SignupFormProps;
 
@@ -124,10 +127,10 @@ function cadenceLabel(p: Plan) {
   if (p.billingCadence === "ONE_OFF") return p.durationDays ? `${p.durationDays} days` : "one-time";
   return `/ ${p.billingCadence.toLowerCase()}`;
 }
-export function SignupClient({ form, plans, promos, customFields, documents, utm, referralCode: refFromUrl, square, staging = false, booking }: FormProps) {
+export function SignupClient({ form, plans, promos, customFields, documents, utm, referralCode: refFromUrl, square, staging = false, booking, giftEntry = false }: FormProps) {
   const stagingQs = staging ? "&staging=1" : "";
-  // Reserving a bay: the day pass is already picked, so start on "Your info".
-  const [step, setStep] = useState<Step>(booking ? 2 : 1);
+  // Reserving a bay: the day pass is already picked, so start on "Your info". Redeeming a gift: the gift decides the plan.
+  const [step, setStep] = useState<Step>(booking || giftEntry ? 2 : 1);
   const [selectedPlanId, setSelectedPlanId] = useState(() => (booking ? plans.find((p) => p.productType === "DAY_PASS")?.id : null) ?? form.defaultPlanId ?? plans[0]?.id ?? "");
   const [guestCount, setGuestCount] = useState(() => {
     if (!booking) return 0;
@@ -181,19 +184,36 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   const [hasMembership, setHasMembership] = useState(false);
   const [payWithSavedCard, setPayWithSavedCard] = useState(true);
   const [lookingUp, setLookingUp] = useState(Boolean(booking));
+  // A gift certificate bought for the verified number: it sets the plan and guests, and nothing is charged.
+  const [gift, setGift] = useState<GiftOffer | null>(null);
+  const [giftDeclined, setGiftDeclined] = useState(false);
+  const [giftElsewhere, setGiftElsewhere] = useState<{ locationName: string; redeemUrl: string; summary: string } | null>(null);
+  const [clubPhone, setClubPhone] = useState<string | null>(null);
+  const applyGift = React.useCallback((g: GiftOffer) => {
+    setGiftDeclined(false);
+    setSelectedPlanId(g.plan.id);
+    setGuestCount(g.guestCount);
+    setPromoIds([]);
+    setAppliedCodes([]);
+    setFamily([]);
+  }, []);
   const lookUpReturning = React.useCallback(async (phone: string, token: string) => {
     setLookingUp(true);
     try {
       const res = await fetch("/api/signup/returning", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ formSlug: form.slug, phone, phoneToken: token, staging }) });
       const json = await res.json().catch(() => ({}));
       setHasMembership(json.status === "current");
+      setGift(json.gift ?? null);
+      setGiftElsewhere(json.giftElsewhere ?? null);
+      setClubPhone(json.clubPhone ?? null);
+      if (json.gift && json.status !== "current") applyGift(json.gift);
       setReturning(json.status === "returning" ? { firstName: json.firstName ?? "", lastName: json.lastName ?? "", emailHint: json.emailHint ?? null, onFile: json.onFile, signedDocumentIds: json.signedDocumentIds ?? [], minor: !!json.minor, card: json.card ?? null } : null);
     } catch {
       // Not knowing is fine: the form just asks for everything.
     } finally {
       setLookingUp(false);
     }
-  }, [form.slug, staging]);
+  }, [form.slug, staging, applyGift]);
   const bookingPhone = booking?.phone;
   const bookingToken = booking?.phoneToken;
   React.useEffect(() => {
@@ -234,7 +254,16 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
     }
   }, [refFromUrl]);
 
-  const plan = useMemo(() => plans.find((p) => p.id === selectedPlanId), [plans, selectedPlanId]);
+  const giftOn = !!gift && !giftDeclined && !hasMembership;
+  // The gift's plan is used as it was bought, even if this form no longer lists it.
+  const plan = useMemo(() => plans.find((p) => p.id === selectedPlanId) ?? (giftOn && gift.plan.id === selectedPlanId ? (gift.plan as Plan) : undefined), [plans, selectedPlanId, giftOn, gift]);
+  const fallbackPlanId = form.defaultPlanId ?? plans[0]?.id ?? "";
+  /** Stop using the gift for this signup (it stays unused, for later). */
+  function setGiftAside() {
+    setGiftDeclined(true);
+    setSelectedPlanId((id) => (plans.some((p) => p.id === id) ? id : fallbackPlanId));
+    setGuestCount(0);
+  }
   const currency = form.location?.currency ?? "USD";
   const maxGuests = plan ? maxGuestsFor(plan) : 0;
   const isDayPass = plan?.productType === "DAY_PASS";
@@ -348,6 +377,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
 
   // Price preview (server is authoritative)
   const totals = useMemo(() => {
+    // A gift is paid in full: nothing is due now and nothing renews.
+    if (giftOn) return { base: 0, guests: 0, price: 0, familyCents: 0, fee: 0, disc: 0, recurring: 0, recurringDue: 0, recurringExtras: "", tax: 0, surcharge: 0, total: 0 };
     const base = plan?.priceCents ?? 0;
     const guests = plan ? guestCentsFor(plan, guestCount) : 0;
     const price = base + guests;
@@ -368,7 +399,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
     const renewTax = form.location ? Math.round((renewSubtotal * form.location.taxRateBps) / 10_000) : 0;
     const renewSurcharge = square.configured && form.location ? Math.round(((renewSubtotal + renewTax) * form.location.cardSurchargeBps) / 10_000) : 0;
     return { base, guests, price, familyCents, fee, disc, recurring: renewSubtotal, recurringDue: renewSubtotal + renewTax + renewSurcharge, recurringExtras: [renewTax > 0 && "tax", renewSurcharge > 0 && "card surcharge"].filter(Boolean).join(" and "), tax, surcharge, total: taxable + tax + surcharge };
-  }, [plan, guestCount, familyEachCents, family.length, selectedPromos, promoPreviews, appliedCodes, form.location, square.configured]);
+  }, [giftOn, plan, guestCount, familyEachCents, family.length, selectedPromos, promoPreviews, appliedCodes, form.location, square.configured]);
   const discountLabel = [...selectedPromos.map((pr) => pr.title), ...appliedCodes.map((c) => c.code)].join(" + ") || "Discount";
 
   const phoneVerified = phoneState.status === "verified";
@@ -453,6 +484,13 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
     setReturning(null);
     setHasMembership(false);
     setPhoneError(null);
+    // A gift belongs to the number it was bought for: a different number starts again without it.
+    if (gift) {
+      if (!giftDeclined) setGiftAside();
+      setGift(null);
+      setGiftDeclined(false);
+    }
+    setGiftElsewhere(null);
   }
 
   async function sendCode() {
@@ -596,6 +634,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
           emailConsent,
           utm,
           referralCode,
+          giftId: giftOn ? gift.id : undefined,
           sourceId: card && "sourceId" in card ? card.sourceId : null,
           verificationToken: card && "sourceId" in card ? card.verificationToken : null,
           useCardOnFile: card && "useCardOnFile" in card ? true : undefined,
@@ -701,7 +740,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
 
         {/* Stepper */}
         <ol className="mb-6 flex items-center gap-2 text-apple-xs">
-          {(["Choose", "Your info", "Payment"] as const).map((label, i) => {
+          {([giftOn ? "Your gift" : "Choose", "Your info", giftOn ? "Confirm" : "Payment"] as const).map((label, i) => {
             const n = (i + 1) as Step;
             const active = step === n;
             const done = step > n;
@@ -709,8 +748,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
               <li key={label} className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={!done}
-                  onClick={() => done && (n === 2 ? backToDetails() : setStep(n))}
+                  disabled={!done || (n === 1 && giftOn)}
+                  onClick={() => done && !(n === 1 && giftOn) && (n === 2 ? backToDetails() : setStep(n))}
                   className={[
                     "flex h-6 w-6 items-center justify-center rounded-full border text-[10px] font-medium",
                     active ? "border-apple-blue bg-apple-blue text-white" : done ? "border-apple-green bg-apple-green text-white" : "border-apple-border bg-white text-apple-text-tertiary",
@@ -727,6 +766,12 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
         </ol>
 
         {/* ───────────────── Step 1: pass or membership + code ───────────────── */}
+        {step === 1 && gift && giftDeclined && !hasMembership && (
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-apple border border-apple-green/40 bg-apple-green/5 p-4 text-apple-sm">
+            <p className="text-apple-text"><span className="font-medium">Your gift is still waiting:</span> {gift.summary}, from {gift.fromName}.</p>
+            <Button size="sm" onClick={() => { applyGift(gift); setStep(2); }}>Use my gift</Button>
+          </div>
+        )}
         {step === 1 && (
           <Card>
             <CardHeader title="Choose a pass or membership" subtitle="Every option includes 24/7 door access via the Tee24 app. Members can change plans any time." />
@@ -962,6 +1007,15 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
         {/* ───────────────── Step 2: your information ───────────────── */}
         {step === 2 && (
           <div className="space-y-4">
+            {giftEntry && !phoneVerified && (
+              <div className="flex items-start gap-3 rounded-apple border border-apple-green/40 bg-apple-green/5 p-4 text-apple-sm text-apple-text">
+                <Gift className="mt-0.5 h-5 w-5 shrink-0 text-apple-green" />
+                <div>
+                  <p className="font-medium">Redeeming a gift certificate?</p>
+                  <p className="mt-1 text-apple-text-secondary">Enter the mobile number the gift was bought for (its last four digits are printed on the certificate). We&apos;ll text it a code, then your gift appears here. Nothing to pay and no card needed.</p>
+                </div>
+              </div>
+            )}
             <Card>
               <CardHeader title="Mobile number" subtitle="We'll text you a 6-digit code. Your mobile number is how you'll sign in and book bays — no password needed." />
               <div className="mt-4 space-y-3">
@@ -1031,6 +1085,47 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                 <p className="font-medium">This number already has a membership{form.location ? ` at ${form.location.name}` : ""}.</p>
                 <p className="mt-1 text-apple-text-secondary">Sign in to your account to book a bay or change your membership. No need to sign up again.</p>
                 <a href="/portal" className="mt-2 inline-block font-medium text-apple-blue hover:underline">Sign in to your account</a>
+                {gift && (
+                  <p className="mt-3 border-t border-apple-orange/30 pt-3 text-apple-text-secondary">
+                    <span className="font-medium text-apple-text">You also have a gift from {gift.fromName}: {gift.summary}.</span>{" "}
+                    Because this number already has a membership or pass, the gift can&apos;t be started from this form. {clubPhone ? `Call or text us at ${clubPhone}` : "Get in touch"} and we&apos;ll add it to your account.
+                  </p>
+                )}
+              </div>
+            )}
+            {giftOn && !lookingUp && (
+              <div className="rounded-apple border border-apple-green/50 bg-apple-green/5 p-4 text-apple-sm text-apple-text" data-testid="gift-banner">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-apple-green text-white"><Gift className="h-5 w-5" /></span>
+                  <div className="min-w-0">
+                    <p className="text-apple-base font-semibold">You have a gift from {gift.fromName}</p>
+                    <p className="mt-0.5 font-medium">{gift.summary}</p>
+                    {gift.message && <p className="mt-1 italic text-apple-text-secondary">&ldquo;{gift.message}&rdquo;</p>}
+                    <p className="mt-2 text-apple-text-secondary">
+                      It&apos;s paid in full: nothing to pay today and no card needed. Finish your details below and you&apos;re in.
+                      {gift.endsAt ? ` Your membership starts today and ends by itself on ${new Date(gift.endsAt).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}. It doesn't renew.` : " Your 24 hours start as soon as you finish, so redeem it on the day you want to play."}
+                    </p>
+                    {!booking && (
+                      <button type="button" className="mt-2 text-apple-xs font-medium text-apple-blue hover:underline" onClick={() => { setGiftAside(); setStep(1); }}>
+                        Save the gift for later and choose something else
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+            {!gift && giftElsewhere && !lookingUp && (
+              <div className="rounded-apple border border-apple-green/40 bg-apple-green/5 p-4 text-apple-sm text-apple-text">
+                <p className="font-medium">Your gift is for {giftElsewhere.locationName}.</p>
+                <p className="mt-1 text-apple-text-secondary">{giftElsewhere.summary}. It can only be redeemed at that club.</p>
+                <a href={giftElsewhere.redeemUrl} className="mt-2 inline-block font-medium text-apple-blue hover:underline">Redeem it at {giftElsewhere.locationName}</a>
+              </div>
+            )}
+            {giftEntry && phoneVerified && !lookingUp && !gift && !giftElsewhere && !hasMembership && (
+              <div className="rounded-apple border border-apple-orange/40 bg-apple-orange/5 p-4 text-apple-sm text-apple-text">
+                <p className="font-medium">We couldn&apos;t find a gift for this number.</p>
+                <p className="mt-1 text-apple-text-secondary">A gift is tied to the mobile number it was bought for. Check the last four digits printed on your certificate and try that number, or carry on below to sign up as usual.</p>
+                <button type="button" className="mt-2 font-medium text-apple-blue hover:underline" onClick={() => setStep(1)}>Choose a pass or membership</button>
               </div>
             )}
             <div className={lookingUp || hasMembership ? "hidden" : "space-y-4"}>
@@ -1236,7 +1331,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                 </label>
               </div>
               <div className="mt-6 flex justify-between">
-                <Button variant="secondary" onClick={() => setStep(1)}>Back</Button>
+                {giftOn ? <span /> : <Button variant="secondary" onClick={() => setStep(1)}>Back</Button>}
                 <Button onClick={goToPayment} disabled={!profileValid}>
                   {totals.total > 0 ? "Continue to payment" : "Continue"}
                 </Button>
@@ -1256,9 +1351,20 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
             <Card>
               <CardHeader title="Review" />
               <dl className="mt-4 space-y-1.5 text-apple-sm">
-                <Row label="Plan" value={displayName} />
-                <Row label="Billed" value={cadenceLabel(plan).replace(/^\/ /, "")} />
-                <Row label="Price" value={<Money cents={totals.base} currency={currency} />} />
+                <Row label={giftOn ? "Your gift" : "Plan"} value={giftOn && isDayPass ? `${plan?.name ?? ""} day pass${guestCount > 0 ? `, for you and ${guestCount === 1 ? "a guest" : `${guestCount} guests`}` : ""}` : displayName} />
+                {giftOn ? (
+                  <>
+                    <Row label="From" value={gift.fromName} />
+                    <Row label="Length" value={gift.endsAt ? `${gift.months === 12 ? "1 year" : `${gift.months} month${gift.months === 1 ? "" : "s"}`}, ends ${new Date(gift.endsAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : "24 hours from now"} />
+                    {gift.endsAt && <Row label="Renews" value="No. It ends by itself." />}
+                    <Row label={`Gift certificate ${gift.number}`} value="Paid in full" />
+                  </>
+                ) : (
+                  <>
+                    <Row label="Billed" value={cadenceLabel(plan).replace(/^\/ /, "")} />
+                    <Row label="Price" value={<Money cents={totals.base} currency={currency} />} />
+                  </>
+                )}
                 {totals.guests > 0 && <Row label={isDayPass ? `${guestCount} guest${guestCount === 1 ? "" : "s"} today` : `${guestCount} guest${guestCount === 1 ? "" : "s"} on every visit`} value={<Money cents={totals.guests} currency={currency} />} />}
                 {family.map((f) => <Row key={f.key} label={`Family: ${f.firstName} ${f.lastName}`.trim()} value={<Money cents={familyEachCents} currency={currency} />} />)}
                 {totals.fee > 0 && <Row label="Signup fee" value={<Money cents={totals.fee} currency={currency} />} />}
@@ -1282,9 +1388,11 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
 
             <Card>
               <CardHeader
-                title="Payment"
+                title={giftOn ? "Nothing to pay" : "Payment"}
                 subtitle={
-                  totals.total <= 0
+                  giftOn
+                    ? "Your gift covers it. No card is needed, and nothing will be charged later."
+                    : totals.total <= 0
                     ? "Nothing to pay today."
                     : square.configured
                       ? "Powered by Square — your card details never touch our servers."
@@ -1355,7 +1463,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                   )}
                   {error && <p className="mt-3 text-apple-sm text-apple-red">{error}</p>}
                   <div className="mt-6 flex justify-end">
-                    <Button onClick={() => submit().catch(() => {})} loading={submitting}>{booking && totals.total <= 0 ? "Confirm reservation" : "Complete signup"}</Button>
+                    <Button onClick={() => submit().catch(() => {})} loading={submitting}>{booking && totals.total <= 0 ? "Confirm reservation" : giftOn ? "Redeem my gift" : "Complete signup"}</Button>
                   </div>
                 </>
               )}
