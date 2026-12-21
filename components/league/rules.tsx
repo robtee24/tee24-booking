@@ -32,8 +32,8 @@ export type Breakdown = { title: string; intro: string; rows: { label: string; v
 /** The mulligan rule in words (server: mulliganRule()). */
 export type MulliganRule = { allowed: boolean; value: string; note: string; full: string };
 
-/** One tee per week (set on the schedule) instead of tees by age. */
-export type RulesExtras = { breakdown: Breakdown; mulligan: MulliganRule; weekTees: boolean; /** Shown while some bays have no "Play for free" button yet. */ freePlayNote?: string | null };
+/** `weekTees`: tees are set per week on the schedule. `groupTees`: each week has a regular, a senior and a women's tee (who plays which is in `teeRules`). */
+export type RulesExtras = { breakdown: Breakdown; mulligan: MulliganRule; weekTees: boolean; groupTees?: boolean; /** Shown while some bays have no "Play for free" button yet. */ freePlayNote?: string | null };
 
 export function teeRulesList(raw: unknown): { label: string; tee: string }[] {
   if (!Array.isArray(raw)) return [];
@@ -59,7 +59,7 @@ export function GameSettings({ s, mulligan, weekTees }: { s: RulesSettings; mull
       ) : null}
       {tees.length ? (
         <div className="mt-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: L.text3 }}>Tees (by age — honor system)</div>
+          <div className="text-[11px] font-semibold uppercase tracking-wider" style={{ color: L.text3 }}>{weekTees ? "Which tee you play (honor system)" : "Tees (by age — honor system)"}</div>
           <div className="mt-1.5 flex flex-wrap gap-2">
             {tees.map((t) => (
               <span key={t.label} className="rounded-full px-3 py-1 text-xs" style={{ background: L.surface2, color: L.text2 }}>
@@ -67,6 +67,7 @@ export function GameSettings({ s, mulligan, weekTees }: { s: RulesSettings; mull
               </span>
             ))}
           </div>
+          {weekTees ? <div className="mt-2 text-xs" style={{ color: L.text2 }}>Each week&apos;s tees are listed with that week&apos;s course on the schedule.</div> : null}
         </div>
       ) : null}
     </Card>
@@ -108,8 +109,8 @@ export function PayoutBreakdownDetails({ b, open }: { b: Breakdown; open?: boole
 
 export function RulesBody({ s, championshipAt, leagueName, extras }: { s: RulesSettings; championshipAt: string | null; leagueName: string; extras: RulesExtras }) {
   const champ = championshipAt ? new Date(championshipAt).toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" }) : null;
-  const { breakdown, mulligan, weekTees, freePlayNote } = extras;
-  const tee = weekTees ? "the tee listed for that week's course" : "the tee for your age group";
+  const { breakdown, mulligan, weekTees, groupTees, freePlayNote } = extras;
+  const tee = groupTees ? "your tee for that week's course (Regular, Senior or Women)" : weekTees ? "the tee listed for that week's course" : "the tee for your age group";
   return (
     <div className="space-y-1">
       <SectionTitle>Joining</SectionTitle>

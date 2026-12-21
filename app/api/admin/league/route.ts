@@ -105,7 +105,8 @@ export async function POST(req: NextRequest) {
         const week = await getPrisma().leagueWeek.findUnique({ where: { id: String(body.weekId ?? "") }, select: { leagueId: true } });
         if (!week) throw new LeagueError("Week not found", 404, "WEEK_NOT_FOUND");
         await assertLeague(admin, week.leagueId);
-        return NextResponse.json({ ok: true, week: await updateWeek(String(body.weekId), { courseName: body.courseName, courseDesigner: body.courseDesigner, teeName: body.teeName, teeYards: body.teeYards === undefined ? undefined : body.teeYards === null || body.teeYards === "" ? null : Number(body.teeYards), opensAt: date(body.opensAt) ?? undefined, deadlineAt: date(body.deadlineAt) ?? undefined, isChampionship: body.isChampionship }, admin.id) });
+        const yards = (v: unknown) => (v === undefined ? undefined : v === null || v === "" ? null : Number(v));
+        return NextResponse.json({ ok: true, week: await updateWeek(String(body.weekId), { courseName: body.courseName, courseDesigner: body.courseDesigner, teeName: body.teeName, teeYards: yards(body.teeYards), seniorTeeName: body.seniorTeeName, seniorTeeYards: yards(body.seniorTeeYards), womenTeeName: body.womenTeeName, womenTeeYards: yards(body.womenTeeYards), opensAt: date(body.opensAt) ?? undefined, deadlineAt: date(body.deadlineAt) ?? undefined, isChampionship: body.isChampionship }, admin.id) });
       }
       case "search-members": {
         const id = String(body.leagueId ?? "");

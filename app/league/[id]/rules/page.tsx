@@ -20,7 +20,7 @@ export default async function RulesPage({ params }: { params: Promise<{ id: stri
         s={hub.league.settings}
         championshipAt={hub.league.championshipAt}
         leagueName={hub.league.name}
-        extras={{ breakdown: hub.league.payoutBreakdown, mulligan: hub.league.mulliganRule, weekTees: hub.weeks.some((w) => !!w.teeName), freePlayNote: hub.league.freePlayNote }}
+        extras={{ breakdown: hub.league.payoutBreakdown, mulligan: hub.league.mulliganRule, weekTees: hub.weeks.some((w) => !!w.teeName), groupTees: hub.weeks.some((w) => w.tees.length > 1), freePlayNote: hub.league.freePlayNote }}
       />
     </Shell>
   );

@@ -160,6 +160,11 @@ function WeekPanel({ detail, week, adminWeek, busy, run }: { detail: Detail; wee
   const [designer, setDesigner] = useState(week.courseDesigner ?? "");
   const [tee, setTee] = useState(week.teeName ?? "");
   const [yards, setYards] = useState(week.teeYards ? String(week.teeYards) : "");
+  const [seniorTee, setSeniorTee] = useState(week.seniorTeeName ?? "");
+  const [seniorYards, setSeniorYards] = useState(week.seniorTeeYards ? String(week.seniorTeeYards) : "");
+  const [womenTee, setWomenTee] = useState(week.womenTeeName ?? "");
+  const [womenYards, setWomenYards] = useState(week.womenTeeYards ? String(week.womenTeeYards) : "");
+  const onlyYards = (v: string) => v.replace(/\D/g, "").slice(0, 4);
   const [deadline, setDeadline] = useState(toLocalInput(week.deadlineAt));
   const [scoreModal, setScoreModal] = useState<ScoreModalState | null>(null);
   const [imageId, setImageId] = useState<string | null>(null);
@@ -185,12 +190,17 @@ function WeekPanel({ detail, week, adminWeek, busy, run }: { detail: Detail; wee
           <Input label="Course" value={course} onChange={(e) => setCourse(e.target.value)} hint="As GSPro names it. A second name in brackets also matches, e.g. DPC Pebble (Pebble Beach)." />
           <Input label="Course built by" value={designer} onChange={(e) => setDesigner(e.target.value)} hint="The GSPro designer, so players pick the right version" />
           <div className="grid grid-cols-2 gap-2">
-            <Input label="Tee" value={tee} onChange={(e) => setTee(e.target.value)} placeholder="e.g. Yellow" />
-            <Input label="Yards" inputMode="numeric" value={yards} onChange={(e) => setYards(e.target.value.replace(/\D/g, "").slice(0, 4))} placeholder="e.g. 5753" />
+            <Input label="Regular tee" value={tee} onChange={(e) => setTee(e.target.value)} placeholder="e.g. Yellow" />
+            <Input label="Yards" inputMode="numeric" value={yards} onChange={(e) => setYards(onlyYards(e.target.value))} placeholder="e.g. 5753" />
+            <Input label={`Senior tee (men ${detail.league.seniorAge}+)`} value={seniorTee} onChange={(e) => setSeniorTee(e.target.value)} placeholder="e.g. White" />
+            <Input label="Yards" inputMode="numeric" value={seniorYards} onChange={(e) => setSeniorYards(onlyYards(e.target.value))} placeholder="e.g. 5200" />
+            <Input label="Women's tee" value={womenTee} onChange={(e) => setWomenTee(e.target.value)} placeholder="e.g. Red" />
+            <Input label="Yards" inputMode="numeric" value={womenYards} onChange={(e) => setWomenYards(onlyYards(e.target.value))} placeholder="e.g. 4800" />
           </div>
-          {!tee.trim() ? <p className="text-apple-xs text-apple-orange">No tee yet: players can&apos;t submit this week ahead of time until one is set.</p> : null}
+          <p className="text-apple-xs text-apple-text-tertiary">Tee names as GSPro shows them. Leave the senior or women&apos;s tee empty and that group plays the regular tee.</p>
+          {!tee.trim() ? <p className="text-apple-xs text-apple-orange">No regular tee yet: players can&apos;t submit this week ahead of time until one is set.</p> : null}
           <Input label="Deadline" type="datetime-local" value={deadline} onChange={(e) => setDeadline(e.target.value)} disabled={week.status === "FINAL"} hint="Local browser time" />
-          <Button size="sm" variant="secondary" loading={busy === "week"} onClick={() => run("week", { action: "update-week", weekId: week.id, courseName: course, courseDesigner: designer, teeName: tee, teeYards: yards ? Number(yards) : null, ...(week.status !== "FINAL" ? { deadlineAt: new Date(deadline).toISOString() } : {}) })}>Save week</Button>
+          <Button size="sm" variant="secondary" loading={busy === "week"} onClick={() => run("week", { action: "update-week", weekId: week.id, courseName: course, courseDesigner: designer, teeName: tee, teeYards: yards ? Number(yards) : null, seniorTeeName: seniorTee, seniorTeeYards: seniorYards ? Number(seniorYards) : null, womenTeeName: womenTee, womenTeeYards: womenYards ? Number(womenYards) : null, ...(week.status !== "FINAL" ? { deadlineAt: new Date(deadline).toISOString() } : {}) })}>Save week</Button>
           <div className="grid grid-cols-3 gap-2 pt-2 text-apple-sm">
             <Kpi label="Pot" value={formatMoney(week.potCents)} />
             <Kpi label="Scores" value={String(week.submittedCount)} />
@@ -337,6 +347,7 @@ function SettingsPanel({ detail, busy, run }: { detail: Detail; busy: string | n
     status: l.status,
     weeklyFee: String(l.weeklyFeeCents / 100),
     minorAge: String(l.minorAge),
+    seniorAge: String(l.seniorAge),
     openingWeeks: String(l.openingWeeks),
     handicapCap: String(l.handicapCap),
     throwOutEvery: String(l.throwOutEvery),
@@ -365,7 +376,7 @@ function SettingsPanel({ detail, busy, run }: { detail: Detail; busy: string | n
     void run("settings", {
       action: "update", id: l.id,
       name: f.name, description: f.description || null, status: f.status,
-      weeklyFeeCents: Math.round(n("weeklyFee") * 100), minorAge: n("minorAge"), openingWeeks: n("openingWeeks"), handicapCap: n("handicapCap"), throwOutEvery: n("throwOutEvery"),
+      weeklyFeeCents: Math.round(n("weeklyFee") * 100), minorAge: n("minorAge"), seniorAge: n("seniorAge"), openingWeeks: n("openingWeeks"), handicapCap: n("handicapCap"), throwOutEvery: n("throwOutEvery"),
       pointsTop5: n("pointsTop5"), pointsTop10: n("pointsTop10"), pointsTop15: n("pointsTop15"), pointsTeamWin: n("pointsTeamWin"), pointsTeamTie: n("pointsTeamTie"),
       firstPlacePct: n("firstPlacePct"), firstPlaceCapCents: Math.round(n("firstPlaceCap") * 100), secondPlacePct: n("secondPlacePct"), secondPlaceCapCents: Math.round(n("secondPlaceCap") * 100),
       championshipTopPct: n("championshipTopPct"), championshipAt: f.championshipAt ? new Date(`${f.championshipAt}T12:00:00`).toISOString() : null, championshipNote: f.championshipNote || null,
@@ -387,7 +398,7 @@ function SettingsPanel({ detail, busy, run }: { detail: Detail; busy: string | n
         </div>
       </Card>
       <Card>
-        <CardHeader title="Game settings" subtitle="Shown in the app and on the kiosk League screen. Tees are set per week on the Weeks tab; the tees-by-age table below is only used when no week has a tee." />
+        <CardHeader title="Game settings" subtitle="Shown in the app and on the kiosk League screen. Tees are set per week on the Weeks tab (regular, senior, women). Leave the tees-by-age table below empty: anything in it replaces the regular / senior / women explanation players see." />
         <div className="mt-3 grid gap-3 sm:grid-cols-3">
           {I("Gimme distance (ft)", "gimme", "number")}
           <Select label="Mulligans" value={f.mulligans ? "on" : "off"} onChange={(e) => setF({ ...f, mulligans: e.target.value === "on" })}><option value="off">Off — a card showing mulligans on is rejected</option><option value="on">Allowed for a misread only — any other mulligan forfeits winnings</option></Select>
@@ -400,6 +411,7 @@ function SettingsPanel({ detail, busy, run }: { detail: Detail; busy: string | n
         <div className="mt-3 grid gap-3 sm:grid-cols-3">
           {I("Weekly entry ($)", "weeklyFee", "number")}
           {I("Minor age (free, no $)", "minorAge", "number")}
+          {I("Senior age (senior tee)", "seniorAge", "number", "Men this age and over play the senior tee")}
           {I("Opening weeks (straight)", "openingWeeks", "number")}
           {I("Handicap cap (strokes back)", "handicapCap", "number")}
           {I("Throw out highest every N rounds", "throwOutEvery", "number")}

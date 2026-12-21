@@ -2649,6 +2649,8 @@ model League {
   // Money
   weeklyFeeCents       Int @default(1000)
   minorAge             Int @default(18)
+  /// Men this age and over play a week's senior tee (honor system)
+  seniorAge            Int @default(55)
   /// Weekly payout: first-place pool = min(pot * firstPct, firstCap), split across the week's first-place winners
   firstPlacePct        Int @default(50)
   firstPlaceCapCents   Int @default(10000)
@@ -2706,9 +2708,15 @@ model LeagueWeek {
   courseName          String?
   /// Who built the GSPro course (several versions of a course can exist)
   courseDesigner      String?
-  /// The one tee everybody plays that week ("Yellow"); null = not announced yet
+  /// The regular tee that week ("Yellow"); null = not announced yet. Everybody plays it unless a senior / women's tee is set.
   teeName             String?
   teeYards            Int?
+  /// Men of the league's seniorAge and over; null = they play the regular tee
+  seniorTeeName       String?
+  seniorTeeYards      Int?
+  /// All women; null = they play the regular tee
+  womenTeeName        String?
+  womenTeeYards       Int?
   /// Scores may be submitted from here…
   opensAt             DateTime
   /// …until here (Sunday 11:59 PM local). Hard deadline, no make-ups.

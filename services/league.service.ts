@@ -20,7 +20,7 @@ import { findMemberByPhone } from "@/services/mobile-auth.service";
 import { handicapForWeek, strokesBack, weekLows, type HandicapSettings } from "@/lib/league/handicap";
 import { pointsForRank, rankByScore, type PointsSettings } from "@/lib/league/points";
 import { moneyPlaces, payoutBreakdown, teamMoneyPlaces, weeklyPayouts, type PayoutKind, type TeamResult } from "@/lib/league/payouts";
-import { courseLine, teeLabel } from "@/lib/league/course";
+import { courseLine, hasGroupTees, kioskWeekCourse, teeGroupRules, teeLabel, weekTees } from "@/lib/league/course";
 import { leagueScopeWhere, leagueVisibleAt } from "@/lib/league/scope";
 import { championshipPotEligible, entryCounts, roundStats } from "@/lib/league/stats";
 import { kioskVersionAtLeast } from "@/lib/kiosk-switches";
@@ -165,7 +165,7 @@ export function defaultTeeRules() {
 }
 
 export type UpdateLeagueInput = Partial<Pick<CreateLeagueInput, "name" | "description" | "championshipAt" | "championshipNote" | "weeklyFeeCents" | "gimmeDistanceFt" | "mulligans" | "greenSpeed" | "teeRules" | "rulesUrl">> &
-  Partial<{ status: "DRAFT" | "OPEN" | "ACTIVE" | "COMPLETE"; minorAge: number; firstPlacePct: number; firstPlaceCapCents: number; secondPlacePct: number; secondPlaceCapCents: number; openingWeeks: number; handicapCap: number; throwOutEvery: number; pointsTop5: number; pointsTop10: number; pointsTop15: number; pointsTeamWin: number; pointsTeamTie: number; championshipTopPct: number }>;
+  Partial<{ status: "DRAFT" | "OPEN" | "ACTIVE" | "COMPLETE"; minorAge: number; seniorAge: number; firstPlacePct: number; firstPlaceCapCents: number; secondPlacePct: number; secondPlaceCapCents: number; openingWeeks: number; handicapCap: number; throwOutEvery: number; pointsTop5: number; pointsTop10: number; pointsTop15: number; pointsTeamWin: number; pointsTeamTie: number; championshipTopPct: number }>;
 
 export async function updateLeague(leagueId: string, patch: UpdateLeagueInput, actorId?: string) {
   const prisma = getPrisma();
@@ -189,6 +189,7 @@ export async function updateLeague(leagueId: string, patch: UpdateLeagueInput, a
   if (patch.rulesUrl !== undefined) data.rulesUrl = patch.rulesUrl?.trim() || null;
   num("weeklyFeeCents", 0, 100000);
   num("minorAge", 0, 25);
+  num("seniorAge", 30, 100);
   num("firstPlacePct", 0, 100);
   num("firstPlaceCapCents", 0, 1000000);
   num("secondPlacePct", 0, 100);
@@ -208,7 +209,7 @@ export async function updateLeague(leagueId: string, patch: UpdateLeagueInput, a
   return after;
 }
 
-export async function updateWeek(weekId: string, patch: { courseName?: string | null; courseDesigner?: string | null; teeName?: string | null; teeYards?: number | null; opensAt?: Date; deadlineAt?: Date; isChampionship?: boolean }, actorId?: string) {
+export async function updateWeek(weekId: string, patch: { courseName?: string | null; courseDesigner?: string | null; teeName?: string | null; teeYards?: number | null; seniorTeeName?: string | null; seniorTeeYards?: number | null; womenTeeName?: string | null; womenTeeYards?: number | null; opensAt?: Date; deadlineAt?: Date; isChampionship?: boolean }, actorId?: string) {
   const prisma = getPrisma();
   const week = await prisma.leagueWeek.findUnique({ where: { id: weekId }, include: { league: { select: { organizationId: true } } } });
   if (!week) throw new LeagueError("Week not found", 404, "WEEK_NOT_FOUND");
@@ -216,12 +217,17 @@ export async function updateWeek(weekId: string, patch: { courseName?: string | 
   const data: Prisma.LeagueWeekUpdateInput = {};
   if (patch.courseName !== undefined) data.courseName = patch.courseName?.trim() || null;
   if (patch.courseDesigner !== undefined) data.courseDesigner = patch.courseDesigner?.trim().slice(0, 80) || null;
-  if (patch.teeName !== undefined) data.teeName = patch.teeName?.trim().slice(0, 40) || null;
-  if (patch.teeYards !== undefined) {
-    const y = patch.teeYards == null ? null : Math.round(Number(patch.teeYards));
+  const teeYards = (v: number | null): number | null => {
+    const y = v == null ? null : Math.round(Number(v));
     if (y != null && (!Number.isFinite(y) || y < 1000 || y > 9000)) throw new LeagueError("Yardage must be between 1,000 and 9,000");
-    data.teeYards = y;
-  }
+    return y;
+  };
+  if (patch.teeName !== undefined) data.teeName = patch.teeName?.trim().slice(0, 40) || null;
+  if (patch.teeYards !== undefined) data.teeYards = teeYards(patch.teeYards);
+  if (patch.seniorTeeName !== undefined) data.seniorTeeName = patch.seniorTeeName?.trim().slice(0, 40) || null;
+  if (patch.seniorTeeYards !== undefined) data.seniorTeeYards = teeYards(patch.seniorTeeYards);
+  if (patch.womenTeeName !== undefined) data.womenTeeName = patch.womenTeeName?.trim().slice(0, 40) || null;
+  if (patch.womenTeeYards !== undefined) data.womenTeeYards = teeYards(patch.womenTeeYards);
   if (patch.opensAt) data.opensAt = patch.opensAt;
   if (patch.deadlineAt) data.deadlineAt = patch.deadlineAt;
   if (patch.isChampionship !== undefined) data.isChampionship = patch.isChampionship;
@@ -666,16 +672,17 @@ export function mulliganRule(league: { mulligans: boolean }): { allowed: boolean
  * `legacyKiosk`: a bay kiosk older than 1.5.9, which has no "play for free"
  * button, so its text must not tell players to pick one.
  */
-export function kioskTutorialSteps(league: { gimmeDistanceFt: number; mulligans: boolean; greenSpeed: string; weeklyFeeCents: number }, opts: { legacyKiosk?: boolean; bayNote?: string | null } = {}) {
+export function kioskTutorialSteps(league: { gimmeDistanceFt: number; mulligans: boolean; greenSpeed: string; weeklyFeeCents: number }, opts: { legacyKiosk?: boolean; bayNote?: string | null; /** Weeks have a regular, a senior and a women's tee. */ groupTees?: boolean } = {}) {
   const fee = `$${(league.weeklyFeeCents / 100).toFixed(0)}`;
+  const playTee = opts.groupTees ? "play your tee for the week's course (Regular, Senior or Women)" : "play the tee listed for the week's course";
   return [
     {
       title: "Set up the round",
       body: league.mulligans
-        ? `Before you tee off, set Gimmes to ${league.gimmeDistanceFt} ft and Greens to ${league.greenSpeed}, and play the tee listed for the week's course. Mulligans are for a misread only (the simulator read your shot wrong). A mulligan on any other shot forfeits all of your winnings.`
+        ? `Before you tee off, set Gimmes to ${league.gimmeDistanceFt} ft and Greens to ${league.greenSpeed}, and ${playTee}. Mulligans are for a misread only (the simulator read your shot wrong). A mulligan on any other shot forfeits all of your winnings.`
         : `Before you tee off, set Gimmes to ${league.gimmeDistanceFt} ft, Mulligans OFF and Greens to ${league.greenSpeed}. Open League Settings on this screen to double-check. A card showing mulligans on is rejected.`,
     },
-    { title: "Play all 18 on the week's course", body: "Every week has its own course and tee, and you can play any week ahead of time — just finish before that week's Sunday deadline. Scores can't be turned in after a week closes. Everyone on the bay can play in the same round. Each player's name on the GSPro scorecard is what we match to your membership." },
+    { title: "Play all 18 on the week's course", body: `Every week has its own course and ${opts.groupTees ? "tees" : "tee"}, and you can play any week ahead of time — just finish before that week's Sunday deadline. Scores can't be turned in after a week closes. Everyone on the bay can play in the same round. Each player's name on the GSPro scorecard is what we match to your membership.` },
     { title: "Finish and open the scorecard", body: "After the 18th hole leave the GSPro scorecard on screen. Don't start a new round yet." },
     { title: "Tap League → Submit score", body: "Pick the week for the course you played, then enter your phone number and the name exactly as it shows on the scorecard. Add up to 5 players from the same card. The kiosk checks that the course on the card matches the week you picked." },
     opts.legacyKiosk
@@ -684,6 +691,16 @@ export function kioskTutorialSteps(league: { gimmeDistanceFt: number; mulligans:
     { title: "We read the card", body: "The kiosk takes a screenshot of GSPro, reads every score and settings line, and saves one score per player. You'll see each player's gross so you can confirm it read correctly." },
     { title: "Scores reveal Sunday 11:59 PM", body: "Until then everyone shows as Submitted. Teams for next week are drawn right after the reveal. No make-up rounds — the deadline is hard." },
   ];
+}
+
+/**
+ * The "who plays which tee" table players are shown. The league's own
+ * tees-by-age table when it has one; otherwise, once any week has a senior or a
+ * women's tee, the three groups (regular / senior / women).
+ */
+function shownTeeRules(league: { teeRules: unknown; seniorAge: number }, weeks: Parameters<typeof hasGroupTees>[0][]): unknown {
+  if (Array.isArray(league.teeRules) && league.teeRules.length) return league.teeRules;
+  return weeks.some(hasGroupTees) ? teeGroupRules(league.seniorAge) : league.teeRules;
 }
 
 /** The first bay kiosk version with the "Play for money / Play for free" buttons. */
@@ -718,6 +735,13 @@ function weekSubmittable(w: { courseName: string | null; teeName: string | null;
  * League(s) the kiosk can see (organization-wide) with the week that is open right now.
  * `legacyKiosk`: a kiosk older than 1.5.9. It only knows `courseName`, so the
  * week's tee is folded into that text for it.
+ *
+ * Tees by group (regular / senior / women): no kiosk released so far (up to
+ * 1.5.9) can show more than one tee per week, and it prints "Everyone plays the
+ * same tee" beside the one it is given. So once any week has a senior or a
+ * women's tee, no week sends `teeName` / `teeLabel`; the week's tees ride on
+ * the "Course by …" line (`kioskWeekCourse`) and `settings.teeRules` says who
+ * plays which. `tees` / `teesLabel` carry the same thing for a later kiosk.
  */
 export async function kioskLeagueInfo(locationId: string, now = new Date(), opts: { legacyKiosk?: boolean } = {}) {
   const prisma = getPrisma();
@@ -728,18 +752,24 @@ export async function kioskLeagueInfo(locationId: string, now = new Date(), opts
   return leagues.map((l) => {
     const current = currentWeekOf(l.weeks, now);
     const usesWeekTees = l.weeks.some((w) => !!w.teeName?.trim());
+    const groupTees = l.weeks.some(hasGroupTees);
     const view = (w: (typeof l.weeks)[number]) => {
       const courseTba = isPlaceholderCourse(w.courseName);
       const sub = weekSubmittable(w, usesWeekTees, now);
+      const folded = groupTees ? kioskWeekCourse(w) : null;
       return {
         id: w.id,
         weekNumber: w.weekNumber,
-        courseName: courseTba ? null : opts.legacyKiosk ? courseLine(w, { teeTba: sub.teeTba }) : w.courseName,
-        courseDesigner: courseTba ? null : w.courseDesigner,
-        teeName: w.teeName,
-        teeYards: w.teeYards,
-        /** "Yellow tees · 5,753 yds" */
-        teeLabel: teeLabel(w),
+        courseName: courseTba ? null : opts.legacyKiosk ? courseLine(w, { teeTba: sub.teeTba }) : folded ? folded.courseName : w.courseName,
+        courseDesigner: courseTba ? null : folded ? folded.courseDesigner : w.courseDesigner,
+        teeName: folded ? null : w.teeName,
+        teeYards: folded ? null : w.teeYards,
+        /** "Yellow tees · 5,753 yds"; null in a league with tees by group (see above). */
+        teeLabel: folded ? null : teeLabel(w),
+        /** Every tee of the week: [{ group: "REGULAR" | "SENIOR" | "WOMEN", label, tee, yards }]. */
+        tees: weekTees(w),
+        /** "Regular Green 6,947 yds · Senior White 6,148 yds · Women Red 5,595 yds", or the one-tee label. */
+        teesLabel: teeLabel(w),
         /** The league sets a tee per week and this week's is not announced yet. */
         teeTba: sub.teeTba,
         opensAt: w.opensAt.toISOString(),
@@ -762,9 +792,9 @@ export async function kioskLeagueInfo(locationId: string, now = new Date(), opts
       timezone: l.location.timezone,
       weeklyFeeCents: l.weeklyFeeCents,
       playerCount: l._count.players,
-      settings: { gimmeDistanceFt: l.gimmeDistanceFt, mulligans: l.mulligans, greenSpeed: l.greenSpeed, teeRules: l.teeRules, minorAge: l.minorAge, openingWeeks: l.openingWeeks, handicapCap: l.handicapCap, throwOutEvery: l.throwOutEvery, pointsTop5: l.pointsTop5, pointsTop10: l.pointsTop10, pointsTop15: l.pointsTop15, pointsTeamWin: l.pointsTeamWin, pointsTeamTie: l.pointsTeamTie, firstPlacePct: l.firstPlacePct, firstPlaceCapCents: l.firstPlaceCapCents, secondPlacePct: l.secondPlacePct, secondPlaceCapCents: l.secondPlaceCapCents, championshipTopPct: l.championshipTopPct },
+      settings: { gimmeDistanceFt: l.gimmeDistanceFt, mulligans: l.mulligans, greenSpeed: l.greenSpeed, teeRules: shownTeeRules(l, l.weeks), minorAge: l.minorAge, seniorAge: l.seniorAge, openingWeeks: l.openingWeeks, handicapCap: l.handicapCap, throwOutEvery: l.throwOutEvery, pointsTop5: l.pointsTop5, pointsTop10: l.pointsTop10, pointsTop15: l.pointsTop15, pointsTeamWin: l.pointsTeamWin, pointsTeamTie: l.pointsTeamTie, firstPlacePct: l.firstPlacePct, firstPlaceCapCents: l.firstPlaceCapCents, secondPlacePct: l.secondPlacePct, secondPlaceCapCents: l.secondPlaceCapCents, championshipTopPct: l.championshipTopPct },
       rulesUrl: leagueRulesUrl(l),
-      tutorialSteps: kioskTutorialSteps(l, opts),
+      tutorialSteps: kioskTutorialSteps(l, { ...opts, groupTees }),
       /** Players may choose to play a week for free (no charge, no winnings). */
       freePlay: true,
       payoutBreakdown: payoutBreakdown(l),
@@ -1617,11 +1647,19 @@ export type WeekView = {
   courseName: string | null;
   /** Who built the GSPro course. */
   courseDesigner: string | null;
-  /** The one tee everybody plays that week; null = not announced. */
+  /** The regular tee that week (everybody's, unless a senior / women's tee is set); null = not announced. */
   teeName: string | null;
   teeYards: number | null;
-  /** "Yellow tees · 5,753 yds" */
+  /** Men of the league's senior age and over; null = the regular tee. */
+  seniorTeeName: string | null;
+  seniorTeeYards: number | null;
+  /** All women; null = the regular tee. */
+  womenTeeName: string | null;
+  womenTeeYards: number | null;
+  /** "Yellow tees · 5,753 yds", or "Regular Green 6,947 yds · Senior White 6,148 yds · Women Red 5,595 yds" */
   teeLabel: string | null;
+  /** Every tee of the week, regular first. */
+  tees: ReturnType<typeof weekTees>;
   opensAt: string;
   deadlineAt: string;
   deadlineLabel: string;
@@ -1660,7 +1698,12 @@ export async function leagueWeeks(leagueId: string, now = new Date()): Promise<W
       courseDesigner: w.courseDesigner,
       teeName: w.teeName,
       teeYards: w.teeYards,
+      seniorTeeName: w.seniorTeeName,
+      seniorTeeYards: w.seniorTeeYards,
+      womenTeeName: w.womenTeeName,
+      womenTeeYards: w.womenTeeYards,
       teeLabel: teeLabel(w),
+      tees: weekTees(w),
       opensAt: w.opensAt.toISOString(),
       deadlineAt: w.deadlineAt.toISOString(),
       deadlineLabel: fmtDeadline(w.deadlineAt, league.location.timezone),
@@ -1844,9 +1887,9 @@ export async function memberLeagueOverview(memberId: string, now = new Date()) {
       championshipNote: l.championshipNote,
       championshipPotCents: l.championshipPotCents,
       championshipTopPct: l.championshipTopPct,
-      settings: { gimmeDistanceFt: l.gimmeDistanceFt, mulligans: l.mulligans, greenSpeed: l.greenSpeed, teeRules: l.teeRules, openingWeeks: l.openingWeeks, handicapCap: l.handicapCap, throwOutEvery: l.throwOutEvery, pointsTop5: l.pointsTop5, pointsTop10: l.pointsTop10, pointsTop15: l.pointsTop15, pointsTeamWin: l.pointsTeamWin, pointsTeamTie: l.pointsTeamTie, firstPlacePct: l.firstPlacePct, firstPlaceCapCents: l.firstPlaceCapCents, secondPlacePct: l.secondPlacePct, secondPlaceCapCents: l.secondPlaceCapCents, minorAge: l.minorAge, weeklyFeeCents: l.weeklyFeeCents, championshipTopPct: l.championshipTopPct },
+      settings: { gimmeDistanceFt: l.gimmeDistanceFt, mulligans: l.mulligans, greenSpeed: l.greenSpeed, teeRules: shownTeeRules(l, l.weeks), seniorAge: l.seniorAge, openingWeeks: l.openingWeeks, handicapCap: l.handicapCap, throwOutEvery: l.throwOutEvery, pointsTop5: l.pointsTop5, pointsTop10: l.pointsTop10, pointsTop15: l.pointsTop15, pointsTeamWin: l.pointsTeamWin, pointsTeamTie: l.pointsTeamTie, firstPlacePct: l.firstPlacePct, firstPlaceCapCents: l.firstPlaceCapCents, secondPlacePct: l.secondPlacePct, secondPlaceCapCents: l.secondPlaceCapCents, minorAge: l.minorAge, weeklyFeeCents: l.weeklyFeeCents, championshipTopPct: l.championshipTopPct },
       rulesUrl: leagueRulesUrl(l),
-      tutorialSteps: kioskTutorialSteps(l, { bayNote }),
+      tutorialSteps: kioskTutorialSteps(l, { bayNote, groupTees: l.weeks.some(hasGroupTees) }),
       payoutBreakdown: payoutBreakdown(l),
       mulliganRule: mulliganRule(l),
       freePlayNote: bayNote,
@@ -1854,9 +1897,9 @@ export async function memberLeagueOverview(memberId: string, now = new Date()) {
       wouldBeMinor: isMinorFor(member.dob, l.minorAge),
       hasCard: member.paymentMethods.length > 0,
       card: member.paymentMethods[0] ?? null,
-      currentWeek: cur ? { id: cur.id, weekNumber: cur.weekNumber, courseName: cur.courseName, courseDesigner: cur.courseDesigner, teeName: cur.teeName, teeYards: cur.teeYards, teeLabel: teeLabel(cur), deadlineAt: cur.deadlineAt.toISOString(), deadlineLabel: fmtDeadline(cur.deadlineAt, l.location.timezone), isOpen: cur.opensAt <= now && cur.deadlineAt >= now, potCents: cur.potCents, submittedCount: cur._count.scores, mySubmitted: !!me?.scores.find((s) => s.weekId === cur.id && s.status !== "REJECTED") } : null,
+      currentWeek: cur ? { id: cur.id, weekNumber: cur.weekNumber, courseName: cur.courseName, courseDesigner: cur.courseDesigner, teeName: cur.teeName, teeYards: cur.teeYards, teeLabel: teeLabel(cur), tees: weekTees(cur), deadlineAt: cur.deadlineAt.toISOString(), deadlineLabel: fmtDeadline(cur.deadlineAt, l.location.timezone), isOpen: cur.opensAt <= now && cur.deadlineAt >= now, potCents: cur.potCents, submittedCount: cur._count.scores, mySubmitted: !!me?.scores.find((s) => s.weekId === cur.id && s.status !== "REJECTED") } : null,
       leaders: standings.slice(0, 5),
-      weeks: l.weeks.map((w) => ({ id: w.id, weekNumber: w.weekNumber, courseName: w.courseName, courseDesigner: w.courseDesigner, teeName: w.teeName, teeYards: w.teeYards, teeLabel: teeLabel(w), deadlineAt: w.deadlineAt.toISOString(), opensAt: w.opensAt.toISOString(), isChampionship: w.isChampionship, revealed: !!w.revealedAt, final: !!w.finalizedAt, potCents: w.potCents, submittedCount: w._count.scores, mySubmitted: !!me?.scores.find((s) => s.weekId === w.id && s.status !== "REJECTED"), myEntry: me?.entries.find((e) => e.weekId === w.id)?.status ?? null })),
+      weeks: l.weeks.map((w) => ({ id: w.id, weekNumber: w.weekNumber, courseName: w.courseName, courseDesigner: w.courseDesigner, teeName: w.teeName, teeYards: w.teeYards, teeLabel: teeLabel(w), tees: weekTees(w), deadlineAt: w.deadlineAt.toISOString(), opensAt: w.opensAt.toISOString(), isChampionship: w.isChampionship, revealed: !!w.revealedAt, final: !!w.finalizedAt, potCents: w.potCents, submittedCount: w._count.scores, mySubmitted: !!me?.scores.find((s) => s.weekId === w.id && s.status !== "REJECTED"), myEntry: me?.entries.find((e) => e.weekId === w.id)?.status ?? null })),
     });
   }
   return { member: { id: member.id, firstName: member.firstName, lastName: member.lastName }, leagues: out };
@@ -1881,9 +1924,9 @@ export async function leagueHub(leagueId: string, viewerMemberId?: string | null
       championshipNote: league.championshipNote,
       championshipPotCents: league.championshipPotCents,
       championshipTopPct: league.championshipTopPct,
-      settings: { gimmeDistanceFt: league.gimmeDistanceFt, mulligans: league.mulligans, greenSpeed: league.greenSpeed, teeRules: league.teeRules, openingWeeks: league.openingWeeks, handicapCap: league.handicapCap, throwOutEvery: league.throwOutEvery, pointsTop5: league.pointsTop5, pointsTop10: league.pointsTop10, pointsTop15: league.pointsTop15, pointsTeamWin: league.pointsTeamWin, pointsTeamTie: league.pointsTeamTie, firstPlacePct: league.firstPlacePct, firstPlaceCapCents: league.firstPlaceCapCents, secondPlacePct: league.secondPlacePct, secondPlaceCapCents: league.secondPlaceCapCents, minorAge: league.minorAge, weeklyFeeCents: league.weeklyFeeCents, championshipTopPct: league.championshipTopPct },
+      settings: { gimmeDistanceFt: league.gimmeDistanceFt, mulligans: league.mulligans, greenSpeed: league.greenSpeed, teeRules: shownTeeRules(league, weeks), seniorAge: league.seniorAge, openingWeeks: league.openingWeeks, handicapCap: league.handicapCap, throwOutEvery: league.throwOutEvery, pointsTop5: league.pointsTop5, pointsTop10: league.pointsTop10, pointsTop15: league.pointsTop15, pointsTeamWin: league.pointsTeamWin, pointsTeamTie: league.pointsTeamTie, firstPlacePct: league.firstPlacePct, firstPlaceCapCents: league.firstPlaceCapCents, secondPlacePct: league.secondPlacePct, secondPlaceCapCents: league.secondPlaceCapCents, minorAge: league.minorAge, weeklyFeeCents: league.weeklyFeeCents, championshipTopPct: league.championshipTopPct },
       rulesUrl: leagueRulesUrl(league),
-      tutorialSteps: kioskTutorialSteps(league, { bayNote }),
+      tutorialSteps: kioskTutorialSteps(league, { bayNote, groupTees: weeks.some(hasGroupTees) }),
       payoutBreakdown: payoutBreakdown(league),
       mulliganRule: mulliganRule(league),
       /** Shown while some bays are on a kiosk with no "Play for free" button; null once all are updated. */
@@ -2087,6 +2130,7 @@ function pickLeagueSettings(l: LeagueRow) {
   return {
     status: l.status,
     minorAge: l.minorAge,
+    seniorAge: l.seniorAge,
     weeklyFeeCents: l.weeklyFeeCents,
     firstPlacePct: l.firstPlacePct,
     firstPlaceCapCents: l.firstPlaceCapCents,
