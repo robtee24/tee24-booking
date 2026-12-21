@@ -21,6 +21,7 @@ import { handicapForWeek, strokesBack, weekLows, type HandicapSettings } from "@
 import { pointsForRank, rankByScore, type PointsSettings } from "@/lib/league/points";
 import { moneyPlaces, payoutBreakdown, teamMoneyPlaces, weeklyPayouts, type PayoutKind, type TeamResult } from "@/lib/league/payouts";
 import { courseLine, teeLabel } from "@/lib/league/course";
+import { leagueScopeWhere, leagueVisibleAt } from "@/lib/league/scope";
 import { championshipPotEligible, entryCounts, roundStats } from "@/lib/league/stats";
 import { kioskVersionAtLeast } from "@/lib/kiosk-switches";
 import { bestBall, drawTeams, pairKey, playMatch, type HoleCard } from "@/lib/league/teams";
@@ -70,16 +71,15 @@ async function loadLeague(leagueId: string): Promise<LeagueRow> {
  * location can see a league.
  */
 export async function leagueScopeForLocations(locationIds: string[]): Promise<Prisma.LeagueWhereInput> {
-  if (locationIds.length === 0) return { id: "__none__" };
+  if (locationIds.length === 0) return leagueScopeWhere([], []);
   const locs = await getPrisma().location.findMany({ where: { id: { in: locationIds } }, select: { organizationId: true } });
-  const orgIds = Array.from(new Set(locs.map((l) => l.organizationId).filter((x): x is string => !!x)));
-  return { OR: [{ locationId: { in: locationIds } }, ...(orgIds.length ? [{ organizationId: { in: orgIds } }] : [])] };
+  return leagueScopeWhere(locationIds, locs.map((l) => l.organizationId));
 }
 
 async function assertLeagueVisibleAt(league: { id: string; locationId: string; organizationId: string | null }, locationId: string) {
   if (league.locationId === locationId) return;
-  const loc = await getPrisma().location.findUnique({ where: { id: locationId }, select: { organizationId: true } });
-  if (loc?.organizationId && loc.organizationId === league.organizationId) return;
+  const loc = await getPrisma().location.findUnique({ where: { id: locationId }, select: { id: true, organizationId: true } });
+  if (leagueVisibleAt(league, loc)) return;
   throw new LeagueError("This league isn't available at this location", 403, "WRONG_LOCATION");
 }
 
