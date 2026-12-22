@@ -110,12 +110,11 @@ export function AdminSidebar({
       <div className="flex h-14 shrink-0 items-center justify-between px-4">
         <Link
           href={adminRoutes.home()}
-          className={cn("flex min-h-11 items-center gap-2 rounded-apple-sm pr-2 text-apple-lg font-semibold tracking-tight", FOCUS_RING)}
+          className={cn("flex min-h-11 items-center gap-2.5 rounded-apple-sm pr-2 text-apple-lg font-semibold tracking-tight", FOCUS_RING)}
         >
-          <span className="flex h-7 w-7 items-center justify-center rounded-apple-sm bg-brand-700 text-[11px] font-bold text-white">
-            T24
-          </span>
-          Tee24
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/tee24-logo.png" alt="Tee24 Indoor Golf Center" width={53} height={40} className="h-10 w-auto shrink-0" />
+          Admin
         </Link>
         <button
           ref={closeRef}
