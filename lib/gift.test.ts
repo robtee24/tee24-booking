@@ -4,6 +4,8 @@ import {
   drawGiftCredit,
   giftCoverageLabel,
   giftCreditCoverage,
+  giftDiscountAmountLabel,
+  giftDiscountCents,
   formatUsPhone,
   giftDurationLabel,
   giftExpiry,
@@ -14,6 +16,7 @@ import {
   giftRedeemable,
   giftSummary,
   giftTotals,
+  isGiftDiscount,
   isGiftablePlan,
   phoneEnding,
   validGiftMonths,
@@ -54,10 +57,66 @@ describe("what can be given", () => {
   });
 });
 
+describe("a discount the recipient qualifies for", () => {
+  const service25 = { type: "PERCENT", value: 25 };
+
+  it("comes off every month, before tax and the card surcharge", () => {
+    // 3 months of The Tin Cup in Louisville (6% sales tax): $75 a month instead of $100.
+    const t = giftTotals({ plan: tinCup, priceCents: 10000, guestCount: 0, months: 3, taxRateBps: 600, cardSurchargeBps: 0, discount: service25 });
+    expect(t).toEqual({ unitCents: 10000, guestCents: 0, quantity: 3, discountCents: 7500, subtotalCents: 22500, taxCents: 1350, surchargeCents: 0, totalCents: 23850 });
+    // Clarksville: no sales tax, 3% card surcharge.
+    const c = giftTotals({ plan: tinCup, priceCents: 10000, guestCount: 0, months: 1, taxRateBps: 0, cardSurchargeBps: 300, discount: service25 });
+    expect(c).toMatchObject({ discountCents: 2500, subtotalCents: 7500, surchargeCents: 225, totalCents: 7725 });
+  });
+
+  it("is worked out on the price with the guest add-on, as it is on a signup", () => {
+    const t = giftTotals({ plan: tinCup, priceCents: 10000, guestCount: 1, months: 2, taxRateBps: 0, cardSurchargeBps: 0, discount: service25 });
+    // 25% of $125 is $31.25 a month: $62.50 off two months.
+    expect(t).toMatchObject({ unitCents: 12500, discountCents: 6250, subtotalCents: 18750, totalCents: 18750 });
+  });
+
+  it("rounds each month the way a monthly payment would be rounded", () => {
+    // 25% of $59.99 is $14.9975: $15.00 off each month, so exactly 6 x $44.99.
+    const t = giftTotals({ plan: { ...tinCup, guestAddonCents: null }, priceCents: 5999, guestCount: 0, months: 6, taxRateBps: 0, cardSurchargeBps: 0, discount: service25 });
+    expect(t.discountCents).toBe(1500 * 6);
+    expect(t.subtotalCents).toBe(4499 * 6);
+  });
+
+  it("can be a fixed amount, and never takes more than the price", () => {
+    expect(giftDiscountCents({ type: "FIXED", value: 2000 }, 10000)).toBe(2000);
+    expect(giftDiscountCents({ type: "FIXED", value: 20000 }, 10000)).toBe(10000);
+    expect(giftDiscountCents({ type: "PERCENT", value: 150 }, 10000)).toBe(10000);
+    expect(giftDiscountCents({ type: "PERCENT", value: -5 }, 10000)).toBe(0);
+    expect(giftDiscountCents(null, 10000)).toBe(0);
+    expect(giftDiscountCents(service25, 0)).toBe(0);
+  });
+
+  it("changes nothing when there is none", () => {
+    const opts = { plan: tinCup, priceCents: 10000, guestCount: 1, months: 6, taxRateBps: 600, cardSurchargeBps: 300 };
+    expect(giftTotals({ ...opts, discount: null })).toEqual(giftTotals(opts));
+  });
+
+  it("is only a standing rate with no minimum term", () => {
+    // The first responder / senior rate: every payment, no commitment.
+    expect(isGiftDiscount({ scope: "FOREVER", commitmentMonths: null })).toBe(true);
+    expect(isGiftDiscount({ scope: "FOREVER" })).toBe(true);
+    // "First month half off, 2-month minimum" is for someone joining and paying monthly.
+    expect(isGiftDiscount({ scope: "ONE_TIME", commitmentMonths: 2 })).toBe(false);
+    expect(isGiftDiscount({ scope: "ONE_TIME", commitmentMonths: null })).toBe(false);
+    expect(isGiftDiscount({ scope: "RECURRING", commitmentMonths: null })).toBe(false);
+    expect(isGiftDiscount({ scope: "FOREVER", commitmentMonths: 3 })).toBe(false);
+  });
+
+  it("is named by what it takes off", () => {
+    expect(giftDiscountAmountLabel(service25)).toBe("25% off");
+    expect(giftDiscountAmountLabel({ type: "FIXED", value: 2000 })).toBe("$20.00 off");
+  });
+});
+
 describe("what the buyer pays", () => {
   it("is the monthly price with guests, for every month, plus sales tax", () => {
     const t = giftTotals({ plan: tinCup, priceCents: 10000, guestCount: 1, months: 2, taxRateBps: 600, cardSurchargeBps: 0 });
-    expect(t).toEqual({ unitCents: 12500, guestCents: 2500, quantity: 2, subtotalCents: 25000, taxCents: 1500, surchargeCents: 0, totalCents: 26500 });
+    expect(t).toEqual({ unitCents: 12500, guestCents: 2500, quantity: 2, discountCents: 0, subtotalCents: 25000, taxCents: 1500, surchargeCents: 0, totalCents: 26500 });
   });
 
   it("adds the card surcharge on top of the taxed amount", () => {

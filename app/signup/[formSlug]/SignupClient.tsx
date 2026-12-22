@@ -196,6 +196,11 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
   const [giftAdding, setGiftAdding] = useState(false);
   const [giftAddError, setGiftAddError] = useState<string | null>(null);
   const [giftAdded, setGiftAdded] = useState<{ valueCents: number; coverage: string; number: string } | null>(null);
+  // A gift bought at a discounted rate (first responder, senior…): the ID that backs it is uploaded before redeeming.
+  const [giftIdFile, setGiftIdFile] = useState<{ name: string; dataUrl: string } | null>(null);
+  const [giftIdBusy, setGiftIdBusy] = useState(false);
+  const [giftIdError, setGiftIdError] = useState<string | null>(null);
+  const giftIdInputRef = React.useRef<HTMLInputElement | null>(null);
   const applyGift = React.useCallback((g: GiftOffer) => {
     setGiftDeclined(false);
     setSelectedPlanId(g.plan.id);
@@ -343,6 +348,19 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
     setPromoIds((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
     setPromoIdErrors((e) => ({ ...e, [id]: "" }));
   }
+  async function onGiftIdPicked(file: File | null) {
+    if (!file) return;
+    setGiftIdBusy(true);
+    setGiftIdError(null);
+    try {
+      setGiftIdFile({ name: file.name, dataUrl: await fileToUploadDataUrl(file) });
+    } catch (e) {
+      setGiftIdError(e instanceof Error ? e.message : "Could not read that file");
+    } finally {
+      setGiftIdBusy(false);
+      if (giftIdInputRef.current) giftIdInputRef.current.value = "";
+    }
+  }
   async function onPromoIdPicked(id: string, file: File | null) {
     if (!file) return;
     setPromoIdBusy(id);
@@ -438,8 +456,9 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
         docsToSign.length > 0 && "a signature on the waiver",
       ].filter((v): v is string => Boolean(v))
     : [];
+  const giftIdMissing = giftOn && !!gift.idUpload && !giftIdFile;
   const profileValid =
-    nameOk && (!!onFile?.email || emailOk) && phoneVerified && !hasMembership && !noGiftFound && !lookingUp &&
+    nameOk && (!!onFile?.email || emailOk) && phoneVerified && !hasMembership && !noGiftFound && !lookingUp && !giftIdMissing &&
     dobOk && (!!onFile?.gender || !!profile.gender) &&
     addressOk && photoOk && docsOk && ecOk && familyOk && smsConsent &&
     customFields.every((f) => !f.required || Boolean(custom[f.id]));
@@ -464,6 +483,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
         ? "This number already has a membership. Sign in to your account instead."
         : noGiftFound
           ? "No gift certificate found for this number."
+        : giftIdMissing
+          ? "Upload your ID for your gift's discounted rate."
         : !nameOk
           ? "Enter your first and last name."
           : !onFile?.email && !emailOk
@@ -506,6 +527,8 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
     setGiftAccount(null);
     setGiftAdded(null);
     setGiftAddError(null);
+    setGiftIdFile(null);
+    setGiftIdError(null);
   }
 
   /** Already a member: put the gift on the membership they have. Nothing else is asked for. */
@@ -674,6 +697,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
           utm,
           referralCode,
           giftId: giftOn ? gift.id : undefined,
+          giftIdDataUrl: giftOn && gift.idUpload && giftIdFile ? giftIdFile.dataUrl : undefined,
           sourceId: card && "sourceId" in card ? card.sourceId : null,
           verificationToken: card && "sourceId" in card ? card.verificationToken : null,
           useCardOnFile: card && "useCardOnFile" in card ? true : undefined,
@@ -1231,6 +1255,25 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
               </div>
             )}
             <div className={lookingUp || hasMembership || noGiftFound ? "hidden" : "space-y-4"}>
+            {giftOn && gift.idUpload && (
+              <Card>
+                <div data-testid="gift-id-upload">
+                  <CardHeader title="Your ID" subtitle={`Your gift from ${gift.fromName} uses a discounted rate: ${gift.idUpload.discountName}.`} />
+                  <div className="mt-4">
+                    <div className="text-apple-sm font-medium text-apple-text">{gift.idUpload.label} <span className="text-apple-red">*</span></div>
+                    <p className="mt-0.5 text-apple-xs text-apple-text-tertiary">A clear photo or PDF of the ID that qualifies you for it. Our staff verifies it before your first visit.</p>
+                    <input ref={giftIdInputRef} type="file" accept="image/*,application/pdf" className="hidden" onChange={(e) => void onGiftIdPicked(e.target.files?.[0] ?? null)} />
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <Button variant="secondary" size="sm" onClick={() => giftIdInputRef.current?.click()} loading={giftIdBusy}>
+                        <Upload className="h-4 w-4" /> {giftIdFile ? "Replace file" : "Upload ID"}
+                      </Button>
+                      {giftIdFile && <span className="inline-flex items-center gap-1 text-apple-xs text-apple-green"><FileCheck className="h-4 w-4" /> {giftIdFile.name}</span>}
+                    </div>
+                    {giftIdError && <p className="mt-1 text-apple-xs text-apple-red">{giftIdError}</p>}
+                  </div>
+                </div>
+              </Card>
+            )}
             {returning && (
               <div className="rounded-apple border border-apple-green/40 bg-apple-green/5 p-4 text-apple-sm text-apple-text">
                 <p className="font-medium">Welcome back{returning.firstName ? `, ${returning.firstName}` : ""}!</p>
@@ -1463,6 +1506,7 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                     <Row label="Length" value={gift.endsAt ? `${gift.months === 12 ? "1 year" : `${gift.months} month${gift.months === 1 ? "" : "s"}`}, ends ${new Date(gift.endsAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : "24 hours from now"} />
                     {gift.endsAt && <Row label="Renews" value="No. It ends by itself." />}
                     <Row label={`Gift certificate ${gift.number}`} value="Paid in full" />
+                    {gift.idUpload && giftIdFile && <Row label="ID uploaded" value={<span className="text-apple-xs">{giftIdFile.name} · pending review</span>} />}
                   </>
                 ) : (
                   <>

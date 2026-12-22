@@ -29,7 +29,7 @@ export default async function GiftConfirmationPage({ params, searchParams }: { p
   const steps = [
     <>Go to <a href={gift.redeemUrl} className="font-medium text-apple-blue hover:underline">{gift.redeemShortUrl}</a>, or scan the code on the certificate.</>,
     <>Enter the mobile number the gift is for, <span className="font-medium">{formatUsPhone(gift.recipientPhone)}</span>, and the code we text to it.</>,
-    <>Fill in their details and sign the waiver. Nothing to pay and no card needed.{gift.months ? " The membership starts that day and ends by itself; it never renews. If they're already a member there's nothing to fill in: the gift's value comes off their membership payments." : " The 24 hours start then, so they should redeem it on the day they want to play."}</>,
+    <>Fill in their details and sign the waiver. Nothing to pay and no card needed.{gift.discountIdRequired ? " Because you chose a discounted rate for them, they'll be asked to upload a photo of the ID that qualifies them for it." : ""}{gift.months ? " The membership starts that day and ends by itself; it never renews. If they're already a member there's nothing to fill in: the gift's value comes off their membership payments." : " The 24 hours start then, so they should redeem it on the day they want to play."}</>,
   ];
 
   return (
@@ -90,7 +90,8 @@ export default async function GiftConfirmationPage({ params, searchParams }: { p
         <section className="rounded-apple border border-apple-border bg-white p-5">
           <h2 className="text-apple-lg font-semibold text-apple-text">Receipt</h2>
           <dl className="mt-3 space-y-1.5 text-apple-sm">
-            <Row label={`${giftProductName(gift)}${gift.months ? `, ${gift.months === 12 ? "1 year" : `${gift.months} month${gift.months === 1 ? "" : "s"}`}` : ""}`} value={<Money cents={gift.subtotalCents} />} />
+            <Row label={`${giftProductName(gift)}${gift.months ? `, ${gift.months === 12 ? "1 year" : `${gift.months} month${gift.months === 1 ? "" : "s"}`}` : ""}`} value={<Money cents={gift.subtotalCents + gift.discountCents} />} />
+            {gift.discountCents > 0 && <Row label={gift.discountName ?? "Discount"} value={<span className="text-apple-green">−<Money cents={gift.discountCents} /></span>} />}
             {gift.taxCents > 0 && <Row label="Sales tax" value={<Money cents={gift.taxCents} />} />}
             {gift.surchargeCents > 0 && <Row label="Card surcharge" value={<Money cents={gift.surchargeCents} />} />}
             <div className="my-1 border-t border-apple-divider" />
@@ -107,9 +108,9 @@ export default async function GiftConfirmationPage({ params, searchParams }: { p
 
 function Row({ label, value }: { label: string; value: React.ReactNode }) {
   return (
-    <div className="flex items-center justify-between gap-4">
+    <div className="flex items-start justify-between gap-4">
       <dt className="text-apple-text-secondary">{label}</dt>
-      <dd className="text-right font-medium text-apple-text">{value}</dd>
+      <dd className="shrink-0 text-right font-medium text-apple-text">{value}</dd>
     </div>
   );
 }

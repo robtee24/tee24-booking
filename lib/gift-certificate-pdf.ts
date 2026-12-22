@@ -23,9 +23,12 @@ export type GiftCertificateData = {
   guestCount: number;
   months: number | null;
   visitsPerPeriod: number | null;
-  /** One month (or one pass) with guests, before tax. */
+  /** One month (or one pass) with guests, before any discount and before tax. */
   unitCents: number;
+  /** What was paid before tax, after any discount: the value printed on the certificate. */
   subtotalCents: number;
+  /** Bought at a discounted rate that needs an ID: the recipient is told to have it ready. */
+  discountIdRequired?: boolean;
   purchasedAt: Date;
   expiresAt: Date | null;
   locationName: string;
@@ -188,7 +191,7 @@ export async function renderGiftCertificatePdf(d: GiftCertificateData): Promise<
 
   // Value, on the photo.
   const valueBig = money(d.subtotalCents);
-  const valueSmall = isPass ? (d.guestCount > 0 ? `Day pass with ${d.guestCount === 1 ? "a guest" : `${d.guestCount} guests`}` : "One day pass") : d.months === 1 ? "1 month of membership" : `${d.months} months at ${money(d.unitCents)}`;
+  const valueSmall = isPass ? (d.guestCount > 0 ? `Day pass with ${d.guestCount === 1 ? "a guest" : `${d.guestCount} guests`}` : "One day pass") : d.months === 1 ? "1 month of membership" : `${d.months} months at ${money(d.months ? Math.round(d.subtotalCents / d.months) : d.unitCents)}`;
   const boxW = Math.max(132, textWidth(valueSmall, { font: sans, size: 8.5, color: WHITE }) + 28);
   const boxH = 64;
   const boxX = PAGE_W - MARGIN - boxW;
@@ -270,7 +273,7 @@ export async function renderGiftCertificatePdf(d: GiftCertificateData): Promise<
   const panelW = PAGE_W - 2 * panelX;
   roundedRect(page, panelX, PANEL_Y, panelW, PANEL_H, 12, { fill: GREEN_TINT, stroke: GREEN, strokeWidth: 1 });
   line(page, "HOW TO REDEEM", panelX + 20, PANEL_Y + PANEL_H - 22, { font: sansBold, size: 8.5, color: GREEN_DEEP, tracking: 2.6 });
-  line(page, "Nothing to pay. No card needed.", panelX + 20 + textWidth("HOW TO REDEEM", { font: sansBold, size: 8.5, color: INK, tracking: 2.6 }) + 14, PANEL_Y + PANEL_H - 22, { font: sans, size: 8.5, color: BODY });
+  line(page, d.discountIdRequired ? "Nothing to pay. No card needed. This gift uses a discounted rate, so have your qualifying ID ready to upload." : "Nothing to pay. No card needed.", panelX + 20 + textWidth("HOW TO REDEEM", { font: sansBold, size: 8.5, color: INK, tracking: 2.6 }) + 14, PANEL_Y + PANEL_H - 22, { font: sans, size: 8.5, color: BODY });
 
   const qrSize = 78;
   const qrPad = 7;

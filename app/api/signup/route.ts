@@ -67,7 +67,9 @@ export const dynamic = "force-dynamic";
  *
  * Redeeming a gift certificate: the body carries `giftId` (from /api/signup/returning,
  * which finds the gift bought for the verified mobile number). The plan and guests then
- * come from the gift, never from the form; no discount, family add-on or card applies;
+ * come from the gift, never from the form; no discount, family add-on or card applies
+ * (a gift bought at a discounted rate that needs an ID asks for it here, as `giftIdDataUrl`,
+ * and it is saved for the team to check like any promotion ID);
  * nothing is charged. A gifted membership is a prepaid block: it starts today, never
  * renews and ends by itself after the months that were bought.
  *
@@ -162,6 +164,21 @@ export async function POST(req: NextRequest) {
       body.familyMembers = [];
       body.sourceId = null;
       body.useCardOnFile = false;
+    }
+    // The buyer chose a discounted rate the recipient has to qualify for (first responder, senior…):
+    // the ID that backs it is uploaded now, and checked by the team like any promotion ID.
+    let giftIdUpload: string | null = null;
+    if (gift?.discountIdRequired) {
+      const upload = body.giftIdDataUrl;
+      if (typeof upload !== "string" || !upload) {
+        return NextResponse.json({ error: `Your gift was bought at a discounted rate (${gift.discountName ?? "ID required"}). Upload your qualifying ID to redeem it.` }, { status: 400 });
+      }
+      try {
+        parseUploadDataUrl(upload);
+      } catch (e) {
+        return NextResponse.json({ error: e instanceof UploadError ? e.message : "Invalid ID upload" }, { status: 400 });
+      }
+      giftIdUpload = upload;
     }
     const cardOnFile = body.useCardOnFile === true ? returning?.card ?? null : null;
     if (body.useCardOnFile === true && !cardOnFile) {
@@ -501,6 +518,9 @@ export async function POST(req: NextRequest) {
       if (p.requiresIdUpload && upload) {
         await saveMemberUpload({ memberId: member.id, kind: "PROMO_ID", label: p.idUploadLabel ?? p.signupTitle ?? p.name, discountId: p.id, dataUrl: upload });
       }
+    }
+    if (gift && giftIdUpload) {
+      await saveMemberUpload({ memberId: member.id, kind: "PROMO_ID", label: `Gift certificate ${certificateNumber(gift.number)}: ${gift.discountName ?? "discounted rate"}`.slice(0, 240), discountId: gift.discountId, dataUrl: giftIdUpload });
     }
 
     // Waivers: assign + sign in one go (signatures were collected on the form)

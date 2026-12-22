@@ -89,7 +89,7 @@ export function GiftCertificatesScreen({ slug, initialSearch = "" }: { slug: str
     { key: "what", header: "Gift", cell: (g) => <span className="font-medium">{g.what}</span> },
     { key: "for", header: "Gift for", cell: (g) => <div className="min-w-0"><div className="truncate">{g.recipientName}</div><div className="truncate text-apple-xs text-apple-text-tertiary">{g.recipientPhone}</div></div> },
     { key: "from", header: "Bought by", cell: (g) => <div className="min-w-0"><div className="truncate">{g.buyerName}</div><div className="truncate text-apple-xs text-apple-text-tertiary">{g.buyerEmail}</div></div> },
-    { key: "paid", header: "Paid", align: "right", cell: (g) => <span className="tabular-nums">{formatMoney(g.totalCents)}</span> },
+    { key: "paid", header: "Paid", align: "right", cell: (g) => <div><span className="tabular-nums">{formatMoney(g.totalCents)}</span>{g.discountName && <div className="whitespace-nowrap text-apple-xs text-apple-text-tertiary">with discount</div>}</div> },
     { key: "status", header: "Status", cell: (g) => <div><StatusPill g={g} />{g.status === "REDEEMED" && g.redeemedAt && <div className="mt-0.5 text-apple-xs text-apple-text-tertiary">{day(g.redeemedAt)}{g.redeemedAs === "CREDIT" ? ` · ${g.creditCents > 0 ? `${formatMoney(g.creditCents)} left` : "all used"}` : ""}</div>}{g.status === "PAID" && g.expiresAt && <div className="mt-0.5 whitespace-nowrap text-apple-xs text-apple-text-tertiary">Redeem by {day(g.expiresAt)}</div>}</div> },
   ];
 
@@ -162,6 +162,12 @@ function ManageDrawer({ slug, gift, onClose, onChanged }: { slug: string; gift: 
             Paid {formatMoney(gift.totalCents)}{gift.expiresAt && open ? ` · redeem by ${day(gift.expiresAt)}` : ""}
             {gift.status === "REDEEMED" && gift.redeemedAt ? ` · redeemed ${day(gift.redeemedAt)}${gift.redeemedEndsAt ? `, membership ends ${day(gift.redeemedEndsAt)}` : ""}` : ""}
           </div>
+          {gift.discountName && (
+            <p className="mt-2 text-apple-sm text-apple-text" data-testid="gift-discount">
+              Discount: {gift.discountName} (−{formatMoney(gift.discountCents)}).
+              {gift.discountIdRequired ? (gift.status === "REDEEMED" && gift.redeemedAs === "MEMBERSHIP" ? " They uploaded their ID when they redeemed it: check it under ID verification on their account." : gift.status === "PAID" ? " Someone new uploads their ID when they redeem it; an existing member gets what was paid toward their payments, with no ID." : "") : ""}
+            </p>
+          )}
           {gift.status === "REDEEMED" && gift.redeemedAs === "CREDIT" && (
             <p className="mt-2 text-apple-sm text-apple-text">
               {gift.recipientName} was already a member, so this gift went toward their membership payments. {gift.creditCents > 0 ? `${formatMoney(gift.creditCents)} is still to come off their next payments.` : "It has all been used."}

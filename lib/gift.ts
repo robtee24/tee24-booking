@@ -42,12 +42,39 @@ export function validGiftMonths(raw: unknown): number | null {
   return (GIFT_MONTH_OPTIONS as readonly number[]).includes(n) ? n : null;
 }
 
+/** A discount as a gift needs it: a percentage or a fixed amount off each month. */
+export type GiftDiscountFields = { type: string; value: number };
+
+/**
+ * Which of the signup form's promotions can also go on a gift: a standing rate (it comes off every
+ * payment) with no minimum term, such as the first responder and senior rate. A first-month offer is
+ * for someone joining and paying monthly; a gift is paid for up front.
+ */
+export function isGiftDiscount(d: { scope: string; commitmentMonths?: number | null }): boolean {
+  return d.scope === "FOREVER" && !d.commitmentMonths;
+}
+
+/** What a discount takes off one month (or one pass): the same sum as on a signup, never more than the price. */
+export function giftDiscountCents(d: GiftDiscountFields | null | undefined, unitCents: number): number {
+  if (!d || unitCents <= 0) return 0;
+  if (d.type === "PERCENT") return Math.min(unitCents, Math.round((unitCents * Math.min(100, Math.max(0, d.value))) / 100));
+  return Math.min(unitCents, Math.max(0, d.value));
+}
+
+/** "25% off" / "$20.00 off" */
+export function giftDiscountAmountLabel(d: GiftDiscountFields): string {
+  return d.type === "PERCENT" ? `${d.value}% off` : `$${(d.value / 100).toFixed(2)} off`;
+}
+
 export type GiftTotals = {
-  /** One month (or one pass) with its guests, before tax. */
+  /** One month (or one pass) with its guests, before any discount and before tax. */
   unitCents: number;
   guestCents: number;
   /** Months for a membership, 1 for a day pass. */
   quantity: number;
+  /** What the discount takes off in total (every month). 0 without one. */
+  discountCents: number;
+  /** What is paid before tax: every month after the discount. */
   subtotalCents: number;
   taxCents: number;
   surchargeCents: number;
@@ -58,7 +85,8 @@ const bps = (cents: number, rate: number) => Math.round((cents * Math.max(0, rat
 
 /**
  * What the buyer pays: the same price the recipient would pay signing up themselves
- * (plan + guests, each month), with the club's sales tax and card surcharge.
+ * (plan + guests, each month, less a discount they qualify for), with the club's sales
+ * tax and card surcharge.
  */
 export function giftTotals(opts: {
   plan: GiftPlanFields;
@@ -68,16 +96,20 @@ export function giftTotals(opts: {
   months: number | null;
   taxRateBps: number;
   cardSurchargeBps: number;
+  /** A discount the recipient qualifies for. It comes off every month, as it would on their own membership. */
+  discount?: GiftDiscountFields | null;
 }): GiftTotals {
   const kind = giftKindOf(opts.plan);
   const guests = Math.max(0, Math.min(Math.floor(opts.guestCount) || 0, maxGuestsFor(opts.plan)));
   const guestCents = guestCentsFor(opts.plan, guests);
   const unitCents = Math.max(0, opts.priceCents) + guestCents;
   const quantity = kind === "MEMBERSHIP" ? Math.max(1, opts.months ?? 1) : 1;
-  const subtotalCents = unitCents * quantity;
+  const eachOffCents = giftDiscountCents(opts.discount, unitCents);
+  const discountCents = eachOffCents * quantity;
+  const subtotalCents = (unitCents - eachOffCents) * quantity;
   const taxCents = bps(subtotalCents, opts.taxRateBps);
   const surchargeCents = bps(subtotalCents + taxCents, opts.cardSurchargeBps);
-  return { unitCents, guestCents, quantity, subtotalCents, taxCents, surchargeCents, totalCents: subtotalCents + taxCents + surchargeCents };
+  return { unitCents, guestCents, quantity, discountCents, subtotalCents, taxCents, surchargeCents, totalCents: subtotalCents + taxCents + surchargeCents };
 }
 
 export type GiftDescribed = { planName: string; productType: string; guestCount: number; months: number | null };

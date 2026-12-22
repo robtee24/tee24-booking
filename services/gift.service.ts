@@ -2,7 +2,11 @@
  * Gift certificates (public gift page → certificate → redeemed on the signup form).
  *
  *  - Buying: the buyer picks a club, a membership (for 1–12 months) or a day pass,
- *    guests, and says who it is for (name + mobile number). The card is charged
+ *    guests, and says who it is for (name + mobile number). If the recipient qualifies
+ *    for a standing discount the signup form offers (first responder, senior, military,
+ *    student…), the buyer can choose it: it comes off every month, as it would if the
+ *    recipient signed up themselves, and the recipient uploads the ID that backs it
+ *    when they redeem the gift (the team checks it, as for any signup). The card is charged
  *    through the club's Square account and recorded the way a counter sale is: a
  *    Charge and a Sale, so it shows under Sales, in the day's takings, and can be
  *    refunded from there. The buyer gets the certificate as a PDF.
@@ -25,10 +29,10 @@ import { keepAlive } from "@/lib/background";
 import { toE164 } from "@/lib/phone";
 import { memberUrl } from "@/lib/public-url";
 import { getSquareCreds, publicConfigFromCreds, squareCreatePayment, squareSupportsCardEntry, SquareApiError, type SquarePublicConfig } from "@/lib/square";
-import { guestTotalsCents, isRecurringMembership, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
-import { GIFT_MONTH_OPTIONS, giftCoverageLabel, giftCreditCoverage, certificateNumber, formatUsPhone, giftExpiry, giftKindOf, giftMembershipEnd, giftProductName, giftRedeemable, giftSummary, giftTotals, isGiftablePlan, validGiftMonths, type GiftKind } from "@/lib/gift";
+import { guestTotalsCents, isRecurringMembership, maxGuestsFor, membershipDisplayName, type SignupPromo } from "@/lib/membership-pricing";
+import { GIFT_MONTH_OPTIONS, giftCoverageLabel, giftCreditCoverage, certificateNumber, formatUsPhone, giftExpiry, giftKindOf, giftMembershipEnd, giftProductName, giftRedeemable, giftSummary, giftTotals, isGiftDiscount, isGiftablePlan, validGiftMonths, type GiftKind } from "@/lib/gift";
 import { LIVE_SUBSCRIPTION_STATUSES, findReturningMember, memberIdsForPhone } from "@/services/signup-returning.service";
-import { findRecurringDiscountsForMember, stackedDiscountCents } from "@/services/discount.service";
+import { findRecurringDiscountsForMember, listSignupPromos, stackedDiscountCents } from "@/services/discount.service";
 
 /** A problem the buyer can fix. The message is shown as written. */
 export class GiftError extends Error {
@@ -55,6 +59,19 @@ export type GiftCatalogPlan = {
   guestTotalsCents: number[];
 };
 
+/** A discount the buyer can choose when the person they are giving to qualifies for it. */
+export type GiftCatalogDiscount = {
+  id: string;
+  /** "25% off for Active Military, Veterans, First Responders, Students & Seniors (55+)" */
+  title: string;
+  type: string;
+  value: number;
+  /** The recipient uploads an ID when they redeem the gift. */
+  requiresIdUpload: boolean;
+  /** The plans it applies to; empty means all of them. */
+  planIds: string[];
+};
+
 export type GiftCatalogLocation = {
   slug: string;
   name: string;
@@ -65,6 +82,7 @@ export type GiftCatalogLocation = {
   /** The signup form the recipient redeems on. */
   formSlug: string;
   plans: GiftCatalogPlan[];
+  discounts: GiftCatalogDiscount[];
   square: SquarePublicConfig;
 };
 
@@ -73,9 +91,9 @@ export type GiftCatalog = { locations: GiftCatalogLocation[]; monthOptions: numb
 type LocationRow = { id: string; organizationId: string | null; name: string; slug: string; city: string | null; taxRateBps: number; cardSurchargeBps: number; currency: string };
 
 /** The club's signup form and the plans on it that can be given, priced for that club. */
-async function giftablePlansAt(location: { id: string }): Promise<{ formSlug: string; plans: Array<{ plan: MembershipPlan; priceCents: number }> } | null> {
+async function giftablePlansAt(location: { id: string }): Promise<{ formId: string; formSlug: string; plans: Array<{ plan: MembershipPlan; priceCents: number }> } | null> {
   const prisma = getPrisma();
-  const form = await prisma.signupForm.findFirst({ where: { locationId: location.id, active: true }, orderBy: { createdAt: "asc" }, select: { slug: true, allowedPlanIds: true } });
+  const form = await prisma.signupForm.findFirst({ where: { locationId: location.id, active: true }, orderBy: { createdAt: "asc" }, select: { id: true, slug: true, allowedPlanIds: true } });
   if (!form) return null;
   const allowed = (form.allowedPlanIds as string[] | null) ?? [];
   const [plans, overrides] = await Promise.all([
@@ -87,6 +105,7 @@ async function giftablePlansAt(location: { id: string }): Promise<{ formSlug: st
   ]);
   const override = new Map(overrides.map((o) => [o.planId, o.priceCents]));
   return {
+    formId: form.id,
     formSlug: form.slug,
     // Memberships first, then day passes, each in the order the signup form lists them.
     plans: plans
@@ -95,6 +114,17 @@ async function giftablePlansAt(location: { id: string }): Promise<{ formSlug: st
       .map((plan) => ({ plan, priceCents: override.get(plan.id) ?? plan.priceCents })),
   };
 }
+
+/**
+ * The discounts a gift can carry at this club: the ones its signup form offers that are a standing
+ * rate (see isGiftDiscount). Each says which plans it applies to, exactly as on the signup form.
+ */
+async function giftDiscountsAt(location: { organizationId: string | null }, formId: string): Promise<SignupPromo[]> {
+  const promos = await listSignupPromos({ organizationId: location.organizationId, signupFormId: formId });
+  return promos.filter((p) => isGiftDiscount(p));
+}
+
+const discountFitsPlan = (d: { planIds: string[] }, planId: string) => d.planIds.length === 0 || d.planIds.includes(planId);
 
 /** Everything the gift page needs: each club that can sell a gift online, and what it sells. */
 export async function getGiftCatalog(): Promise<GiftCatalog> {
@@ -108,6 +138,7 @@ export async function getGiftCatalog(): Promise<GiftCatalog> {
   for (const loc of locations) {
     const [offer, creds] = await Promise.all([giftablePlansAt(loc), getSquareCreds(loc.id)]);
     if (!offer || !offer.plans.length || !creds || !squareSupportsCardEntry(creds)) continue;
+    const discounts = await giftDiscountsAt(loc, offer.formId);
     out.push({
       slug: loc.slug,
       name: loc.name,
@@ -127,6 +158,9 @@ export async function getGiftCatalog(): Promise<GiftCatalog> {
         maxGuests: maxGuestsFor(plan),
         guestTotalsCents: guestTotalsCents(plan),
       })),
+      discounts: discounts
+        .filter((d) => offer.plans.some(({ plan }) => discountFitsPlan(d, plan.id)))
+        .map((d) => ({ id: d.id, title: d.title, type: d.type, value: d.value, requiresIdUpload: d.requiresIdUpload, planIds: d.planIds })),
     });
   }
   return { locations: out, monthOptions: [...GIFT_MONTH_OPTIONS] };
@@ -138,6 +172,8 @@ export type GiftPurchaseInput = {
   planId: string;
   guestCount: number;
   months: number | null;
+  /** A discount the recipient qualifies for, chosen by the buyer. */
+  discountId: string | null;
   recipientName: string;
   recipientPhone: string;
   message: string | null;
@@ -212,6 +248,7 @@ export function parseGiftPurchase(raw: unknown): GiftPurchaseInput {
     planId,
     guestCount: Math.max(0, Math.floor(Number(r.guestCount ?? 0)) || 0),
     months: r.months == null ? null : validGiftMonths(r.months),
+    discountId: str("discountId", 80) || null,
     recipientName,
     recipientPhone,
     message: (typeof r.message === "string" ? r.message.trim().replace(/\s+/g, " ").slice(0, 160) : "") || null,
@@ -239,8 +276,10 @@ function definitelyNotCharged(e: unknown): boolean {
 /** Record a paid gift the way a counter sale is recorded, and open the certificate for redemption. */
 async function openPaidGift(gift: GiftCertificate, chargeId: string | null, paidAt: Date): Promise<GiftCertificate> {
   const quantity = gift.productType === "DAY_PASS" ? 1 : Math.max(1, gift.months ?? 1);
+  // The sale lists the gift at its full price; a discount is the sale's discount, as at the counter.
+  const fullCents = gift.subtotalCents + gift.discountCents;
   const lineItems = [
-    { description: `Gift certificate ${certificateNumber(gift.number)}: ${giftSummary(gift)}, for ${gift.recipientName}`, quantity, unitCents: gift.unitCents, totalCents: gift.subtotalCents },
+    { description: `Gift certificate ${certificateNumber(gift.number)}: ${giftSummary(gift)}, for ${gift.recipientName}`, quantity, unitCents: gift.unitCents, totalCents: fullCents },
     ...(gift.surchargeCents > 0 ? [{ description: "Card surcharge", quantity: 1, unitCents: gift.surchargeCents, totalCents: gift.surchargeCents }] : []),
   ];
   return getPrisma().$transaction(async (tx) => {
@@ -253,10 +292,11 @@ async function openPaidGift(gift: GiftCertificate, chargeId: string | null, paid
         status: "PAID",
         paymentKind: "CARD",
         chargeId,
-        subtotalCents: gift.subtotalCents + gift.surchargeCents,
+        subtotalCents: fullCents + gift.surchargeCents,
+        discountCents: gift.discountCents,
         taxCents: gift.taxCents,
         totalCents: gift.totalCents,
-        notes: `Bought online on the gift page. Recipient: ${gift.recipientName}, ${formatUsPhone(gift.recipientPhone)}.`,
+        notes: `Bought online on the gift page. Recipient: ${gift.recipientName}, ${formatUsPhone(gift.recipientPhone)}.${gift.discountCents > 0 ? ` Discount: ${gift.discountName ?? "discounted rate"}${gift.discountIdRequired ? " (the recipient uploads their ID when they redeem it)" : ""}.` : ""}`,
         lineItems: { create: lineItems },
       },
     });
@@ -297,7 +337,13 @@ export async function purchaseGift(raw: unknown): Promise<{ token: string; numbe
   const creds = await getSquareCreds(location.id);
   if (!creds || !squareSupportsCardEntry(creds)) throw new GiftError("Gifts can't be bought online for this club at the moment. Please call us.", 409);
 
-  const totals = giftTotals({ plan, priceCents, guestCount: input.guestCount, months, taxRateBps: location.taxRateBps, cardSurchargeBps: location.cardSurchargeBps });
+  // A discount is taken from the club's own list, never from what the browser says it is worth.
+  const discount = input.discountId
+    ? (await giftDiscountsAt(location, offer.formId)).find((d) => d.id === input.discountId && discountFitsPlan(d, plan.id)) ?? null
+    : null;
+  if (input.discountId && !discount) throw new GiftError("That discount can't be used on this gift. Untick it and try again.");
+
+  const totals = giftTotals({ plan, priceCents, guestCount: input.guestCount, months, taxRateBps: location.taxRateBps, cardSurchargeBps: location.cardSurchargeBps, discount });
   if (totals.totalCents <= 0) throw new GiftError("That gift has no price set. Please call us.");
 
   const described = { planName: plan.name, productType: plan.productType, guestCount: input.guestCount, months };
@@ -316,6 +362,10 @@ export async function purchaseGift(raw: unknown): Promise<{ token: string; numbe
         months,
         unitCents: totals.unitCents,
         subtotalCents: totals.subtotalCents,
+        discountId: discount?.id ?? null,
+        discountName: discount?.title ?? null,
+        discountCents: totals.discountCents,
+        discountIdRequired: Boolean(discount?.requiresIdUpload),
         taxCents: totals.taxCents,
         surchargeCents: totals.surchargeCents,
         totalCents: totals.totalCents,
@@ -401,7 +451,7 @@ export async function purchaseGift(raw: unknown): Promise<{ token: string; numbe
     action: "billing.charge",
     entityType: "GiftCertificate",
     entityId: gift.id,
-    after: { number: gift.number, planId: plan.id, months, guestCount: input.guestCount, totalCents: totals.totalCents, saleId: gift.saleId, chargeId: charge.id },
+    after: { number: gift.number, planId: plan.id, months, guestCount: input.guestCount, discountId: discount?.id ?? null, discountCents: totals.discountCents, totalCents: totals.totalCents, saleId: gift.saleId, chargeId: charge.id },
     metadata: { locationId: location.id, via: "gift_page" },
   });
 
@@ -415,13 +465,17 @@ export async function purchaseGift(raw: unknown): Promise<{ token: string; numbe
       : onAccount?.how === "wait"
         ? " The recipient already has a pass or membership here that ends by itself. They can redeem this gift once that has ended, and it starts a new one."
         : " The recipient is already on a membership here that someone else pays for, or that has no monthly payment, so they will need your help to use this gift. The signup form tells them to call or text the club.";
+  // Someone who puts it toward a membership they already have gets what was paid, so no ID is asked for.
+  const discountNote = !discount
+    ? ""
+    : ` Discount: ${discount.title} (-$${(totals.discountCents / 100).toFixed(2)}).${discount.requiresIdUpload && onAccount?.how !== "credit" ? " The recipient uploads their ID when they redeem it; check it on their account then (Memberships, ID verification)." : ""}`;
   void adminNotify({
     organizationId: location.organizationId,
     locationId: location.id,
     kind: "payment.received",
     severity: alreadyMember && onAccount?.how !== "credit" && onAccount?.how !== "wait" ? "WARN" : "INFO",
     title: `Gift certificate sold: ${giftSummary(described)}`,
-    body: `${input.buyerName} bought ${certificateNumber(gift.number)} for ${input.recipientName} (${formatUsPhone(input.recipientPhone)}), $${(totals.totalCents / 100).toFixed(2)}.${memberNote}`,
+    body: `${input.buyerName} bought ${certificateNumber(gift.number)} for ${input.recipientName} (${formatUsPhone(input.recipientPhone)}), $${(totals.totalCents / 100).toFixed(2)}.${discountNote}${memberNote}`,
     link: `/admin/locations/${location.slug}/sales/gift-certificates`,
     data: { giftCertificateId: gift.id },
   });
@@ -456,7 +510,12 @@ export type GiftView = {
   months: number | null;
   visitsPerPeriod: number | null;
   unitCents: number;
+  /** What was paid before tax, after any discount. */
   subtotalCents: number;
+  discountName: string | null;
+  discountCents: number;
+  /** The recipient uploads the ID that backs the discount when they redeem. */
+  discountIdRequired: boolean;
   taxCents: number;
   surchargeCents: number;
   totalCents: number;
@@ -496,6 +555,9 @@ export async function getGiftView(token: string): Promise<GiftView | null> {
     visitsPerPeriod: plan?.visitsPerPeriod ?? null,
     unitCents: g.unitCents,
     subtotalCents: g.subtotalCents,
+    discountName: g.discountCents > 0 ? g.discountName ?? "Discount" : null,
+    discountCents: g.discountCents,
+    discountIdRequired: g.discountIdRequired,
     taxCents: g.taxCents,
     surchargeCents: g.surchargeCents,
     totalCents: g.totalCents,
@@ -519,7 +581,8 @@ export async function emailCertificateToBuyer(gift: Pick<GiftCertificate, "token
   const what = giftSummary(view);
   const page = memberUrl(`/gift/${encodeURIComponent(view.token)}`);
   const rows = [
-    [`${what}`, money(view.subtotalCents)],
+    [`${what}`, money(view.subtotalCents + view.discountCents)],
+    ...(view.discountCents > 0 ? [[view.discountName ?? "Discount", `-${money(view.discountCents)}`]] : []),
     ...(view.taxCents > 0 ? [["Sales tax", money(view.taxCents)]] : []),
     ...(view.surchargeCents > 0 ? [["Card surcharge", money(view.surchargeCents)]] : []),
   ];
@@ -535,7 +598,7 @@ ${rows.map(([l, v]) => `<tr><td style="padding:6px 0;border-bottom:1px solid #e2
 <ol style="margin:0 0 14px;padding-left:20px;color:#475569;">
 <li>Go to <a href="${view.redeemUrl}">${esc(view.redeemShortUrl)}</a> (or scan the code on the certificate).</li>
 <li>Enter the mobile number this gift is for, ${esc(formatUsPhone(view.recipientPhone))}, and the code we text to it.</li>
-<li>Fill in their details and sign the waiver. Nothing to pay and no card needed.${view.months ? " If they're already a member there's nothing to fill in: the gift's value comes off their membership payments." : ""}</li>
+<li>Fill in their details and sign the waiver. Nothing to pay and no card needed.${view.discountIdRequired ? " Because you chose a discounted rate for them, they'll be asked to upload a photo of the ID that qualifies them for it." : ""}${view.months ? " If they're already a member there's nothing to fill in: the gift's value comes off their membership payments." : ""}</li>
 </ol>
 <p style="margin:0;font-size:12px;color:#94a3b8;">Certificate ${esc(view.number)} · ${esc(view.locationName)}${view.expiresAt ? ` · redeem by ${view.expiresAt.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}` : ""}</p>`;
   const res = await sendEmail({
@@ -585,6 +648,8 @@ export type GiftOffer = {
   endsAt: string | null;
   /** The last day the gift can be redeemed. */
   expiresAt: string | null;
+  /** The gift was bought at a discounted rate that needs an ID: the form asks for it before the gift is redeemed. */
+  idUpload: { discountName: string; label: string } | null;
   plan: GiftOfferPlan;
 };
 
@@ -596,8 +661,10 @@ export type GiftLookup = {
 };
 
 async function toOffer(g: GiftCertificate): Promise<GiftOffer | null> {
-  const plan = await getPrisma().membershipPlan.findUnique({ where: { id: g.planId } });
+  const prisma = getPrisma();
+  const plan = await prisma.membershipPlan.findUnique({ where: { id: g.planId } });
   if (!plan) return null;
+  const discount = g.discountIdRequired && g.discountId ? await prisma.discount.findUnique({ where: { id: g.discountId }, select: { idUploadLabel: true } }) : null;
   return {
     id: g.id,
     number: certificateNumber(g.number),
@@ -608,6 +675,7 @@ async function toOffer(g: GiftCertificate): Promise<GiftOffer | null> {
     summary: giftSummary(g),
     endsAt: g.months ? giftMembershipEnd(new Date(), g.months).toISOString() : null,
     expiresAt: g.expiresAt?.toISOString() ?? null,
+    idUpload: g.discountIdRequired ? { discountName: g.discountName ?? "a discounted rate", label: discount?.idUploadLabel?.trim() || "Upload your qualifying ID" } : null,
     plan: {
       id: plan.id,
       name: plan.name,
@@ -851,6 +919,11 @@ export type GiftAdminRow = {
   buyerName: string;
   buyerEmail: string;
   totalCents: number;
+  /** The discount the buyer chose for the recipient, and what it took off. Null without one. */
+  discountName: string | null;
+  discountCents: number;
+  /** The recipient uploads their ID when they redeem; it is then on their account to check. */
+  discountIdRequired: boolean;
   saleId: string | null;
   expiresAt: string | null;
   redeemedAt: string | null;
@@ -891,6 +964,9 @@ export async function listGiftCertificates(locationId: string): Promise<GiftAdmi
     buyerName: g.buyerName,
     buyerEmail: g.buyerEmail,
     totalCents: g.totalCents,
+    discountName: g.discountCents > 0 ? g.discountName ?? "Discount" : null,
+    discountCents: g.discountCents,
+    discountIdRequired: g.discountIdRequired,
     saleId: g.saleId,
     expiresAt: g.expiresAt?.toISOString() ?? null,
     redeemedAt: g.redeemedAt?.toISOString() ?? null,

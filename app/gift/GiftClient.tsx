@@ -1,17 +1,18 @@
 "use client";
 /**
  * The gift page: choose a club, a membership (and how many months) or a day pass,
- * guests, who it is for, then pay. The certificate is on the next page.
+ * guests, a discount the recipient qualifies for (first responder, senior…), who it
+ * is for, then pay. The certificate is on the next page.
  *
  * Prices shown here are a preview; /api/gift works the charge out again from the
  * club's own prices.
  */
 import React, { useMemo, useState } from "react";
-import { Check, Gift, Printer, Smartphone, Users } from "lucide-react";
+import { BadgePercent, Check, Gift, Printer, Smartphone, Users } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { Card, CardHeader, Input, Money, Textarea } from "@/components/ui";
 import { CardForm } from "@/components/payments/CardForm";
-import { GIFT_VALID_YEARS, giftDurationLabel, giftProductName, giftSummary } from "@/lib/gift";
+import { GIFT_VALID_YEARS, giftDiscountAmountLabel, giftDiscountCents, giftDurationLabel, giftProductName, giftSummary } from "@/lib/gift";
 import type { GiftCatalog, GiftCatalogPlan } from "@/services/gift.service";
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -38,6 +39,10 @@ export function GiftClient({ catalog, initialClub }: { catalog: GiftCatalog; ini
   const plan: GiftCatalogPlan | null = club?.plans.find((p) => p.id === planId) ?? null;
   const [months, setMonths] = useState(3);
   const [guestCount, setGuestCount] = useState(0);
+  // A discount the recipient qualifies for. It only counts while the chosen club and plan offer it.
+  const [discountId, setDiscountId] = useState("");
+  const discounts = useMemo(() => (club && plan ? club.discounts.filter((d) => d.planIds.length === 0 || d.planIds.includes(plan.id)) : []), [club, plan]);
+  const discount = discounts.find((d) => d.id === discountId) ?? null;
   const [recipientName, setRecipientName] = useState("");
   const [recipientPhone, setRecipientPhone] = useState("");
   const [message, setMessage] = useState("");
@@ -68,11 +73,14 @@ export function GiftClient({ catalog, initialClub }: { catalog: GiftCatalog; ini
     const guests = guestCount > 0 ? plan.guestTotalsCents[Math.min(guestCount, plan.guestTotalsCents.length) - 1] ?? 0 : 0;
     const unit = plan.priceCents + guests;
     const quantity = plan.kind === "MEMBERSHIP" ? months : 1;
-    const subtotal = unit * quantity;
+    // The discount comes off every month, as it would on the recipient's own membership.
+    const eachOff = giftDiscountCents(discount, unit);
+    const full = unit * quantity;
+    const subtotal = (unit - eachOff) * quantity;
     const tax = bps(subtotal, club.taxRateBps);
     const surcharge = bps(subtotal + tax, club.cardSurchargeBps);
-    return { unit, guests, quantity, subtotal, tax, surcharge, total: subtotal + tax + surcharge };
-  }, [plan, club, guestCount, months]);
+    return { unit, unitNet: unit - eachOff, guests, quantity, full, discount: eachOff * quantity, subtotal, tax, surcharge, total: subtotal + tax + surcharge };
+  }, [plan, club, guestCount, months, discount]);
 
   const described = plan ? { planName: plan.name, productType: isPass ? "DAY_PASS" : "RECURRING", guestCount, months: isPass ? null : months } : null;
 
@@ -105,6 +113,7 @@ export function GiftClient({ catalog, initialClub }: { catalog: GiftCatalog; ini
             planId: plan.id,
             guestCount,
             months: isPass ? null : months,
+            discountId: discount?.id ?? null,
             recipientName: recipientName.trim(),
             recipientPhone,
             message: message.trim() || null,
@@ -211,7 +220,7 @@ export function GiftClient({ catalog, initialClub }: { catalog: GiftCatalog; ini
                   {catalog.monthOptions.map((m) => (
                     <button key={m} type="button" role="radio" aria-checked={months === m} onClick={() => setMonths(m)} className={chip(months === m)}>
                       <span className="block font-medium text-apple-text">{monthsLabel(m)}</span>
-                      <span className="block text-apple-xs text-apple-text-tertiary"><Money cents={(plan.priceCents + (guestCount > 0 ? plan.guestTotalsCents[guestCount - 1] ?? 0 : 0)) * m} currency={club.currency} /></span>
+                      <span className="block text-apple-xs text-apple-text-tertiary"><Money cents={(totals?.unitNet ?? plan.priceCents) * m} currency={club.currency} /></span>
                     </button>
                   ))}
                 </div>
@@ -232,6 +241,35 @@ export function GiftClient({ catalog, initialClub }: { catalog: GiftCatalog; ini
                           <span className="block text-apple-xs text-apple-text-tertiary">{n === 0 ? "—" : <>+<Money cents={plan.guestTotalsCents[n - 1] ?? 0} currency={club.currency} />{isPass ? "" : " per month"}</>}</span>
                         </button>
                       ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {plan && discounts.length > 0 && (
+              <div className="mt-6 border-t border-apple-divider pt-5" data-testid="gift-discounts">
+                <div className="flex items-start gap-3">
+                  <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-apple-green/10 text-apple-green"><BadgePercent className="h-4 w-4" /></span>
+                  <div className="min-w-0 flex-1">
+                    <h3 className="font-medium text-apple-text">Discounts</h3>
+                    <p className="mt-0.5 text-apple-xs text-apple-text-tertiary">Choose this if the person you&apos;re giving it to qualifies. It&apos;s the same rate they would get signing up themselves.</p>
+                    <div className="mt-3 space-y-2">
+                      {discounts.map((d) => {
+                        const selected = discount?.id === d.id;
+                        return (
+                          <button key={d.id} type="button" aria-pressed={selected} data-testid="gift-discount" onClick={() => setDiscountId(selected ? "" : d.id)} className={["flex w-full items-start justify-between gap-3 rounded-apple border p-4 text-left transition-colors", selected ? "border-apple-green bg-apple-green/5 ring-2 ring-apple-green/20" : "border-apple-border bg-white hover:border-apple-green/40"].join(" ")}>
+                            <span className="min-w-0">
+                              <span className="block font-medium text-apple-text">{d.title}</span>
+                              <span className="mt-1 block text-apple-xs text-apple-text-secondary">
+                                {giftDiscountAmountLabel(d)}{isPass ? " the pass" : " every month of the gift"}.
+                                {d.requiresIdUpload ? " They upload a photo of their ID when they redeem the gift, and we check it before their first visit." : ""}
+                              </span>
+                            </span>
+                            <span className={["mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded border", selected ? "border-apple-green bg-apple-green text-white" : "border-apple-border"].join(" ")}>{selected && <Check className="h-3 w-3" />}</span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -265,7 +303,8 @@ export function GiftClient({ catalog, initialClub }: { catalog: GiftCatalog; ini
               <Card>
                 <CardHeader title="Review and pay" subtitle="You pay once, today. Nothing renews, and the person you're giving it to is never charged." />
                 <dl className="mt-4 space-y-1.5 rounded-apple bg-apple-fill-secondary p-4 text-apple-sm" data-testid="gift-summary">
-                  <Row label={<><span className="font-medium text-apple-text">{giftProductName(described)}</span><span className="block text-apple-xs text-apple-text-tertiary">{isPass ? giftDurationLabel(described) : <>{monthsLabel(months)} × <Money cents={totals.unit} currency={club.currency} /></>} · {club.name}</span></>} value={<Money cents={totals.subtotal} currency={club.currency} />} />
+                  <Row label={<><span className="font-medium text-apple-text">{giftProductName(described)}</span><span className="block text-apple-xs text-apple-text-tertiary">{isPass ? giftDurationLabel(described) : <>{monthsLabel(months)} × <Money cents={totals.unit} currency={club.currency} /></>} · {club.name}</span></>} value={<Money cents={totals.full} currency={club.currency} />} />
+                  {discount && totals.discount > 0 && <Row label={<>{discount.title}<span className="block text-apple-xs text-apple-text-tertiary">{giftDiscountAmountLabel(discount)}{isPass ? "" : " every month"}</span></>} value={<span className="text-apple-green">−<Money cents={totals.discount} currency={club.currency} /></span>} />}
                   {totals.tax > 0 && <Row label="Sales tax" value={<Money cents={totals.tax} currency={club.currency} />} />}
                   {totals.surcharge > 0 && <Row label="Card surcharge" value={<Money cents={totals.surcharge} currency={club.currency} />} />}
                   <div className="my-1 border-t border-apple-divider" />
@@ -275,6 +314,7 @@ export function GiftClient({ catalog, initialClub }: { catalog: GiftCatalog; ini
                   <p className="mt-3 text-apple-sm text-apple-text-secondary">
                     {giftSummary(described)} for <span className="font-medium text-apple-text">{recipientName.trim()}</span>
                     {digits(recipientPhone).length === 10 ? <>, redeemed with <span className="font-medium text-apple-text">{recipientPhone}</span></> : null}.
+                    {discount?.requiresIdUpload ? ` You chose a discounted rate, so ${recipientName.trim().split(" ")[0]} will be asked to upload their qualifying ID when they redeem it.` : ""}
                   </p>
                 )}
                 <div className="mt-5">

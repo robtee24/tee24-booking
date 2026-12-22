@@ -2159,9 +2159,18 @@ model GiftCertificate {
   guestCount       Int       @default(0)
   /// Months of membership paid for; null for a day pass.
   months           Int?
-  /// Price of one month (or one pass) including guests, before tax.
+  /// Price of one month (or one pass) including guests, before any discount and before tax.
   unitCents        Int
+  /// What was paid before tax: every month (or the pass) after the discount.
   subtotalCents    Int
+  /// A standing discount the buyer chose because the recipient qualifies for it (first responder, senior…).
+  discountId       String?
+  /// The discount's name as the buyer saw it, in case it is renamed or removed later.
+  discountName     String?
+  /// What the discount took off in total, before tax. 0 when there is none.
+  discountCents    Int       @default(0)
+  /// The recipient uploads the ID that backs the discount when they redeem the gift.
+  discountIdRequired Boolean @default(false)
   taxCents         Int       @default(0)
   surchargeCents   Int       @default(0)
   totalCents       Int
