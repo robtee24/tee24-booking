@@ -25,7 +25,10 @@ type CreateBookingModalProps = {
   onClose: () => void;
   draft: CreateBookingDraft | null;
   bays: Bay[];
+  /** The shortest booking, in minutes. */
   timeStep: number;
+  /** What the length moves in, in minutes. */
+  durationStep: number;
   timeOptions: TimeOption[];
   onUpdateDraft: (updates: Partial<CreateBookingDraft>) => void;
   onCreate: () => Promise<void>;
@@ -39,6 +42,7 @@ export function CreateBookingModal({
   draft,
   bays,
   timeStep,
+  durationStep,
   timeOptions,
   onUpdateDraft,
   onCreate,
@@ -149,7 +153,7 @@ export function CreateBookingModal({
             <input
               type="number"
               min={timeStep}
-              step={timeStep}
+              step={durationStep}
               value={draft.duration}
               onChange={(e) => handleDurationChange(Number(e.target.value))}
               className="input"

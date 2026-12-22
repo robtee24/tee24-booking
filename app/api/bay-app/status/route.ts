@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getPrisma } from '@/lib/db';
+import { cancelsOnNoShow } from '@/lib/booking-cancellation';
 import { kioskHeartbeatDue, parseUpdateBlocked, recordKioskHeartbeat } from '@/lib/kiosk-heartbeat';
 import { kioskSwitches } from '@/lib/kiosk-switches';
 import { remoteInfoForKiosk, normalizeNodeId } from '@/lib/remote/meshcentral';
@@ -94,7 +95,7 @@ export async function GET(req: Request) {
     const [currentBooking, nextBooking, bay, , later] = await Promise.all([
       prisma.booking.findFirst({
         where: { locationId, bayNumber, canceledAt: null, start: { lte: now }, end: { gt: now } },
-        select: { id: true, firstName: true, lastName: true, start: true, end: true, checkedInAt: true },
+        select: { id: true, firstName: true, lastName: true, start: true, end: true, checkedInAt: true, createdVia: true },
         orderBy: { start: 'asc' },
       }),
       prisma.booking.findFirst({
@@ -172,7 +173,10 @@ export async function GET(req: Request) {
         bayAppEnabled: location.bayAppEnabled,
         bayAppUnlockMinutes: location.bayAppUnlockMinutes,
         bayAppWarningMinutes: location.bayAppWarningMinutes,
-        bayAppAutoCancelOnTimeout: location.bayAppAutoCancelOnTimeout,
+        // The kiosk only uses this for the line under the lock screen's countdown ("until this
+        // reservation is cancelled" or "left to sign in"). A staff-made reservation is never
+        // cancelled for no check-in (cancel-timeout refuses), so the lock must not say it will be.
+        bayAppAutoCancelOnTimeout: location.bayAppAutoCancelOnTimeout && (!currentBooking || cancelsOnNoShow(currentBooking)),
         bayAppGuestEnforcement: location.bayAppGuestEnforcement,
         // Play asks for a phone number (kiosk 1.5+). Same switch as the older walk-in question.
         bayAppSignIn: location.bayAppWalkInBooking,

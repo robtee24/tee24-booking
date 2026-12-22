@@ -11,6 +11,19 @@ export type CancelVia =
   | "KIOSK_TIMEOUT" // the bay kiosk: nobody checked in before the unlock window closed
   | "KIOSK_SIGN_IN"; // the bay kiosk: a sign-in that made the reservation was undone
 
+/** Who made a reservation, when that changes how it is treated. Stored on Booking.createdVia; null for every other. */
+export type CreatedVia = "ADMIN"; // a staff member, on the admin schedule
+
+/**
+ * Whether the bay kiosk may cancel a reservation because nobody checked in
+ * before the unlock window closed. One that staff made on the admin schedule
+ * is held for its whole time, checked in or not: staff booked the bay on
+ * purpose, often for someone who will not sign in at the kiosk.
+ */
+export function cancelsOnNoShow(booking: { createdVia: string | null | undefined }): boolean {
+  return booking.createdVia !== ("ADMIN" satisfies CreatedVia);
+}
+
 /** The text sent when a location has not written its own. */
 export const DEFAULT_CANCELLATION_TEXT = "Your Tee24 Golf reservation has been cancelled for {{date}} at {{startTime}}.";
 

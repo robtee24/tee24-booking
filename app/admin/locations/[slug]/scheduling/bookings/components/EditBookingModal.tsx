@@ -27,7 +27,10 @@ type EditBookingModalProps = {
     phone: string;
   } | null;
   bays: Bay[];
+  /** The shortest booking, in minutes. */
   timeStep: number;
+  /** What the length moves in, in minutes. */
+  durationStep: number;
   timeOptions: { label: string; value: string }[];
   onSave: () => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -41,6 +44,7 @@ export function EditBookingModal({
   editing,
   bays,
   timeStep,
+  durationStep,
   timeOptions,
   onSave,
   onDelete,
@@ -119,7 +123,7 @@ export function EditBookingModal({
             <input
               type="number"
               min={timeStep}
-              step={timeStep}
+              step={durationStep}
               value={editing.duration}
               onChange={(e) => onFieldChange({ duration: Math.max(timeStep, Number(e.target.value) || timeStep) })}
               className="input"

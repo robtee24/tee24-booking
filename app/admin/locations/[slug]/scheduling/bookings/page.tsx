@@ -52,6 +52,13 @@ function addMinutesToLocalISO(localISO: string, minutes: number): string {
 
 const DRAG_KEY = "admin-booking-drag";
 
+/**
+ * Staff can start a reservation on any quarter hour and size it in quarter
+ * hours, whatever the club's shortest booking is (that only sets the shortest
+ * and the default length here). The server puts no such limit on staff.
+ */
+const ADMIN_STEP_MINUTES = 15;
+
 // ──────────────────────────────────────────────────────────────
 // Main Component
 // ──────────────────────────────────────────────────────────────
@@ -121,8 +128,11 @@ export default function LocationBookingsPage() {
 
   const bookings = data?.bookings;
   const locationTimezone = data?.timezone ?? "UTC";
+  // The club's shortest booking: the shortest and the default length of one made here, and the grid's lines.
   const timeStep = Math.max(5, data?.minBookingMinutes || 60);
-  const timeOptions = useMemo(() => buildTimeOptions(timeStep), [timeStep]);
+  // What start times and lengths move in: quarter hours, or finer when the club's shortest booking is.
+  const adminStep = Math.min(ADMIN_STEP_MINUTES, timeStep);
+  const timeOptions = useMemo(() => buildTimeOptions(adminStep), [adminStep]);
 
   // ───── Navigation ─────
   const goPrev = () => setDate((d) => new Date(d.getTime() - 86400000));
@@ -246,7 +256,7 @@ export default function LocationBookingsPage() {
     const defaultBay = bays[0]?.id || "";
     const selectedDate = fmtDate(date);
     const now = new Date();
-    const roundedMinutes = Math.floor(now.getMinutes() / timeStep) * timeStep;
+    const roundedMinutes = Math.floor(now.getMinutes() / adminStep) * adminStep;
     const fallbackHHMM = `${String(now.getHours()).padStart(2, "0")}:${String(roundedMinutes).padStart(2, "0")}`;
     const startLocal = buildLocalISO(selectedDate, fallbackHHMM);
     const endLocal = addMinutesToLocalISO(startLocal, timeStep);
@@ -321,7 +331,7 @@ export default function LocationBookingsPage() {
     const rect = col.getBoundingClientRect();
     const y = e.clientY - rect.top;
     const minutesRaw = Math.round(y / pxPerMin);
-    const snapped = Math.round(minutesRaw / timeStep) * timeStep;
+    const snapped = Math.round(minutesRaw / adminStep) * adminStep;
     const hh = Math.floor(snapped / 60);
     const mm = snapped % 60;
     const hhmm = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
@@ -476,6 +486,7 @@ export default function LocationBookingsPage() {
             draft={creatingDraft}
             bays={bays}
             timeStep={timeStep}
+            durationStep={adminStep}
             timeOptions={timeOptions}
             getBlockedSlots={getBlockedSlots}
             isSlotBlocked={isSlotBlocked}
@@ -491,6 +502,7 @@ export default function LocationBookingsPage() {
             editing={editing}
             bays={bays}
             timeStep={timeStep}
+            durationStep={adminStep}
             timeOptions={timeOptions}
             onSave={saveEdit}
             onDelete={deleteBooking}

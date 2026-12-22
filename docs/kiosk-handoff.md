@@ -532,6 +532,13 @@ Asked for by the owner. 1.5.8 is 1.5.7 plus the two items below, so everything t
 - **Mulligans on the card.** With the league set to allow them (the current setting) a card showing mulligans on is never rejected, on any kiosk version; the check only exists when the league has them off. Fixed in `readSettings`: a card that lists `Gimmes: 10 ft` followed by `Mulligans: Off` was read as gimmes off and rejected.
 - Not tested: a real Square refund or charge through `setEntryPlay` (covered with billing mocked on a scratch database), and a real GSPro scorecard.
 
+### Staff-made reservations are not cancelled for no check-in (server only, 21 Dec 2026 — no kiosk release; **not run against a bay**)
+
+- A reservation staff make on the admin schedule (`POST /api/admin/bookings`) is marked `Booking.createdVia = "ADMIN"` (migration `20261222110000_booking_created_via`). `POST /api/bay-app/cancel-timeout` refuses those with `{ cancelled: false, reason: "made by staff" }` (`cancelsOnNoShow` in `lib/booking-cancellation.ts`, tested), so the reservation stays on the schedule for its whole time and no no-show text goes out.
+- The kiosk is unchanged: it still locks the bay at the start time, and when the unlock window closes it dismisses the lock and asks for the cancel, which is refused. While such a reservation is the current one, `GET /api/bay-app/status` reports `bayAppAutoCancelOnTimeout: false`, so the lock reads "left to sign in for this reservation" rather than "until this reservation is cancelled". The kiosk uses that field for nothing else.
+- **Limits.** Only reservations made after the deploy are marked; ones staff made earlier have no `createdVia` and are still cancelled. A reservation a customer made and staff then moved or edited is still the customer's, and is still cancelled.
+- The admin schedule now offers start times and lengths in 15-minute steps (`ADMIN_STEP_MINUTES` in `app/admin/locations/[slug]/scheduling/bookings/page.tsx`), so reservations can begin at :15, :30 and :45; dragging one snaps to the same steps. The shortest and default length is still the location's `minBookingMinutes`.
+
 ### Remote-support server (deployed 27 Oct 2026)
 
 - MeshCentral runs on Fly.io: app `tee24-remote`, region `ord`, one machine, volume `meshcentral_data` (config and DB live on the volume, so the Dockerfile’s `config.json` is only used on first boot). Public URL **https://remote.tee24.golf** (Fly cert issued; CNAME at Bluehost → `tee24-remote.fly.dev`). The site is served by Fly, not Vercel — Vercel is serverless and cannot hold the agents’ persistent WebSockets.

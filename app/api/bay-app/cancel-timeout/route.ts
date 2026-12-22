@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getPrisma } from '@/lib/db';
-import type { CancelVia } from '@/lib/booking-cancellation';
+import { cancelsOnNoShow, type CancelVia } from '@/lib/booking-cancellation';
 import { kioskSwitches } from '@/lib/kiosk-switches';
 import { keepAlive } from '@/lib/background';
 import { sendNoShowCancellationText } from '@/services/booking.service';
@@ -18,6 +18,8 @@ export const runtime = 'nodejs';
  *   - the location has explicitly opted in to auto-cancel (off by default)
  *   - the unlock window has actually elapsed by the SERVER clock
  *   - the booking is not checked in, not already cancelled, and not over
+ *   - the booking was not made by staff on the admin schedule (those are held
+ *     for their whole time, checked in or not)
  * Every other case returns { ok: true, cancelled: false, reason } so the kiosk
  * simply dismisses its prompt.
  *
@@ -58,7 +60,7 @@ export async function POST(req: Request) {
 
     const booking = await prisma.booking.findUnique({
       where: { id: bookingId },
-      select: { id: true, locationId: true, bayNumber: true, start: true, end: true, canceledAt: true, checkedInAt: true },
+      select: { id: true, locationId: true, bayNumber: true, start: true, end: true, canceledAt: true, checkedInAt: true, createdVia: true },
     });
     if (!booking) {
       return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
@@ -71,6 +73,9 @@ export async function POST(req: Request) {
     }
     if (booking.canceledAt) {
       return NextResponse.json({ ok: true, cancelled: false, reason: 'already cancelled' });
+    }
+    if (!cancelsOnNoShow(booking)) {
+      return NextResponse.json({ ok: true, cancelled: false, reason: 'made by staff' });
     }
 
     // Server-side time check: never trust the kiosk's clock.

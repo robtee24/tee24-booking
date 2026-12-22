@@ -15,7 +15,7 @@ import {
 import { checkBookingLimits, identifyByFrom, personConditions } from "@/lib/booking-person";
 import { audit } from "@/lib/audit";
 import { buildTemplateVars } from "@/lib/template-vars";
-import { cancellationTextSetting, NO_SHOW_CANCELLATION_TEXT, shouldSendCancellationText, type CancelVia } from "@/lib/booking-cancellation";
+import { cancellationTextSetting, NO_SHOW_CANCELLATION_TEXT, shouldSendCancellationText, type CancelVia, type CreatedVia } from "@/lib/booking-cancellation";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PUBLIC + ADMIN: CREATE BOOKING (unified + now supports admin bay selection)
@@ -240,6 +240,8 @@ export async function createBooking(input: CreateBookingInput) {
       phone: phone?.trim() ?? "",
       managementToken: token,
       memberId: memberId ?? null,
+      // Staff-made reservations are marked so the bay kiosk never cancels them for no check-in.
+      createdVia: input.source === "ADMIN" ? ("ADMIN" satisfies CreatedVia) : null,
     },
     select: {
       id: true,

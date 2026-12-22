@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cancellationActivity, cancellationTextSetting, DEFAULT_CANCELLATION_TEXT, NO_SHOW_CANCELLATION_TEXT, shouldSendCancellationText } from "./booking-cancellation";
+import { cancellationActivity, cancellationTextSetting, cancelsOnNoShow, DEFAULT_CANCELLATION_TEXT, NO_SHOW_CANCELLATION_TEXT, shouldSendCancellationText } from "./booking-cancellation";
 import { renderTemplate } from "./template";
 import { buildTemplateVars } from "./template-vars";
 
@@ -23,6 +23,16 @@ describe("shouldSendCancellationText", () => {
   it("leaves the kiosk's cancellations to their own text (no check-in) or to none (a sign-in undone)", () => {
     expect(shouldSendCancellationText({ via: "KIOSK_TIMEOUT", end: later(60), now: NOW })).toBe(false);
     expect(shouldSendCancellationText({ via: "KIOSK_SIGN_IN", end: later(60), now: NOW })).toBe(false);
+  });
+});
+
+describe("cancelsOnNoShow", () => {
+  it("never lets the kiosk cancel a reservation staff made on the admin schedule", () => {
+    expect(cancelsOnNoShow({ createdVia: "ADMIN" })).toBe(false);
+  });
+  it("still cancels every other reservation, including ones made before this was recorded", () => {
+    expect(cancelsOnNoShow({ createdVia: null })).toBe(true);
+    expect(cancelsOnNoShow({ createdVia: undefined })).toBe(true);
   });
 });
 

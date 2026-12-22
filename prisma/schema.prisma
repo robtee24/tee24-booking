@@ -231,6 +231,10 @@ model Booking {
   canceledByAdminId String?
   canceledByAdmin   Admin?  @relation("BookingCanceledBy", fields: [canceledByAdminId], references: [id], onDelete: SetNull)
   checkedInAt     DateTime?
+  // Who made it, when that changes how it is treated: ADMIN for one staff made on the
+  // admin schedule (lib/booking-cancellation.ts), null for every other. A staff-made
+  // reservation is never cancelled by the bay kiosk for no check-in.
+  createdVia      String?
 
   // Optional link to the member who made this booking
   memberId String?
