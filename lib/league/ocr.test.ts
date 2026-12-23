@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { checkSettings, courseAliases, courseOnCard, isPlaceholderCourse, parseScorecard, type OcrLine } from "./ocr";
+import { checkSettings, courseAliases, courseOnCard, describeOcrLines, isPlaceholderCourse, parseScorecard, type OcrLine } from "./ocr";
 import { bestNameMatch } from "./names";
+import { COLIN_HOLES, footRow1, GUSTIN, GUSTIN_PAR, gustinCard, WINTER_LEAGUE, type Cell, type Layout } from "./gspro-card.fixture";
 
 /** Build OCR lines for a GSPro-style card: header row, par row, player rows, settings footer. */
 function cardLines(players: { name: string; holes: number[] }[], opts: { par?: number[]; settings?: string[] } = {}): OcrLine[] {
@@ -78,11 +79,20 @@ describe("checkSettings", () => {
     expect(c.ok).toBe(true);
     expect(c.hard).toEqual([]);
   });
-  it("hard-fails on mulligans on or wrong gimmes", () => {
+  it("hard-fails on mulligans on or gimmes longer than the league's", () => {
     expect(checkSettings({ mulligans: true, gimmeFt: 10, gimmeOff: false, greens: null, raw: [] }, required).hard).toEqual(["Mulligans must be turned OFF."]);
-    const g = checkSettings({ mulligans: false, gimmeFt: 6, gimmeOff: false, greens: null, raw: [] }, required);
+    const g = checkSettings({ mulligans: false, gimmeFt: 12, gimmeOff: false, greens: null, raw: [] }, required);
     expect(g.ok).toBe(false);
-    expect(g.hard[0]).toMatch(/Gimmes must be set to 10 ft/);
+    expect(g.hard).toEqual(["Gimmes must be 10 ft or less (card shows 12 ft)."]);
+  });
+  it("passes any gimme distance up to the league's, and gimmes off", () => {
+    for (const gimmeFt of [10, 9, 8, 5, 3, 2.5, 1]) {
+      const c = checkSettings({ mulligans: false, gimmeFt, gimmeOff: false, greens: null, raw: [] }, required);
+      expect(c.hard, `${gimmeFt} ft`).toEqual([]);
+      expect(c.ok).toBe(true);
+    }
+    expect(checkSettings({ mulligans: false, gimmeFt: 0, gimmeOff: true, greens: null, raw: [] }, required).ok).toBe(true);
+    for (const gimmeFt of [10.5, 11, 15, 20]) expect(checkSettings({ mulligans: false, gimmeFt, gimmeOff: false, greens: null, raw: [] }, required).ok, `${gimmeFt} ft`).toBe(false);
   });
   it("soft-warns when a setting is not visible", () => {
     const c = checkSettings({ mulligans: null, gimmeFt: null, gimmeOff: null, greens: null, raw: [] }, required);
@@ -135,8 +145,8 @@ describe("checkSettings when mulligans are allowed (misread only)", () => {
       expect(c.soft.some((x) => /mulligan/i.test(x))).toBe(false);
     }
   });
-  it("still rejects wrong gimmes", () => {
-    expect(checkSettings({ mulligans: true, gimmeFt: 6, gimmeOff: false, greens: null, raw: [] }, required).ok).toBe(false);
+  it("still rejects gimmes longer than the league's", () => {
+    expect(checkSettings({ mulligans: true, gimmeFt: 12, gimmeOff: false, greens: null, raw: [] }, required).ok).toBe(false);
   });
 });
 
@@ -207,8 +217,102 @@ describe("a card showing mulligans ON is accepted when the league allows them", 
       expect(v.check.ok).toBe(true);
     }
   });
-  it("wrong gimmes are still rejected with mulligans on", () => {
-    expect(verdict(["Gimmes: Off", "Mulligans: On"]).check.hard).toEqual(["Gimmes must be set to 10 ft (card shows off)."]);
-    expect(verdict(["Gimmes: 6 ft", "Mulligans: On"]).check.hard).toEqual(["Gimmes must be set to 10 ft (card shows 6 ft)."]);
+  it("gimmes longer than 10 ft are still rejected with mulligans on; shorter ones and off pass", () => {
+    expect(verdict(["Gimmes: 15 ft", "Mulligans: On"]).check.hard).toEqual(["Gimmes must be 10 ft or less (card shows 15 ft)."]);
+    expect(verdict(["Gimmes: 12", "Mulligans: On"]).check.hard).toEqual(["Gimmes must be 10 ft or less (card shows 12 ft)."]);
+    expect(verdict(["Gimmes: 6 ft", "Mulligans: On"]).check.ok).toBe(true);
+    const off = verdict(["Gimmes: Off", "Mulligans: On"]);
+    expect(off.settings.gimmeOff).toBe(true);
+    expect(off.settings.gimmeFt).toBe(0);
+    expect(off.check.ok).toBe(true);
+  });
+});
+
+describe("the GSPro scorecard as the bays show it", () => {
+  const layouts: ["rows" | "cells", Layout][] = [["rows", "rows"], ["rows", "cells"], ["rows", "columns"], ["cells", "rows"], ["cells", "cells"], ["cells", "columns"]];
+
+  it.each(layouts)("reads the round and passes the card (table by %s, footer by %s)", (table, footer) => {
+    const lines = gustinCard({ table, footer });
+    const r = parseScorecard(lines);
+    expect(r.players.map((p) => p.name)).toEqual(["COLIN"]);
+    expect(r.players[0]!.holes).toEqual(COLIN_HOLES);
+    expect([r.players[0]!.front9, r.players[0]!.back9, r.players[0]!.total]).toEqual([39, 42, 81]);
+    expect(r.players[0]!.consistent).toBe(true);
+    expect(r.par).toEqual(GUSTIN_PAR);
+    expect(courseOnCard("A.L. Gustin Golf Course", lines)).toBe(true);
+    // "Gimmes: 10" sits beside "Wind: No Wind": the wind's "No" is not gimmes off.
+    expect(r.settings.gimmeFt).toBe(10);
+    expect(r.settings.gimmeOff).toBe(false);
+    expect(r.settings.mulligans).toBe(true);
+    const c = checkSettings(r.settings, WINTER_LEAGUE);
+    expect(c.hard).toEqual([]);
+    expect(c.ok).toBe(true);
+  });
+
+  it.each(["rows", "cells", "columns"] as Layout[])("reads whatever gimme distance the footer shows (footer by %s)", (footer) => {
+    const read = (gimmes: string) => parseScorecard(gustinCard({ footer, row1: footRow1(gimmes) })).settings;
+    for (const [shown, ft] of [["Gimmes: 10", 10], ["Gimmes: 8", 8], ["Gimmes: 3", 3], ["Gimmes: 5 ft", 5], ["Gimmes: 10ft", 10], ["Gimmes: 10'", 10], ["Gimmes: 2.5", 2.5], ["Gimmes: 15", 15], ["Gimmes 10", 10], ["Gimmes : 10", 10], ["Gimme Distance: 10", 10]] as [string, number][]) {
+      expect(read(shown).gimmeFt, shown).toBe(ft);
+      expect(read(shown).gimmeOff, shown).toBe(false);
+    }
+    // Digits the screen reader confuses with letters.
+    for (const shown of ["Gimmes: 1O", "Gimmes: lO", "Gimmes: IO", "Gimmes: 10|"]) expect(read(shown).gimmeFt, shown).toBe(10);
+    for (const shown of ["Gimmes: Off", "Gimmes: None", "Gimmes: No", "Gimmes: Disabled", "Gimmes: 0"]) {
+      expect(read(shown).gimmeFt, shown).toBe(0);
+      expect(read(shown).gimmeOff, shown).toBe(true);
+    }
+  });
+
+  it.each(["rows", "cells", "columns"] as Layout[])("10 ft and under pass, over 10 ft is rejected (footer by %s)", (footer) => {
+    const verdict = (gimmes: string) => checkSettings(parseScorecard(gustinCard({ footer, row1: footRow1(gimmes) })).settings, WINTER_LEAGUE);
+    for (const shown of ["Gimmes: 10", "Gimmes: 9", "Gimmes: 8", "Gimmes: 5", "Gimmes: 3", "Gimmes: 1", "Gimmes: Off"]) expect(verdict(shown).hard, shown).toEqual([]);
+    expect(verdict("Gimmes: 11").hard).toEqual(["Gimmes must be 10 ft or less (card shows 11 ft)."]);
+    expect(verdict("Gimmes: 15").hard).toEqual(["Gimmes must be 10 ft or less (card shows 15 ft)."]);
+  });
+
+  it.each(["rows", "cells", "columns"] as Layout[])("a gimme value that was not read is 'not visible', never a neighbour's value (footer by %s)", (footer) => {
+    for (const shown of ["Gimmes:", "Gimmes", "Gimmes: ~"]) {
+      const s = parseScorecard(gustinCard({ footer, row1: footRow1(shown) })).settings;
+      expect(s.gimmeFt, shown).toBeNull();
+      const c = checkSettings(s, WINTER_LEAGUE);
+      expect(c.ok).toBe(true);
+      expect(c.soft).toEqual(["Gimme distance not visible on this screen."]);
+    }
+  });
+
+  it("finds the eighteen by the OUT and IN cells when a stray mark is read as a number", () => {
+    // The icon beside the name read as "0", and a stray "1" after the card's +/- cell.
+    const colin: Cell[] = [GUSTIN.colin[0]!, ["0", 236], ...GUSTIN.colin.slice(1), ["1", 1010]];
+    for (const table of ["rows", "cells"] as const) {
+      const r = parseScorecard(gustinCard({ table, colin }));
+      expect(r.players.map((p) => p.name), table).toEqual(["COLIN"]);
+      expect(r.players[0]!.holes).toEqual(COLIN_HOLES);
+      expect(r.players[0]!.total).toBe(81);
+      expect(r.players[0]!.consistent).toBe(true);
+    }
+  });
+
+  it("does not invent a round when holes are missing from the read", () => {
+    const withoutLast = GUSTIN.colin.filter(([t, x]) => !(t === "6" && x === 902));
+    for (const table of ["rows", "cells"] as const) expect(parseScorecard(gustinCard({ table, colin: withoutLast })).players).toEqual([]);
+  });
+});
+
+describe("describeOcrLines", () => {
+  it("lists every line with its box, in chunks", () => {
+    const lines = gustinCard();
+    const one = describeOcrLines(lines, 100_000);
+    expect(one).toHaveLength(1);
+    expect(one[0]!.split(" ¦ ")).toHaveLength(lines.length);
+    expect(one[0]).toContain("Gimmes: 10 Wind: No Wind");
+    expect(one[0]).toMatch(/\d+,\d+,\d+,\d+ COLIN 5 4 4 4 4 4 4 5 5 39 3 4 5 4 5 5 5 5 6 42 81 \+11/);
+    const many = describeOcrLines(lines, 300);
+    expect(many.length).toBeGreaterThan(1);
+    expect(many.join(" ¦ ")).toBe(one[0]);
+  });
+  it("copes with anything a kiosk might send", () => {
+    expect(describeOcrLines(undefined)).toEqual([]);
+    expect(describeOcrLines("nope")).toEqual([]);
+    expect(describeOcrLines([null, { text: "x" }, { x: 1, y: 2, w: 3, h: 4 }])).toEqual(["?,?,?,?  ¦ ?,?,?,? x ¦ 1,2,3,4 "]);
   });
 });

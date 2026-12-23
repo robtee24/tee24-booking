@@ -137,6 +137,34 @@ function findHeader(rows: Token[][]): { holeX: number[]; outX: number | null; in
   return null;
 }
 
+/**
+ * The gimme distance in feet (0 = off), or null when no value can be read.
+ *
+ * GSPro prints the value straight after the label and the next setting right
+ * beside it: "Gimmes: 10   Wind: No Wind". So the first thing after the label
+ * is the answer, and an "off" word counts only there; the "No" of the wind
+ * setting is not the gimme setting.
+ *
+ * `gim` is the text from the label on, `mine` the same cut at the next
+ * mulligan or green setting.
+ */
+function readGimme(gim: string, mine: string, label: RegExp): number | null {
+  const rest = mine.replace(label, "").replace(/^\s*(?:(?:distance|dist|range|length)\b\.?\s*)?[:=–-]?\s*/i, "");
+  if (/^(off|none|no|disabled)\b/i.test(rest)) return 0;
+  // The same slips the hole reader forgives: "1O" and "lO" are 10.
+  const first = (/^\S+/.exec(rest)?.[0] ?? "").replace(/[|]/g, "").replace(/[oO]/g, "0").replace(/[lI]/g, "1");
+  const direct = /^(\d{1,2}(?:\.\d+)?)(?:ft|feet|['′’])?[.,;]?$/i.exec(first);
+  if (direct) return Number(direct[1]);
+  // No value right after the label. Look through the rest of the gimme's own
+  // text, up to the next "Label:", and last of all for a distance in feet
+  // further on (labels in one column, values in the next).
+  const next = /[A-Za-z][A-Za-z ]*:/.exec(rest);
+  const seg = next ? rest.slice(0, next.index) : rest;
+  const FEET = /(?<![\d.])(\d{1,2}(?:\.\d+)?)\s*(?:ft|feet|['′’])/i;
+  const m = FEET.exec(seg) ?? /(?<![\d./])(\d{1,2}(?:\.\d+)?)(?![\d/])/.exec(seg) ?? FEET.exec(gim);
+  return m ? Number(m[1]) : null;
+}
+
 function readSettings(lines: OcrLine[]): ParsedSettings {
   const texts = lines.map((l) => l.text);
   const raw: string[] = [];
@@ -175,18 +203,10 @@ function readSettings(lines: OcrLine[]): ParsedSettings {
   const gim = after(GIM_WORD);
   if (gim) {
     raw.push(gim.trim());
-    const mine = own(gim, new RegExp(`${MUL_WORD.source}|${GRN_WORD.source}`, "i"));
-    const FEET = /(\d+(?:\.\d+)?)\s*(ft|feet|'|′)/i;
-    const ft = FEET.exec(mine) ?? /(\d+)\s*(?=\b)/.exec(mine.replace(GIM_WORD, "")) ?? FEET.exec(gim);
-    const off = /\b(off|none|no|disabled)\b/i.exec(mine);
-    const feetInMine = FEET.exec(mine);
-    // "Off" counts only inside the gimme text itself, and not after a distance already given there.
-    if (off && !(feetInMine && feetInMine.index < off.index)) {
-      gimmeOff = true;
-      gimmeFt = 0;
-    } else if (ft) {
-      gimmeFt = Number(ft[1]);
-      gimmeOff = false;
+    const ft = readGimme(gim, own(gim, new RegExp(`${MUL_WORD.source}|${GRN_WORD.source}`, "i")), GIM_WORD);
+    if (ft != null) {
+      gimmeFt = ft;
+      gimmeOff = ft === 0;
     }
   }
   const grn = after(GRN_WORD);
@@ -228,11 +248,13 @@ export function parseScorecard(lines: OcrLine[]): ParsedScorecard {
     if (RE_SKIP_ROW.test(label.split(" ")[0] ?? "")) continue;
     if (!label) continue; // a numbers-only row that isn't par (yardages, handicap index)
 
-    const picked = pickHoles(nums, header);
+    // Yardage / handicap-index rows contain values a golfer never shoots on a hole.
+    const playable = (p: ReturnType<typeof pickHoles>) => (p && p.holes.every((h) => h >= 1 && h <= 15) ? p : null);
+    // A stray mark read as a number (the icon beside the name, say) shifts every
+    // hole; the OUT and IN cells then say where the eighteen really are.
+    const picked = playable(pickHoles(nums, header)) ?? pickHolesByTotals(nums);
     if (!picked) continue;
     const { holes, outCell, inCell, totalCell } = picked;
-    // Yardage / handicap-index rows contain values a golfer never shoots on a hole.
-    if (holes.some((h) => h < 1 || h > 15)) continue;
     const front9 = sum(holes.slice(0, 9));
     const back9 = sum(holes.slice(9));
     const total = front9 + back9;
@@ -303,6 +325,46 @@ function pickHolesInOrder(nums: Token[]): { holes: number[]; outCell: number | n
   }
   if (i < v.length) totalCell = v[i]!;
   return { holes: [...front, ...back], outCell, inCell, totalCell };
+}
+
+/**
+ * Find the eighteen by the card's own arithmetic: nine playable scores followed
+ * by their sum (OUT), then nine more followed by theirs (IN), wherever in the
+ * row that run starts. Only used when the plain read gives no playable round.
+ */
+function pickHolesByTotals(nums: Token[]): { holes: number[]; outCell: number | null; inCell: number | null; totalCell: number | null } | null {
+  const v = nums.map((t) => t.num as number);
+  const playable = (a: number[]) => a.every((h) => h >= 1 && h <= 15);
+  for (let s = 0; s + 20 <= v.length; s++) {
+    const front = v.slice(s, s + 9);
+    const back = v.slice(s + 10, s + 19);
+    if (!playable(front) || !playable(back) || v[s + 9] !== sum(front) || v[s + 19] !== sum(back)) continue;
+    return { holes: [...front, ...back], outCell: v[s + 9]!, inCell: v[s + 19]!, totalCell: s + 20 < v.length ? v[s + 20]! : null };
+  }
+  return null;
+}
+
+/**
+ * The kiosk's read of the screen as text for the server log: one "x,y,w,h text"
+ * entry per OCR line, packed into chunks short enough for one log record each.
+ * A card that is turned away is not saved, so this is the only trace of what
+ * the reader was given.
+ */
+export function describeOcrLines(lines: unknown, chunkChars = 3000): string[] {
+  if (!Array.isArray(lines)) return [];
+  const n = (v: unknown) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : "?");
+  const chunks: string[] = [];
+  let cur = "";
+  for (const l of lines.slice(0, 500) as Partial<OcrLine>[]) {
+    const entry = `${n(l?.x)},${n(l?.y)},${n(l?.w)},${n(l?.h)} ${String(l?.text ?? "").slice(0, 200)}`;
+    if (cur && cur.length + entry.length + 3 > chunkChars) {
+      chunks.push(cur);
+      cur = "";
+    }
+    cur = cur ? `${cur} ¦ ${entry}` : entry;
+  }
+  if (cur) chunks.push(cur);
+  return chunks;
 }
 
 /* ───────────── Course ───────────── */
@@ -398,8 +460,10 @@ export function checkSettings(s: ParsedSettings, required: { mulligans: boolean;
     if (s.mulligans == null) soft.push("Mulligan setting not visible on this screen.");
     else if (s.mulligans) hard.push("Mulligans must be turned OFF.");
   }
+  // The league's gimme distance is the most a card may show. Shorter gimmes,
+  // or none, only make the round harder, so they pass.
   if (s.gimmeFt == null) soft.push("Gimme distance not visible on this screen.");
-  else if (s.gimmeFt !== required.gimmeDistanceFt) hard.push(`Gimmes must be set to ${required.gimmeDistanceFt} ft (card shows ${s.gimmeOff ? "off" : `${s.gimmeFt} ft`}).`);
+  else if (s.gimmeFt > required.gimmeDistanceFt) hard.push(`Gimmes must be ${required.gimmeDistanceFt} ft or less (card shows ${s.gimmeFt} ft).`);
   if (required.greenSpeed) {
     if (s.greens == null) soft.push("Green speed not visible on this screen.");
     else if (s.greens.toLowerCase() !== required.greenSpeed.toLowerCase()) hard.push(`Greens must be ${required.greenSpeed} (card shows ${s.greens}).`);

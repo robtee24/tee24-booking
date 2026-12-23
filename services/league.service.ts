@@ -27,7 +27,7 @@ import { kioskVersionAtLeast } from "@/lib/kiosk-switches";
 import { bestBall, drawTeams, pairKey, playMatch, type HoleCard } from "@/lib/league/teams";
 import { ageAt, buildWeeks, fmtDeadline } from "@/lib/league/schedule";
 import { bestNameMatch, normName } from "@/lib/league/names";
-import { checkSettings, courseOnCard, isPlaceholderCourse, parseScorecard, type OcrLine, type ParsedPlayerRow } from "@/lib/league/ocr";
+import { checkSettings, courseOnCard, describeOcrLines, isPlaceholderCourse, parseScorecard, type OcrLine, type ParsedPlayerRow } from "@/lib/league/ocr";
 
 export class LeagueError extends Error {
   constructor(message: string, public status = 400, public code = "BAD_REQUEST", public extra?: Record<string, unknown>) {
@@ -879,6 +879,18 @@ function courseProblems(week: { weekNumber: number; courseName: string | null; t
 }
 
 /**
+ * A card the kiosk was told it cannot submit: write what the kiosk read to the
+ * server log. Nothing else keeps it (a rejected card is not saved), and the
+ * reader can only be corrected against what a real screen actually gave it.
+ */
+function logUnreadCard(step: "check" | "submit", weekNumber: number, reasons: string[], lines: unknown) {
+  const chunks = describeOcrLines(lines);
+  const id = Math.random().toString(36).slice(2, 8);
+  console.warn(`[league] ${step} turned a card away (week ${weekNumber}, read ${id}, ${Array.isArray(lines) ? lines.length : 0} lines): ${reasons.join(" | ")}`);
+  chunks.forEach((c, i) => console.warn(`[league] read ${id} ${i + 1}/${chunks.length}: ${c}`));
+}
+
+/**
  * Pre-flight: read the current screen (OCR lines only, no image) and tell
  * the kiosk whether a scorecard is up, which names are on it and whether the
  * visible settings pass. Nothing is saved or charged.
@@ -894,6 +906,7 @@ export async function kioskCheck(locationId: string, leagueId: string, lines: Oc
   const course = courseProblems(week, lines ?? [], weeks.some((w) => !!w.teeName?.trim()));
   const isScorecard = parsed.isScorecard && parsed.players.length > 0;
   const hard = [...course.hard, ...check.hard];
+  if (!isScorecard || hard.length) logUnreadCard("check", week.weekNumber, isScorecard ? hard : ["No player row could be read.", ...hard], lines);
   return {
     isScorecard,
     cardNames: parsed.players.map((p) => p.name),
@@ -980,6 +993,7 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
 
   const results: KioskSubmitResult["results"] = [];
   if (rejectReasons.length) {
+    logUnreadCard("submit", week.weekNumber, rejectReasons, input.ocr?.lines);
     for (const e of input.entries) results.push({ phone: e.phone, name: e.name, status: "FAILED", code: "CARD_REJECTED", message: rejectReasons[0]! });
     return { ok: false, weekNumber: week.weekNumber, rejected: true, rejectReasons, warnings, cardNames, results };
   }

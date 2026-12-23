@@ -547,7 +547,7 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
               {check.course?.expected && <SettingPill label="Course" value={check.course.found ? check.course.expected : `Not ${check.course.expected}`} bad={!check.course.found} />}
               {tee && <SettingPill label="Tee" value={week.teeName ?? 'TBA'} unknown={!week.teeName} />}
               <SettingPill label="Mulligans" value={check.settings.mulligans == null ? (mullAllowed ? 'Misread only' : '?') : check.settings.mulligans ? 'ON' : 'OFF'} bad={!mullAllowed && check.settings.mulligans === true} unknown={!mullAllowed && check.settings.mulligans == null} />
-              <SettingPill label="Gimmes" value={check.settings.gimmeFt == null ? '?' : `${check.settings.gimmeFt}'`} bad={check.settings.gimmeFt != null && check.settings.gimmeFt !== league.settings.gimmeDistanceFt} unknown={check.settings.gimmeFt == null} />
+              <SettingPill label="Gimmes" value={check.settings.gimmeFt == null ? '?' : `${check.settings.gimmeFt}'`} bad={check.settings.gimmeFt != null && check.settings.gimmeFt > league.settings.gimmeDistanceFt} unknown={check.settings.gimmeFt == null} />
               {check.settings.greens && <SettingPill label="Greens" value={check.settings.greens} />}
             </div>
           </div>
@@ -592,9 +592,9 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
             <li><b>One score per player per week.</b> Scores stay hidden until {week.deadlineLabel}. Nothing can be submitted after that, and there are no make-up rounds.</li>
             {tee && <li><b>{week.teeLabel ? `Tee: ${week.teeLabel}.` : 'Tees to be announced.'}</b> Everyone plays the same tee.</li>}
             {mullAllowed ? (
-              <li><b>Mulligans: misread only.</b> {mull?.full ?? 'A mulligan may be taken only when the simulator misreads your shot.'} <b>Gimmes {league.settings.gimmeDistanceFt}&apos;</b>: a card showing anything else is rejected and no one is charged.</li>
+              <li><b>Mulligans: misread only.</b> {mull?.full ?? 'A mulligan may be taken only when the simulator misreads your shot.'} <b>Gimmes {league.settings.gimmeDistanceFt}&apos; or less</b>: a card showing more is rejected and no one is charged.</li>
             ) : (
-              <li><b>Mulligans OFF, gimmes {league.settings.gimmeDistanceFt}&apos;.</b> If the card shows otherwise it is rejected and no one is charged.</li>
+              <li><b>Mulligans OFF, gimmes {league.settings.gimmeDistanceFt}&apos; or less.</b> If the card shows otherwise it is rejected and no one is charged.</li>
             )}
           </ul>
           <LeaguePayoutBreakdown league={league} />
