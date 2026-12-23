@@ -1,0 +1,30 @@
+name: Kiosk card bench
+
+# Runs the bay kiosk's screen reader (bay-app/resources/screen-ocr.ps1) on the scorecard pictures
+# in bay-app/bench/card-rows/cards, and on one of them shown on the runner's screen, on Windows,
+# with the Windows OCR engine the bays use, and uploads what it read. Started by hand only (Actions -> Kiosk card bench -> Run workflow, or
+# `gh workflow run kiosk-card-bench.yml --ref <branch>`); nothing is built, released or deployed.
+# See bay-app/bench/card-rows/run.ps1 and live.ps1.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  read-cards:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the cards
+        shell: powershell
+        run: ./bay-app/bench/card-rows/run.ps1
+      - name: Read a card off the live screen
+        shell: powershell
+        run: ./bay-app/bench/card-rows/live.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: card-rows-read
+          path: bay-app/bench/card-rows/read

@@ -7,6 +7,8 @@ const db = {
 };
 vi.mock("@/lib/db", () => ({ getPrisma: () => db }));
 
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { kioskCheck, kioskSubmit } from "./league.service";
 import { footRow1, GUSTIN, gustinCard, type Cell } from "@/lib/league/gspro-card.fixture";
 
@@ -83,6 +85,23 @@ describe("kioskCheck: the card the bays show", () => {
   it("nothing on screen, or no lines at all, is not a scorecard and does not throw", async () => {
     expect(await check([])).toMatchObject({ ok: false, isScorecard: false });
     expect(await check(undefined as unknown as [])).toMatchObject({ ok: false, isScorecard: false });
+  });
+});
+
+describe("kioskCheck: what the kiosk's own reader returns for Colin's card", () => {
+  // bay-app/bench/card-rows/read: the answers of the kiosk's screen reader (Windows OCR), see lib/league/kiosk-card-read.test.ts.
+  const dir = join(process.cwd(), "bay-app/bench/card-rows/read");
+  const cards = readdirSync(dir).filter((f) => f.startsWith("gustin-") && f.endsWith(".json"));
+
+  it("passes: a scorecard, Colin's row found, gimmes 10, the week's course", async () => {
+    expect(cards.length).toBeGreaterThanOrEqual(6);
+    for (const f of cards) {
+      const { lines } = JSON.parse(readFileSync(join(dir, f), "utf8"));
+      const r = await check(lines);
+      expect(r.hard, f).toEqual([]);
+      expect(r, f).toMatchObject({ ok: true, isScorecard: true, cardNames: ["COLIN"], settings: { gimmeFt: 10, mulligans: true }, course: { expected: "A.L. Gustin Golf Course", found: true } });
+    }
+    expect(logged()).toEqual([]);
   });
 });
 

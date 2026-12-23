@@ -74,9 +74,22 @@ interface ScanResult {
   lines?: OcrLine[];
   /** base64 of the screen shrunk to THUMB_W x THUMB_H, raw 24-bit BGR rows (scan / look) */
   thumb?: string;
-  /** base64 PNG, only for the `capture` command */
+  /** base64 PNG, only for the `capture` and `card` commands */
   png?: string;
+  /** `card` only: what the second read of the scorecard's rows found */
+  rows?: CardRows;
   error?: string;
+}
+/**
+ * The worker's second read of GSPro's scorecard table (screen-ocr.ps1, "Scorecard rows").
+ * `plain` is how many lines the ordinary full-screen read gave; `rows` has one entry per
+ * table row it went over again (how many numbers the row shows, how many it settled, and
+ * in how many tries); `skipped` says why it did not run.
+ */
+export interface CardRows {
+  plain?: number;
+  skipped?: string;
+  rows?: { row: string; numbers: number; read: number; tries: number }[];
 }
 
 const SCAN_INTERVAL_MS = 2500;
@@ -252,7 +265,7 @@ function scan(): Promise<ScanResult> {
   return command('scan', SCAN_TIMEOUT_MS);
 }
 
-function command(cmd: 'scan' | 'capture' | 'look', timeoutMs: number): Promise<ScanResult> {
+function command(cmd: 'scan' | 'capture' | 'look' | 'card', timeoutMs: number): Promise<ScanResult> {
   if (!worker || !workerReady) return Promise.resolve({ ok: false, error: 'worker not ready' });
   if (pending) return Promise.resolve({ ok: false, error: 'scan in progress' });
   return new Promise((resolve) => {
@@ -627,14 +640,18 @@ export async function scanOnce(): Promise<{ ok: boolean; kind: ScreenKind; playe
  * League scorecard capture: screenshot (PNG) + OCR lines of what GSPro shows
  * right now. The caller hides the kiosk's own windows first. Waits for any
  * in-flight background scan to finish.
+ *
+ * This is the `card` command, not `capture`: the worker also reads each row of
+ * the scorecard table a second time, number by number, because the plain
+ * full-screen read drops most of the single scores in their cells.
  */
-export async function captureOnce(): Promise<{ ok: true; w: number; h: number; ms: number; lines: OcrLine[]; png: string } | { ok: false; error: string }> {
+export async function captureOnce(): Promise<{ ok: true; w: number; h: number; ms: number; lines: OcrLine[]; png: string; rows: CardRows | null } | { ok: false; error: string }> {
   if (process.platform !== 'win32') return { ok: false, error: 'Screen capture is only available on the Windows kiosk' };
   const started = !!worker || (await startWorker());
   if (!started) return { ok: false, error: 'OCR worker unavailable' };
   for (let i = 0; i < 40 && pending; i++) await new Promise((r) => setTimeout(r, 100));
-  const r = await command('capture', CAPTURE_TIMEOUT_MS);
+  const r = await command('card', CAPTURE_TIMEOUT_MS);
   if (!active) stopWorker();
   if (!r.ok || !r.lines || !r.w || !r.h || !r.png) return { ok: false, error: r.error ?? 'capture failed' };
-  return { ok: true, w: r.w, h: r.h, ms: r.ms ?? 0, lines: r.lines, png: r.png };
+  return { ok: true, w: r.w, h: r.h, ms: r.ms ?? 0, lines: r.lines, png: r.png, rows: r.rows ?? null };
 }

@@ -27,6 +27,15 @@ export function invalidate() {
   cachedLeagues = null;
 }
 
+/** The worker's second read of the scorecard rows, for the log: "Hole 20/20 in 2, COLIN 22/22 in 3". */
+function describeRows(rows: screenWatch.CardRows | null): string {
+  if (!rows) return 'not read again';
+  if (rows.skipped) return `not read again (${rows.skipped})`;
+  const list = Array.isArray(rows.rows) ? rows.rows : [];
+  if (!list.length) return 'none found';
+  return list.map((r) => `${r.row} ${r.read}/${r.numbers} in ${r.tries}`).join(', ');
+}
+
 export type CaptureResult = { ok: true; w: number; h: number; lines: screenWatch.OcrLine[]; png: string; ms: number } | { ok: false; error: string };
 
 /** Hide our windows, capture GSPro, bring the overlay back. */
@@ -43,7 +52,7 @@ export async function captureScorecard(): Promise<CaptureResult> {
       log.warn(`[league] capture failed: ${r.error}`);
       return r;
     }
-    log.info(`[league] captured scorecard ${r.w}x${r.h} (${r.lines.length} lines, ${Math.round(r.png.length / 1024)} KB, ${r.ms} ms)`);
+    log.info(`[league] captured scorecard ${r.w}x${r.h} (${r.lines.length} lines, ${Math.round(r.png.length / 1024)} KB, ${r.ms} ms); rows ${describeRows(r.rows)}`);
     return { ok: true, w: r.w, h: r.h, lines: r.lines, png: r.png, ms: r.ms };
   } finally {
     if (toolbarWasVisible) windows.showToolbar();
