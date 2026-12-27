@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cardChargeable, cardExpired, cardHealth, hasValidCard, monthsUntilExpiry, validCardWhere, type CardLike } from "./card-health";
+import { canRemoveCard, cardChargeable, cardExpired, cardHealth, hasValidCard, monthsUntilExpiry, validCardWhere, type CardLike } from "./card-health";
 
 const NOW = new Date("2026-12-10T12:00:00Z");
 const card = (over: Partial<CardLike> = {}): CardLike => ({ status: "ACTIVE", squareCardId: "ccof:1", expMonth: 6, expYear: 2028, ...over });
@@ -54,5 +54,25 @@ describe("validCardWhere", () => {
     expect(w.squareCardId).toEqual({ not: null });
     expect(w.status).toEqual({ not: "EXPIRED" });
     expect(w.OR).toEqual([{ expYear: null }, { expYear: { gt: 2026 } }, { expYear: 2026, OR: [{ expMonth: null }, { expMonth: { gte: 12 } }] }]);
+  });
+});
+
+describe("canRemoveCard", () => {
+  const withId = (id: string, over: Partial<CardLike> = {}) => ({ id, ...card(over) });
+  it("keeps the only card", () => expect(canRemoveCard([withId("a")], "a", NOW)).toBe(false));
+  it("lets either of two good cards go", () => {
+    const cards = [withId("a"), withId("b")];
+    expect(canRemoveCard(cards, "a", NOW)).toBe(true);
+    expect(canRemoveCard(cards, "b", NOW)).toBe(true);
+  });
+  it("keeps the one good card among cards that cannot be charged", () => {
+    const cards = [withId("good"), withId("expired", { status: "EXPIRED" }), withId("record", { squareCardId: null }), withId("old", { expMonth: 11, expYear: 2026 })];
+    expect(canRemoveCard(cards, "good", NOW)).toBe(false);
+    expect(canRemoveCard(cards, "expired", NOW)).toBe(true);
+    expect(canRemoveCard(cards, "record", NOW)).toBe(true);
+    expect(canRemoveCard(cards, "old", NOW)).toBe(true);
+  });
+  it("counts a card that is being declined as still on file", () => {
+    expect(canRemoveCard([withId("a"), withId("b", { status: "FAILING" })], "a", NOW)).toBe(true);
   });
 });

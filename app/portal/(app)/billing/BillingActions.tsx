@@ -8,9 +8,10 @@ import { useRouter } from "next/navigation";
 import { Button, Modal, Money, StatusBadge } from "@/components/ui";
 import { CardForm } from "@/components/payments/CardForm";
 import type { SquarePublicConfig } from "@/lib/square";
+import { canRemoveCard } from "@/lib/card-health";
 import { CreditCard, Plus, Star, Trash2 } from "lucide-react";
 
-export type PortalCard = { id: string; brand: string | null; last4: string | null; expMonth: number | null; expYear: number | null; isDefault: boolean; status: string };
+export type PortalCard = { id: string; brand: string | null; last4: string | null; expMonth: number | null; expYear: number | null; isDefault: boolean; status: string; squareCardId: string | null };
 
 export function PortalCardManager({
   square,
@@ -89,13 +90,19 @@ export function PortalCardManager({
                 {!m.isDefault && (
                   <Button size="sm" variant="ghost" iconLeft={<Star className="h-3.5 w-3.5" />} loading={busyId === m.id} onClick={() => makeDefault(m.id)}>Make default</Button>
                 )}
-                <Button size="sm" variant="ghost" iconLeft={<Trash2 className="h-3.5 w-3.5" />} loading={busyId === m.id} onClick={() => remove(m.id)}>Remove</Button>
+                {/* The only card that can be charged stays until another one is added (the server refuses it too). */}
+                {canRemoveCard(cards, m.id) && (
+                  <Button size="sm" variant="ghost" iconLeft={<Trash2 className="h-3.5 w-3.5" />} loading={busyId === m.id} onClick={() => remove(m.id)}>Remove</Button>
+                )}
               </div>
             )}
           </div>
         ))
       )}
       {error && <p className="text-apple-xs text-apple-red">{error}</p>}
+      {!readOnly && cards.some((m) => !canRemoveCard(cards, m.id)) && (
+        <p className="text-apple-xs text-apple-text-tertiary">We keep one card on file for your account. To change it, add the new card first, then remove the old one.</p>
+      )}
       {!readOnly && square.configured && (
         <Button size="sm" variant="secondary" iconLeft={<Plus className="h-4 w-4" />} onClick={() => setOpen(true)}>
           {cards.length ? "Add / replace card" : "Add a card"}

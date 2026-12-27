@@ -89,7 +89,7 @@ export default async function PortalBilling() {
         <CardHeader title="Payment methods" subtitle="We charge your default card on the billing date of each cycle." />
         <PortalCardManager
           square={square}
-          cards={methods.map((m) => ({ id: m.id, brand: m.brand, last4: m.last4, expMonth: m.expMonth, expYear: m.expYear, isDefault: m.isDefault, status: m.status }))}
+          cards={methods.map((m) => ({ id: m.id, brand: m.brand, last4: m.last4, expMonth: m.expMonth, expYear: m.expYear, isDefault: m.isDefault, status: m.status, squareCardId: m.squareCardId }))}
           member={memberContact}
           readOnly={readOnly}
         />

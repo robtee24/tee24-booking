@@ -46,6 +46,18 @@ export function hasValidCard(health: CardHealth): boolean {
 }
 
 /**
+ * A member always keeps a card that can be charged, so a card can be removed only
+ * when another chargeable card stays behind. To change cards, the new one is added
+ * first. The same rule for members and for staff; the server enforces it
+ * (`removePaymentMethod`) and the screens use this to say so before anyone tries.
+ */
+export function canRemoveCard(cards: (CardLike & { id: string })[], cardId: string, now = new Date()): boolean {
+  return cards.some((c) => c.id !== cardId && cardChargeable(c, now));
+}
+
+export const LAST_CARD_MESSAGE = "This is the only card on file that can be charged, so it can't be removed. Add the new card first, then remove this one.";
+
+/**
  * Whole months of validity left on a card: 0 = expires at the end of this month,
  * 1 = next month. Null when the card has no expiry on record.
  */

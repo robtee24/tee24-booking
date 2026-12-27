@@ -7,6 +7,7 @@ import { ChevronDown, ChevronUp, CreditCard, Plus, Receipt, RefreshCw, Trash2, U
 import { CardForm } from "@/components/payments/CardForm";
 import type { SquarePublicConfig } from "@/lib/square";
 import type { CardAccountInfo } from "@/lib/card-account";
+import { canRemoveCard } from "@/lib/card-health";
 import { adminRoutes } from "@/lib/admin/routes";
 import { Badge, Button, Card, CardHeader, EmptyState, Input, Modal, Money, Select, StatusBadge, Textarea, formatMoney, useToast } from "@/components/ui";
 import { RETRY_STATUSES } from "@/components/admin/billing/invoice-row";
@@ -327,7 +328,7 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
         />
       )}
       {modal?.kind === "removeCard" && (
-        <RemoveCardModal pm={modal.pm} otherCards={data.paymentMethods.length - 1} busy={busy} onClose={() => setModal(null)} onSubmit={() => run(() => api(`/api/admin/payment-methods?id=${encodeURIComponent(modal.pm.id)}`, { method: "DELETE" }), "Card removed")} />
+        <RemoveCardModal pm={modal.pm} canRemove={canRemoveCard(data.paymentMethods.map((p) => ({ ...p, squareCardId: p.squareCardId ?? null })), modal.pm.id)} busy={busy} onClose={() => setModal(null)} onAddCard={() => setModal({ kind: "addCard" })} onSubmit={() => run(() => api(`/api/admin/payment-methods?id=${encodeURIComponent(modal.pm.id)}`, { method: "DELETE" }), "Card removed")} />
       )}
       {modal?.kind === "markPaid" && <MarkPaidModal inv={modal.inv} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/invoices/${modal.inv.id}`, { method: "POST", json: { action: "mark-paid", ...b } }), "Invoice marked paid")} />}
       {modal?.kind === "cancel" && <CancelInvoiceModal inv={modal.inv} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/invoices/${modal.inv.id}`, { method: "POST", json: { action: "cancel", ...b } }), "Invoice cancelled")} />}
@@ -428,14 +429,33 @@ function AddCardModal({ memberId, hasOtherCards, dueNowCents, overdue, onClose, 
   );
 }
 
-function RemoveCardModal({ pm, otherCards, busy, onClose, onSubmit }: { pm: PM; otherCards: number; busy: boolean; onClose: () => void; onSubmit: () => void }) {
-  const consequence = !pm.isDefault
-    ? "The member's default card stays as it is."
-    : otherCards > 0
-      ? "This is the default card. Their most recently added card becomes the default."
-      : "This is their only card. Nothing can be charged until a card is added.";
+/**
+ * A member always keeps a card that can be charged, so their only one cannot be
+ * removed (the server refuses it too). Staff are pointed at adding the new card first.
+ */
+function RemoveCardModal({ pm, canRemove, busy, onClose, onAddCard, onSubmit }: { pm: PM; canRemove: boolean; busy: boolean; onClose: () => void; onAddCard: () => void; onSubmit: () => void }) {
+  const name = `${pm.brand ?? "card"} •••• ${pm.last4 ?? ""}`;
+  if (!canRemove) {
+    return (
+      <Modal
+        open
+        onClose={onClose}
+        title={`${name} can't be removed`}
+        description="The member has no other card that can be charged, and every member keeps one on file."
+        footer={
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <Button variant="secondary" onClick={onClose}>Close</Button>
+            <Button onClick={onAddCard}>Add a card</Button>
+          </div>
+        }
+      >
+        <p className="text-apple-sm text-apple-text-secondary">To change their card, add the new one first. This one can be removed after that.</p>
+      </Modal>
+    );
+  }
+  const consequence = pm.isDefault ? "This is the default card. Their newest card that can be charged becomes the default." : "The member's default card stays as it is.";
   return (
-    <Modal open onClose={onClose} title={`Remove ${pm.brand ?? "card"} •••• ${pm.last4 ?? ""}?`} description={consequence} footer={<Footer danger onClose={onClose} busy={busy} label="Remove card" onSubmit={onSubmit} />}>
+    <Modal open onClose={onClose} title={`Remove ${name}?`} description={consequence} footer={<Footer danger onClose={onClose} busy={busy} label="Remove card" onSubmit={onSubmit} />}>
       <p className="text-apple-sm text-apple-text-secondary">The card is removed from the member&apos;s account. Past payments made with it stay on their record.</p>
     </Modal>
   );

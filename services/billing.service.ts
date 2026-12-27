@@ -58,6 +58,7 @@ import { refundCentsOffInvoice } from "@/lib/refund-accounting";
 import { ABANDONED_ATTEMPT_MS, openChargeAttempt, type AttemptHooks } from "@/services/charge-attempt.service";
 import { settleAfterGuestPassStarted } from "@/services/member-standing.service";
 import { takenByGymDesk } from "@/lib/gymdesk-payment-match";
+import { LAST_CARD_MESSAGE, validCardWhere } from "@/lib/card-health";
 import { linkGymDeskCharge } from "@/services/gymdesk-payment-link.service";
 
 // ---------------------------------------------------------------------------
@@ -1411,20 +1412,41 @@ export async function retryOpenInvoicesForMember(memberId: string, actorId?: str
   return { attempted, recovered };
 }
 
-/** Disable a card at Square and remove it locally (promotes another card to default). */
+/** Thrown when removing a card would leave the member with no card that can be charged. */
+export class LastCardError extends Error {
+  constructor() {
+    super(LAST_CARD_MESSAGE);
+    this.name = "LastCardError";
+  }
+}
+
+/**
+ * Remove a card locally and disable it at Square (promotes another card to default).
+ *
+ * Refused, for members and staff alike, when it would leave the member with no card
+ * that can be charged: a card is changed by adding the new one first. Nothing is
+ * touched at Square when the removal is refused.
+ */
 export async function removePaymentMethod(paymentMethodId: string, actorId?: string | null) {
   const prisma = getPrisma();
   const pm = await prisma.paymentMethod.findUnique({ where: { id: paymentMethodId }, include: { member: { select: { locationId: true } } } });
   if (!pm) throw new Error("Payment method not found");
+  await prisma.$transaction(async (tx) => {
+    // One removal at a time per member, so two cards removed in the same moment cannot both pass the check.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`payment-methods:${pm.memberId}`}))`;
+    const stays = await tx.paymentMethod.findFirst({
+      where: { memberId: pm.memberId, id: { not: paymentMethodId }, ...validCardWhere() },
+      orderBy: CHARGEABLE_CARD_ORDER,
+      select: { id: true },
+    });
+    if (!stays) throw new LastCardError();
+    await tx.paymentMethod.delete({ where: { id: paymentMethodId } });
+    if (pm.isDefault) await tx.paymentMethod.update({ where: { id: stays.id }, data: { isDefault: true } });
+  });
   if (pm.squareCardId) {
     // Disable it in the account that holds it (not always the member's location).
     const route = await getSquareCredsForAccount(pm.member.locationId, pm.squareMerchantId);
     if (route.ok) await squareDisableCard(route.creds, pm.squareCardId).catch((e) => console.warn("[billing] square disable card failed", e));
-  }
-  await prisma.paymentMethod.delete({ where: { id: paymentMethodId } });
-  if (pm.isDefault) {
-    const next = await prisma.paymentMethod.findFirst({ where: { memberId: pm.memberId, status: { not: "EXPIRED" } }, orderBy: { createdAt: "desc" } });
-    if (next) await prisma.paymentMethod.update({ where: { id: next.id }, data: { isDefault: true } });
   }
   void audit({
     actorId: actorId ?? undefined,
