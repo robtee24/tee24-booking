@@ -3,14 +3,16 @@
  *
  * GET  /api/pay/[token]                       → invoice summary for the pay page
  * POST /api/pay/[token] { sourceId, verificationToken?, saveCard? }
- *                                             → charge via Square, mark paid, email receipt
+ *                                             → charge via Square, mark paid, email receipt.
+ *                                               A new member's first invoice on a membership that renews also
+ *                                               keeps the card on file (the page says so): see keepsCardWhenPaid.
  * POST /api/pay/[token] { action: "apply-discount", code }
  *                                             → validate + apply a discount code to the open invoice
  */
 import { NextRequest, NextResponse } from "next/server";
 import { getPrisma } from "@/lib/db";
 import { getSquarePublicConfig, isSquareConfigured } from "@/lib/square";
-import { chargeInvoiceWithSource, invoiceRemainingCents, PAID_STATUSES, vaultCard } from "@/services/billing.service";
+import { chargeInvoiceWithSource, invoiceRemainingCents, keepCardFromSignupPayment, keepsCardWhenPaid, PAID_STATUSES, vaultCard } from "@/services/billing.service";
 import { applyDiscountCodeToInvoice } from "@/services/discount.service";
 
 export const dynamic = "force-dynamic";
@@ -25,7 +27,7 @@ async function loadByToken(token: string) {
       lineItems: { orderBy: { sortOrder: "asc" } },
       member: { select: { id: true, firstName: true, lastName: true, email: true, phone: true, zip: true } },
       location: { select: { id: true, name: true, businessName: true, slug: true, currency: true, logoUrl: true, phone: true, email: true } },
-      subscription: { select: { plan: { select: { name: true } } } },
+      subscription: { select: { billingCadence: true, plan: { select: { name: true, productType: true } } } },
     },
   });
 }
@@ -52,6 +54,8 @@ function summary(inv: NonNullable<Awaited<ReturnType<typeof loadByToken>>>, squa
     planName: inv.subscription?.plan.name ?? null,
     payable: !(PAID_STATUSES as readonly string[]).includes(inv.status) && inv.status !== "CANCELLED" && invoiceRemainingCents(inv) > 0,
     squareConfigured: squareConfigured,
+    /** Paying this invoice keeps the card on file for the membership's renewals. */
+    savesCard: keepsCardWhenPaid(inv),
   };
 }
 
@@ -86,10 +90,15 @@ export async function POST(req: NextRequest, ctx: Ctx) {
     const r = await chargeInvoiceWithSource({ invoiceId: inv.id, sourceId, verificationToken: body.verificationToken ?? null, buyerEmail: inv.member.email, note: `Invoice #${inv.number} (hosted pay page)` });
     if (!r.succeeded) return NextResponse.json({ error: "Payment was not approved." }, { status: 402 });
 
-    // Optionally keep the card on file for future renewals. Needs a fresh nonce,
-    // so we only do this when the client sent a second token.
+    // A new member's first payment keeps the card for their renewals, saved from the payment itself.
     let savedCard: { brand: string | null; last4: string | null } | null = null;
-    if (body.saveCard && body.saveCardSourceId) {
+    if (s.savesCard) {
+      const kept = await keepCardFromSignupPayment({ invoiceId: inv.id, squarePaymentId: r.charge.squarePaymentId, card: r.card }).catch(() => "failed" as const);
+      if (kept === "saved" || kept === "already-on-file") savedCard = r.card;
+    }
+    // Otherwise the card is kept only when asked. That needs a fresh nonce,
+    // so we only do this when the client sent a second token.
+    else if (body.saveCard && body.saveCardSourceId) {
       try {
         const pm = await vaultCard({ memberId: inv.memberId, sourceId: String(body.saveCardSourceId), verificationToken: body.saveCardVerificationToken ?? null, source: "portal" });
         savedCard = { brand: pm.brand, last4: pm.last4 };

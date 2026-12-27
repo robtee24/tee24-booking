@@ -58,7 +58,7 @@ import { refundCentsOffInvoice } from "@/lib/refund-accounting";
 import { ABANDONED_ATTEMPT_MS, openChargeAttempt, type AttemptHooks } from "@/services/charge-attempt.service";
 import { settleAfterGuestPassStarted } from "@/services/member-standing.service";
 import { takenByGymDesk } from "@/lib/gymdesk-payment-match";
-import { LAST_CARD_MESSAGE, validCardWhere } from "@/lib/card-health";
+import { LAST_CARD_MESSAGE, cardExpired, validCardWhere } from "@/lib/card-health";
 import { linkGymDeskCharge } from "@/services/gymdesk-payment-link.service";
 
 // ---------------------------------------------------------------------------
@@ -914,7 +914,7 @@ export async function chargeInvoiceWithSource(input: {
     } else {
       await onInvoiceChargeFailed(inv.id, { reason: `Square status ${result.status}`, chargeId: charge.id, actorId: input.actorId });
     }
-    return { charge: updated, succeeded, receiptUrl: result.receiptUrl ?? null };
+    return { charge: updated, succeeded, receiptUrl: result.receiptUrl ?? null, card: { brand: result.cardBrand ?? null, last4: result.last4 ?? null } };
   } catch (err: unknown) {
     if (err instanceof InteractiveChargeDeclined) throw err;
     const reason = squareFailureReason(err);
@@ -922,6 +922,67 @@ export async function chargeInvoiceWithSource(input: {
     if (input.interactive) throw new InteractiveChargeDeclined(reason);
     await onInvoiceChargeFailed(inv.id, { reason, chargeId: charge.id, actorId: input.actorId });
     throw err instanceof Error ? err : new Error(reason);
+  }
+}
+
+/**
+ * True for the first invoice of a membership that renews, bought on the signup form. Paying it
+ * with a card entered by hand (the second try at signup, or the emailed pay link) keeps that card,
+ * because the renewals need one. The pay page says so before the card is entered.
+ */
+export function keepsCardWhenPaid(inv: { description?: string | null; subscription?: { billingCadence?: string | null; plan?: { productType?: string | null } | null } | null }): boolean {
+  return isSignupInvoice(inv) && inv.subscription != null && isRecurringMembership(inv.subscription.billingCadence, inv.subscription.plan?.productType);
+}
+
+/**
+ * A new member has just paid their first invoice with a card entered by hand. Keep that card on
+ * file and make it the one their renewals are charged to, as it would have been had the payment
+ * on the signup form gone through first time.
+ *
+ * The card is saved from the payment Square has just taken, so nothing is charged again and the
+ * member does not enter it twice. The payment stands whatever happens here: when the card cannot
+ * be saved, the team is told so they can ask the member for one before the first renewal.
+ */
+export async function keepCardFromSignupPayment(input: { invoiceId: string; squarePaymentId: string | null; card?: { brand: string | null; last4: string | null } | null }): Promise<"saved" | "already-on-file" | "not-needed" | "failed"> {
+  const prisma = getPrisma();
+  const inv = await prisma.invoice.findUnique({
+    where: { id: input.invoiceId },
+    select: {
+      id: true, number: true, description: true, locationId: true, organizationId: true,
+      subscription: { select: { billingCadence: true, plan: { select: { productType: true } } } },
+      member: { select: { id: true, firstName: true, lastName: true, locationId: true } },
+    },
+  });
+  if (!inv || !keepsCardWhenPaid(inv)) return "not-needed";
+  const name = `${inv.member.firstName} ${inv.member.lastName}`.trim();
+  try {
+    // A member whose record lives at another club has a separate card vault: nothing to save here.
+    if (!input.squarePaymentId || inv.member.locationId !== inv.locationId) throw new Error("The payment was taken in a different Square account from the member's.");
+    // The same card may already be on file (it was saved, then declined, then went through on the second try).
+    const same = input.card?.last4
+      ? await prisma.paymentMethod.findFirst({ where: { memberId: inv.member.id, last4: input.card.last4, ...(input.card.brand ? { brand: input.card.brand } : {}), ...validCardWhere() }, select: { id: true, isDefault: true } })
+      : null;
+    if (same) {
+      if (!same.isDefault) await setDefaultPaymentMethod(inv.member.id, same.id);
+      return "already-on-file";
+    }
+    // collectOpenInvoices: false — the invoice was paid a moment ago; nothing else is swept onto the new card.
+    await vaultCard({ memberId: inv.member.id, sourceId: input.squarePaymentId, setDefault: true, source: "signup", collectOpenInvoices: false });
+    return "saved";
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e);
+    console.warn("[billing] could not keep the card from a signup payment", inv.id, reason);
+    void adminNotify({
+      organizationId: inv.organizationId,
+      locationId: inv.locationId,
+      kind: "billing.card-not-saved",
+      severity: "WARN",
+      title: `${name} joined and paid, but their card was not saved`,
+      body: `Invoice #${inv.number} is paid. The card could not be kept on file (${reason}), so there is nothing to charge when the membership renews. Ask them to add a card, or add it on their Payments tab.`,
+      link: adminRoutes.loc.members.detailTab(await locationSlug(inv.locationId), inv.member.id, "payments"),
+      data: { invoiceId: inv.id, memberId: inv.member.id },
+    });
+    return "failed";
   }
 }
 
@@ -1367,6 +1428,8 @@ export async function vaultCard(input: {
     update: { squareMerchantId: card.merchantId ?? square.merchantId, squareCustomerId: customerId, brand: card.brand, last4: card.last4, expMonth: card.expMonth, expYear: card.expYear, status: "ACTIVE" },
   });
   if (makeDefault) await setDefaultPaymentMethod(input.memberId, pm.id, input.actorId ?? undefined);
+  // Tidying up must never undo a card that was just saved.
+  await removeExpiredCards(input.memberId, pm.id, input.actorId).catch((e) => console.warn("[billing] clearing expired cards failed", e));
 
   // A fresh default card is the member fixing a declined payment — collect right away
   // instead of waiting for the next dunning retry (which may already be exhausted).
@@ -1420,17 +1483,43 @@ export class LastCardError extends Error {
   }
 }
 
+type CardReader = Pick<Prisma.TransactionClient, "membershipSubscription" | "invoice">;
+
+/**
+ * Whether this person has to keep a card on file: they have a membership or pass that has not
+ * ended (their own, or a family member's that is billed to them), or an invoice that is not paid.
+ * Someone with neither (a former member, a past visitor) has nothing left to charge, so staff may
+ * remove their last card when they ask for it to be deleted.
+ */
+export async function mustKeepCard(memberId: string, db: CardReader = getPrisma()): Promise<boolean> {
+  const [memberships, unpaid] = await Promise.all([
+    db.membershipSubscription.count({ where: { status: { not: "CANCELLED" }, OR: [{ memberId }, { billedToMemberId: memberId }] } }),
+    db.invoice.count({ where: { memberId, status: { in: [...OPEN_STATUSES] }, totalCents: { gt: 0 } } }),
+  ]);
+  return memberships > 0 || unpaid > 0;
+}
+
+/** Take a card off Square (best effort) once it is gone here. */
+async function disableCardAtSquare(pm: { squareCardId: string | null; squareMerchantId: string | null }, locationId: string) {
+  if (!pm.squareCardId) return;
+  // Disable it in the account that holds it (not always the member's location).
+  const route = await getSquareCredsForAccount(locationId, pm.squareMerchantId);
+  if (route.ok) await squareDisableCard(route.creds, pm.squareCardId).catch((e) => console.warn("[billing] square disable card failed", e));
+}
+
 /**
  * Remove a card locally and disable it at Square (promotes another card to default).
  *
- * Refused, for members and staff alike, when it would leave the member with no card
- * that can be charged: a card is changed by adding the new one first. Nothing is
- * touched at Square when the removal is refused.
+ * Refused when it would leave the member with no card that can be charged: a card is changed
+ * by adding the new one first. The one exception is staff (`byStaff`) removing the last card
+ * of someone who has no membership and owes nothing (`mustKeepCard`); a member can never
+ * remove their own last card. Nothing is touched at Square when the removal is refused.
  */
-export async function removePaymentMethod(paymentMethodId: string, actorId?: string | null) {
+export async function removePaymentMethod(paymentMethodId: string, actorId?: string | null, opts: { byStaff?: boolean } = {}) {
   const prisma = getPrisma();
   const pm = await prisma.paymentMethod.findUnique({ where: { id: paymentMethodId }, include: { member: { select: { locationId: true } } } });
   if (!pm) throw new Error("Payment method not found");
+  let lastCard = false;
   await prisma.$transaction(async (tx) => {
     // One removal at a time per member, so two cards removed in the same moment cannot both pass the check.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`payment-methods:${pm.memberId}`}))`;
@@ -1439,22 +1528,52 @@ export async function removePaymentMethod(paymentMethodId: string, actorId?: str
       orderBy: CHARGEABLE_CARD_ORDER,
       select: { id: true },
     });
-    if (!stays) throw new LastCardError();
+    if (!stays) {
+      if (!opts.byStaff || (await mustKeepCard(pm.memberId, tx))) throw new LastCardError();
+      lastCard = true;
+    }
     await tx.paymentMethod.delete({ where: { id: paymentMethodId } });
-    if (pm.isDefault) await tx.paymentMethod.update({ where: { id: stays.id }, data: { isDefault: true } });
+    if (pm.isDefault && stays) await tx.paymentMethod.update({ where: { id: stays.id }, data: { isDefault: true } });
   });
-  if (pm.squareCardId) {
-    // Disable it in the account that holds it (not always the member's location).
-    const route = await getSquareCredsForAccount(pm.member.locationId, pm.squareMerchantId);
-    if (route.ok) await squareDisableCard(route.creds, pm.squareCardId).catch((e) => console.warn("[billing] square disable card failed", e));
-  }
+  await disableCardAtSquare(pm, pm.member.locationId);
   void audit({
     actorId: actorId ?? undefined,
     action: "billing.payment-method-remove",
     entityType: "PaymentMethod",
     entityId: paymentMethodId,
     before: { brand: pm.brand, last4: pm.last4 },
+    metadata: { memberId: pm.memberId, ...(lastCard ? { lastCard: true, reason: "no membership and nothing owed" } : {}) },
   });
+}
+
+/**
+ * Once a new card is on file, the member's expired cards are cleared out: they cannot be
+ * charged and only clutter the list. `keepId` is the card that was just added. A card counts
+ * as expired when it is marked so (Square disabled it) or its expiry month has passed.
+ * If the default card was one of them, the best card left becomes the default.
+ */
+async function removeExpiredCards(memberId: string, keepId: string, actorId?: string | null): Promise<number> {
+  const prisma = getPrisma();
+  const cards = await prisma.paymentMethod.findMany({ where: { memberId, id: { not: keepId } }, include: { member: { select: { locationId: true } } } });
+  const expired = cards.filter((c) => cardExpired(c));
+  if (!expired.length) return 0;
+  await prisma.paymentMethod.deleteMany({ where: { id: { in: expired.map((c) => c.id) } } });
+  if (expired.some((c) => c.isDefault) && !(await prisma.paymentMethod.count({ where: { memberId, isDefault: true } }))) {
+    const next = await prisma.paymentMethod.findFirst({ where: { memberId, ...validCardWhere() }, orderBy: CHARGEABLE_CARD_ORDER, select: { id: true } });
+    if (next) await prisma.paymentMethod.update({ where: { id: next.id }, data: { isDefault: true } });
+  }
+  for (const c of expired) {
+    await disableCardAtSquare(c, c.member.locationId);
+    void audit({
+      actorId: actorId ?? undefined,
+      action: "billing.payment-method-remove",
+      entityType: "PaymentMethod",
+      entityId: c.id,
+      before: { brand: c.brand, last4: c.last4, expMonth: c.expMonth, expYear: c.expYear },
+      metadata: { memberId, reason: "expired, cleared when a new card was added", replacedBy: keepId },
+    });
+  }
+  return expired.length;
 }
 
 // ---------------------------------------------------------------------------

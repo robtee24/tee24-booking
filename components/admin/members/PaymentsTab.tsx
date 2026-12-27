@@ -25,7 +25,7 @@ type PM = { id: string; brand: string | null; last4: string | null; expMonth: nu
 type Credit = { id: string; type: string; amountCents: number; reason: string | null; createdAt: string };
 /** The card a retry charges: the one the member is billed on. Null when they have no card that can be charged. */
 type RetryCard = { id: string; brand: string | null; last4: string | null };
-type Data = { invoices: Invoice[]; creditBalanceCents: number; credits: Credit[]; paymentMethods: PM[]; retryCard?: RetryCard | null; summary: { outstandingCents: number; overdueCents: number; dueNowCents?: number; counts: Record<string, number> }; taxRateBps: number };
+type Data = { invoices: Invoice[]; creditBalanceCents: number; credits: Credit[]; paymentMethods: PM[]; /** Has a membership or an unpaid invoice, so their last chargeable card stays. */ cardRequired?: boolean; retryCard?: RetryCard | null; summary: { outstandingCents: number; overdueCents: number; dueNowCents?: number; counts: Record<string, number> }; taxRateBps: number };
 
 const FILTERS = [
   { value: "ALL", label: "All" },
@@ -328,7 +328,7 @@ export function PaymentsTab({ slug, memberId }: { slug: string; memberId: string
         />
       )}
       {modal?.kind === "removeCard" && (
-        <RemoveCardModal pm={modal.pm} canRemove={canRemoveCard(data.paymentMethods.map((p) => ({ ...p, squareCardId: p.squareCardId ?? null })), modal.pm.id)} busy={busy} onClose={() => setModal(null)} onAddCard={() => setModal({ kind: "addCard" })} onSubmit={() => run(() => api(`/api/admin/payment-methods?id=${encodeURIComponent(modal.pm.id)}`, { method: "DELETE" }), "Card removed")} />
+        <RemoveCardModal pm={modal.pm} staysCovered={canRemoveCard(data.paymentMethods.map((p) => ({ ...p, squareCardId: p.squareCardId ?? null })), modal.pm.id)} cardRequired={data.cardRequired !== false} busy={busy} onClose={() => setModal(null)} onAddCard={() => setModal({ kind: "addCard" })} onSubmit={() => run(() => api(`/api/admin/payment-methods?id=${encodeURIComponent(modal.pm.id)}`, { method: "DELETE" }), "Card removed")} />
       )}
       {modal?.kind === "markPaid" && <MarkPaidModal inv={modal.inv} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/invoices/${modal.inv.id}`, { method: "POST", json: { action: "mark-paid", ...b } }), "Invoice marked paid")} />}
       {modal?.kind === "cancel" && <CancelInvoiceModal inv={modal.inv} busy={busy} onClose={() => setModal(null)} onSubmit={(b) => run(() => api(`/api/admin/members/${memberId}/invoices/${modal.inv.id}`, { method: "POST", json: { action: "cancel", ...b } }), "Invoice cancelled")} />}
@@ -430,18 +430,22 @@ function AddCardModal({ memberId, hasOtherCards, dueNowCents, overdue, onClose, 
 }
 
 /**
- * A member always keeps a card that can be charged, so their only one cannot be
- * removed (the server refuses it too). Staff are pointed at adding the new card first.
+ * A member always keeps a card that can be charged, so their only one cannot be removed
+ * (the server refuses it too) and staff are pointed at adding the new card first. Someone
+ * with no membership who owes nothing has no need of one, so staff can remove theirs.
+ *
+ * `staysCovered`: another chargeable card stays behind. `cardRequired`: they have a membership
+ * or an unpaid invoice.
  */
-function RemoveCardModal({ pm, canRemove, busy, onClose, onAddCard, onSubmit }: { pm: PM; canRemove: boolean; busy: boolean; onClose: () => void; onAddCard: () => void; onSubmit: () => void }) {
+function RemoveCardModal({ pm, staysCovered, cardRequired, busy, onClose, onAddCard, onSubmit }: { pm: PM; staysCovered: boolean; cardRequired: boolean; busy: boolean; onClose: () => void; onAddCard: () => void; onSubmit: () => void }) {
   const name = `${pm.brand ?? "card"} •••• ${pm.last4 ?? ""}`;
-  if (!canRemove) {
+  if (!staysCovered && cardRequired) {
     return (
       <Modal
         open
         onClose={onClose}
         title={`${name} can't be removed`}
-        description="The member has no other card that can be charged, and every member keeps one on file."
+        description="They have a membership or an unpaid invoice, and no other card that can be charged."
         footer={
           <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <Button variant="secondary" onClick={onClose}>Close</Button>
@@ -453,7 +457,11 @@ function RemoveCardModal({ pm, canRemove, busy, onClose, onAddCard, onSubmit }: 
       </Modal>
     );
   }
-  const consequence = pm.isDefault ? "This is the default card. Their newest card that can be charged becomes the default." : "The member's default card stays as it is.";
+  const consequence = !staysCovered
+    ? "They have no membership and owe nothing, so this card can be removed even though it leaves no card that can be charged."
+    : pm.isDefault
+      ? "This is the default card. Their newest card that can be charged becomes the default."
+      : "The member's default card stays as it is.";
   return (
     <Modal open onClose={onClose} title={`Remove ${name}?`} description={consequence} footer={<Footer danger onClose={onClose} busy={busy} label="Remove card" onSubmit={onSubmit} />}>
       <p className="text-apple-sm text-apple-text-secondary">The card is removed from the member&apos;s account. Past payments made with it stay on their record.</p>

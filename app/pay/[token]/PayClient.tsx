@@ -22,6 +22,8 @@ type InvoiceView = {
   lineItems: Array<{ id: string; description: string; quantity: number; totalCents: number }>;
   planName: string | null;
   payable: boolean;
+  /** A new member's first payment: the card is kept on file for the membership's renewals. */
+  savesCard?: boolean;
 };
 
 type Props = {
@@ -128,7 +130,13 @@ export function PayClient({ token, square, invoice: initial, member, location }:
                     billingContact={{ givenName: member.firstName, familyName: member.lastName, email: member.email, phone: member.phone, postalCode: member.zip ?? undefined }}
                     onToken={pay}
                     buttonLabel={<>Pay <Money cents={invoice.remainingCents} currency={invoice.currency} /></>}
-                  />
+                  >
+                    {invoice.savesCard && (
+                      <p className="text-apple-xs text-apple-text-tertiary">
+                        Your card is saved securely with Square and charged each time your membership renews, until you cancel.
+                      </p>
+                    )}
+                  </CardForm>
                 </div>
               </>
             ) : (

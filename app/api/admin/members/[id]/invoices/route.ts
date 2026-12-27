@@ -3,7 +3,7 @@ import type { Prisma } from "@prisma/client";
 import { getPrisma } from "@/lib/db";
 import { assertCan } from "@/lib/permissions";
 import { emitMemberEvent } from "@/lib/events";
-import { createInvoice, runCharge, listPaymentMethods, getCreditBalanceCents, retryCardForMember } from "@/services/billing.service";
+import { createInvoice, runCharge, listPaymentMethods, getCreditBalanceCents, mustKeepCard, retryCardForMember } from "@/services/billing.service";
 import { withCardAccounts } from "@/services/card-accounts.service";
 import { apiError, readJson, requireMemberApi, toCents } from "../../_shared";
 
@@ -27,7 +27,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       else where.status = status;
     }
     const prisma = getPrisma();
-    const [invoices, creditBalanceCents, credits, paymentMethods, summary, retryCard, dueNow] = await Promise.all([
+    const [invoices, creditBalanceCents, credits, paymentMethods, summary, retryCard, dueNow, cardRequired] = await Promise.all([
       prisma.invoice.findMany({
         where,
         orderBy: [{ dueDate: "desc" }, { createdAt: "desc" }],
@@ -46,6 +46,8 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       // What adding a card with "charge the unpaid balance" would collect: every open invoice that is already due,
       // overdue or not (the same list as retryOpenInvoicesForMember).
       prisma.invoice.aggregate({ where: { memberId: id, status: { in: ["SCHEDULED", "PAST_DUE", "FAILED"] }, totalCents: { gt: 0 }, dueDate: { lte: new Date() } }, _sum: { totalCents: true, refundedCents: true } }),
+      // Has a membership or an unpaid invoice: their last chargeable card cannot be removed.
+      mustKeepCard(id),
     ]);
     const outstanding = summary
       .filter((s) => ["SCHEDULED", "PAST_DUE", "FAILED"].includes(s.status))
@@ -58,6 +60,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       creditBalanceCents,
       credits,
       paymentMethods,
+      cardRequired,
       retryCard,
       summary: { outstandingCents: outstanding, overdueCents: overdue, dueNowCents: Math.max(0, (dueNow._sum.totalCents ?? 0) - (dueNow._sum.refundedCents ?? 0)), counts: Object.fromEntries(summary.map((s) => [s.status, s._count._all])) },
       taxRateBps: g.location.taxRateBps,

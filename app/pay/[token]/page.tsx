@@ -6,7 +6,7 @@
 import { notFound } from "next/navigation";
 import { getPrisma } from "@/lib/db";
 import { getSquarePublicConfig } from "@/lib/square";
-import { invoiceRemainingCents, PAID_STATUSES } from "@/services/billing.service";
+import { invoiceRemainingCents, keepsCardWhenPaid, PAID_STATUSES } from "@/services/billing.service";
 import { PayClient } from "./PayClient";
 
 export const dynamic = "force-dynamic";
@@ -20,7 +20,7 @@ export default async function HostedPayPage({ params }: { params: Promise<{ toke
       lineItems: { orderBy: { sortOrder: "asc" } },
       member: { select: { firstName: true, lastName: true, email: true, phone: true, zip: true } },
       location: { select: { name: true, businessName: true, currency: true, logoUrl: true, phone: true, email: true } },
-      subscription: { select: { plan: { select: { name: true } } } },
+      subscription: { select: { billingCadence: true, plan: { select: { name: true, productType: true } } } },
     },
   });
   if (!inv) notFound();
@@ -47,6 +47,7 @@ export default async function HostedPayPage({ params }: { params: Promise<{ toke
         lineItems: inv.lineItems.map((l) => ({ id: l.id, description: l.description, quantity: l.quantity, totalCents: l.totalCents })),
         planName: inv.subscription?.plan.name ?? null,
         payable,
+        savesCard: keepsCardWhenPaid(inv),
       }}
       member={{ firstName: inv.member.firstName, lastName: inv.member.lastName, email: inv.member.email, phone: inv.member.phone, zip: inv.member.zip }}
       location={{ name: inv.location.businessName ?? inv.location.name, logoUrl: inv.location.logoUrl, phone: inv.location.phone, email: inv.location.email }}

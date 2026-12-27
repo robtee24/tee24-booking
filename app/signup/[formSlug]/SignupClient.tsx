@@ -1553,7 +1553,14 @@ export function SignupClient({ form, plans, promos, customFields, documents, utm
                 <div className="mt-4 space-y-3">
                   <p className="rounded-apple-sm border border-apple-red/30 bg-apple-red/5 p-3 text-apple-sm text-apple-red">{error ?? declined.error}</p>
                   <p className="text-apple-sm text-apple-text-secondary">{booking ? "Your account was created, but the bay isn't reserved yet. Try another card to finish your reservation." : "Your account was created. Try another card to activate it, or pay later using the link we emailed you."}</p>
-                  <CardForm square={square} intent="CHARGE" amountCents={totals.total} currency={currency} billingContact={billingContact} onToken={retryPayment} buttonLabel={<>Pay <Money cents={totals.total} currency={currency} /></>} />
+                  <CardForm square={square} intent="CHARGE" amountCents={totals.total} currency={currency} billingContact={billingContact} onToken={retryPayment} buttonLabel={<>Pay <Money cents={totals.total} currency={currency} /></>}>
+                    {/* The same rule as keepsCardWhenPaid on the server: a membership that renews keeps the card. */}
+                    {plan.productType === "RECURRING" && plan.billingCadence !== "ONE_OFF" && (
+                      <p className="text-apple-xs text-apple-text-tertiary">
+                        Your card is saved securely with Square and charged <Money cents={totals.recurringDue} currency={currency} />{totals.recurringExtras ? ` (including ${totals.recurringExtras})` : ""} every {plan.billingCadence.toLowerCase().replace("ly", "")} until you cancel.
+                      </p>
+                    )}
+                  </CardForm>
                   {!booking && <Button variant="link" onClick={() => (window.location.href = declined.redirectUrl ?? "/portal")}>Skip for now</Button>}
                 </div>
               ) : totals.total > 0 && square.configured && returning?.card && payWithSavedCard ? (

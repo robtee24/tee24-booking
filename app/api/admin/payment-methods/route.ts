@@ -6,6 +6,8 @@
  *                                                          (overdue or not) to the new default card.
  * PATCH  /api/admin/payment-methods { id, action: "default" }                                  (billing.change-payment-method)
  * DELETE /api/admin/payment-methods?id=                  → disable at Square + remove locally   (billing.change-payment-method)
+ *                                                          The member's last chargeable card goes only when they have no
+ *                                                          membership and owe nothing (see removePaymentMethod).
  */
 import { NextRequest, NextResponse } from "next/server";
 import { getPrisma } from "@/lib/db";
@@ -74,7 +76,7 @@ export async function DELETE(req: NextRequest) {
   const g = await guardBilling({ locationId: pm.member.locationId }, "billing.change-payment-method");
   if (!g.ok) return g.response;
   try {
-    await removePaymentMethod(id, g.actorId);
+    await removePaymentMethod(id, g.actorId, { byStaff: true });
     return NextResponse.json({ ok: true, paymentMethods: await listPaymentMethods(pm.memberId) });
   } catch (e) {
     return errorResponse(e);
