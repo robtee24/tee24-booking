@@ -2,8 +2,8 @@
 // Always 200 for well-formed numbers (no account enumeration); the SMS is only
 // sent when a member with that number exists.
 import { NextRequest, NextResponse } from "next/server";
-import { getPrisma } from "@/lib/db";
 import { otpService } from "@/services/otp.service";
+import { findMemberIdsByPhone } from "@/services/mobile-auth.service";
 import { toE164 } from "@/lib/phone";
 import { clientIp, otpSendAllowed } from "@/lib/otp-throttle";
 
@@ -22,9 +22,9 @@ export async function POST(req: NextRequest) {
     const gate = await otpSendAllowed(e164, clientIp(req.headers));
     if (!gate.ok) return NextResponse.json({ error: `Please wait ${gate.retryInSeconds}s before requesting another code.` }, { status: 429 });
 
-    const digits = e164.replace(/\D/g, "").slice(-10);
-    const member = await getPrisma().member.findFirst({ where: { phone: { contains: digits }, mergedIntoId: null }, select: { id: true } });
-    if (member) await otpService.requestOtp(e164, "customer_booking");
+    // Digits against digits: a member's number is stored as it was typed, "(502) 555-0100" as a rule.
+    const memberIds = await findMemberIdsByPhone(e164);
+    if (memberIds.length) await otpService.requestOtp(e164, "customer_booking");
     return NextResponse.json({ ok: true });
   } catch (err) {
     return NextResponse.json({ error: err instanceof Error ? err.message : "Failed to send code" }, { status: 400 });

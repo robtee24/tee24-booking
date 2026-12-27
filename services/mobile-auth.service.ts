@@ -30,13 +30,17 @@ export type DeviceInfo = {
 
 const STATUS_RANK: Record<string, number> = { ACTIVE: 0, FROZEN: 1, PENDING: 2, CANCEL_SCHEDULED: 2, VISITOR: 3, CANCELLED: 4 };
 
-/** Pick the member record a phone number refers to (active first). */
-export async function findMemberByPhone(e164: string) {
+/**
+ * The ids of every member record (not merged away) a phone number belongs to.
+ *
+ * Phones are stored however they were entered — "(336) 420-5540", "+13364205540",
+ * "3364205540" — so digits are compared with digits. A plain `phone: { contains: digits }`
+ * finds none of the "(336) 420-5540" ones, which is nearly every member. Also honours
+ * secondary numbers folded in by member merges.
+ */
+export async function findMemberIdsByPhone(e164: string): Promise<string[]> {
   const digits = e164.replace(/\D/g, "").slice(-10);
-  if (digits.length !== 10) return null;
-  // Phones are stored however they were entered — "(336) 420-5540", "+13364205540",
-  // "3364205540" — so compare digits-only on both sides. Also honour secondary
-  // numbers folded in by member merges.
+  if (digits.length !== 10) return [];
   const ids = await getPrisma().$queryRaw<{ id: string }[]>`
     SELECT "id" FROM "Member"
     WHERE "mergedIntoId" IS NULL
@@ -50,9 +54,15 @@ export async function findMemberByPhone(e164: string) {
         )
       )
     LIMIT 25`;
+  return ids.map((r) => r.id);
+}
+
+/** Pick the member record a phone number refers to (active first). */
+export async function findMemberByPhone(e164: string) {
+  const ids = await findMemberIdsByPhone(e164);
   if (!ids.length) return null;
   const members = await getPrisma().member.findMany({
-    where: { id: { in: ids.map((r) => r.id) } },
+    where: { id: { in: ids } },
     select: { id: true, status: true, updatedAt: true, firstName: true, lastName: true, locationId: true, organizationId: true, location: { select: { slug: true, name: true } } },
   });
   if (!members.length) return null;

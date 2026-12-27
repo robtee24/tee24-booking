@@ -2,6 +2,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getPrisma } from "@/lib/db";
 import { otpService } from "@/services/otp.service";
+import { findMemberIdsByPhone } from "@/services/mobile-auth.service";
 import { toE164 } from "@/lib/phone";
 import { setMemberSession } from "@/lib/member-session";
 
@@ -18,9 +19,10 @@ export async function POST(req: NextRequest) {
     if (!result.ok) {
       return NextResponse.json({ error: result.reason === "EXPIRED" ? "That code expired — request a new one." : "That code isn't right. Check the text and try again." }, { status: 401 });
     }
-    const digits = e164.replace(/\D/g, "").slice(-10);
+    // The same lookup as the route that sent the code (digits against digits).
+    const ids = await findMemberIdsByPhone(e164);
     const members = await getPrisma().member.findMany({
-      where: { phone: { contains: digits }, mergedIntoId: null },
+      where: { id: { in: ids }, mergedIntoId: null },
       select: { id: true, status: true, updatedAt: true, setupRequiredAt: true },
     });
     if (members.length === 0) return NextResponse.json({ error: "We couldn't find a member with that mobile number." }, { status: 404 });
