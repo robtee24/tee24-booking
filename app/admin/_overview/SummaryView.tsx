@@ -4,12 +4,16 @@ import { Badge, Card, CardHeader } from "@/components/ui";
 import { AreaChart, BarChart, LineChart } from "@/components/ui/charts";
 import { CHART_COLORS } from "@/components/ui/charts/theme";
 import { Kpi, Note, change, num, usd } from "@/components/admin/overview/parts";
+import { ExpandableFigureTable, type FigureRow } from "@/components/admin/billing/ExpandableFigureTable";
 import { LocationRowActions } from "@/components/admin/staff/LocationRowActions";
 import { rangeBounds, rangeDates, type RangeKey } from "@/components/admin/staff/DateRangeSelect";
 import { adminRoutes } from "@/lib/admin/routes";
+import { GUEST_SOURCE_HINTS, type DayCategory } from "@/lib/billing-day";
 import { collectionRate } from "@/lib/billing-month";
 import { addMonths, forecastParts, monthLabel, ymOf, type MonthValue } from "@/lib/forecast";
 import { memberLifetimeValue, recurringThisMonth, visitsPerMember, yearOutlook } from "@/lib/overview-summary";
+import type { TakingsByType, TypeFigures } from "@/lib/takings-by-type";
+import { getTakingsByType } from "@/services/billing-day.service";
 import { getBillingMonth, type BillingMonth } from "@/services/billing-month.service";
 import { getScheduledThisMonth } from "@/services/dashboard.service";
 import {
@@ -21,6 +25,40 @@ import { addUpParts, forecastPart, lastMonths, locationMonths, locationSeries, s
 
 const EMPTY_TODAY: TodayStats = { visitsToday: new Map(), leads30d: new Map(), unassignedLeads30d: 0, atRisk: new Map() };
 const EMPTY_PATTERNS: VisitPatterns = { byHour: [], byDay: [], days: 30 };
+
+/** What the less obvious types of charge cover. */
+const TYPE_HINTS: Partial<Record<DayCategory, string>> = {
+  "New memberships": "The first payment on a membership, taken the day it started",
+  Renewals: "Every membership payment after the first",
+  "Additional guests": "Guest fees on reservations, day passes and at the kiosk",
+  Shop: "Gift certificates and anything else sold in the shop",
+};
+
+/** A count of payments and their amount, as two cells; a dash where there were none. */
+const figureCells = (f: TypeFigures): string[] => [
+  f.monthPayments ? num(f.monthPayments) : "—", f.monthPayments ? usd(f.monthCents) : "—",
+  f.yearPayments ? num(f.yearPayments) : "—", f.yearPayments ? usd(f.yearCents) : "—",
+];
+
+/** Payments by type of charge as table rows: this month so far beside the year so far. */
+function typeRows(t: TakingsByType): FigureRow[] {
+  const rows: FigureRow[] = t.lines.map((l) => ({
+    key: l.category,
+    label: l.category,
+    hint: TYPE_HINTS[l.category],
+    cells: figureCells(l),
+    children: l.guestSources?.map((g) => ({ key: g.source, label: g.source, hint: GUEST_SOURCE_HINTS[g.source], cells: figureCells(g) })),
+  }));
+  if (t.year.refunds > 0) {
+    rows.push({
+      key: "refunds",
+      label: "Refunds",
+      hint: "Sent back to the customer, whatever the payment was for",
+      cells: [t.month.refunds ? num(t.month.refunds) : "—", t.month.refunds ? `−${usd(t.month.refundedCents)}` : "—", num(t.year.refunds), `−${usd(t.year.refundedCents)}`],
+    });
+  }
+  return rows;
+}
 
 /**
  * `scope` is "location" when the page is one location's own Analytics: the links for managing
@@ -34,7 +72,7 @@ export async function SummaryView({ locations, now, range, viewHref, scope = "or
 
   const noRevenue = { total: { ...NO_REVENUE }, byLocation: new Map<string, RevenueTotals>() };
 
-  const [revenue, pending, status, today, revRows, memberships, patterns, outstanding, billing, visitMonths, everyLocation] = await Promise.all([
+  const [revenue, pending, status, today, revRows, memberships, patterns, outstanding, billing, visitMonths, everyLocation, byType] = await Promise.all([
     safe("revenue", () => getRevenue({ locationIds: ids, start: bounds.start, end: bounds.end }), noRevenue),
     showPending ? safe("scheduled", () => getScheduledThisMonth(ids, now), { cents: 0, count: 0 }) : Promise.resolve({ cents: 0, count: 0 }),
     safe("status", () => getStatusCounts(ids), new Map<string, StatusCounts>()),
@@ -47,6 +85,8 @@ export async function SummaryView({ locations, now, range, viewHref, scope = "or
     Promise.all(locations.map((l) => safe(`month ${l.slug}`, () => getBillingMonth({ locationId: l.id, now }), null as BillingMonth | null))),
     safe("visits by month", () => getVisitsByMonth(ids), { rows: [] as VisitMonthRow[], uniqueMembers: [] as MonthValue[] }),
     safe("every location", () => getAllOrgLocations(), locations),
+    // Every payment this year sorted by what it was for, as on Billing → Today and Month.
+    safe("payments by type", () => getTakingsByType(locations, now), null as TakingsByType | null),
   ]);
 
   const history = buildMembershipHistory(memberships, now);
@@ -196,6 +236,31 @@ export async function SummaryView({ locations, now, range, viewHref, scope = "or
           href={viewHref("usage")}
         />
       </div>
+
+      <Card>
+        <CardHeader
+          title="What came in, by type of charge"
+          subtitle={`Payments taken in ${monthName} so far and in ${thisYear} so far, by what they were for, less refunds sent back`}
+          action={<Link href={viewHref("financial")} className="text-apple-sm font-medium text-apple-blue hover:underline">Financial →</Link>}
+        />
+        <div className="mt-3">
+          {byType == null ? (
+            <p className="text-apple-sm text-apple-text-tertiary">This breakdown could not be loaded just now. Reload the page to try again.</p>
+          ) : (
+            <>
+              <ExpandableFigureTable
+                head={["Type of charge", `Payments, ${monthName}`, `${monthName} to date`, `Payments, ${thisYear}`, `${thisYear} to date`]}
+                rows={typeRows(byType)}
+                foot={["Collected", num(byType.month.payments), usd(byType.month.netCents), num(byType.year.payments), usd(byType.year.netCents)]}
+              />
+              <p className="mt-3 text-apple-xs text-apple-text-secondary">
+                Sorted the same way as each location&apos;s Billing → Today and Month pages. A membership payment is a new membership when it was taken the day the membership started, and a renewal otherwise.
+                {byType.splitPayments > 0 && " A day pass bought with a guest is one payment, counted under Day passes and again under Additional guests with the amount split between them."}
+              </p>
+            </>
+          )}
+        </div>
+      </Card>
 
       <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
         <Card>

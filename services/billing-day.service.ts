@@ -8,11 +8,14 @@
  * Read-only: nothing here raises an invoice, charges a card or changes a membership.
  */
 import { getPrisma } from "@/lib/db";
+import { fromZonedTime } from "date-fns-tz";
 import {
-  categorizePayment, classifyCancellation, dayWindow, paymentParts, perMonthCents, summarizeDay,
+  categorizePayment, classifyCancellation, dayWindow, paymentParts, perMonthCents, safeTz, summarizeDay,
   type CancellationKind, type DayCategory, type DaySummary, type PaymentPart,
 } from "@/lib/billing-day";
+import { monthWindow } from "@/lib/billing-month";
 import { ymdInTz } from "@/lib/booking-time";
+import { NO_TAKINGS_BY_TYPE, takingsByType, type TakingsByType } from "@/lib/takings-by-type";
 import { membershipDisplayName } from "@/lib/membership-pricing";
 import { SETTLED_REFUND_STATUSES, collectedChargeWhere, sandboxLocationIds } from "@/services/revenue.service";
 import { PAID_STATUSES } from "@/services/billing.service";
@@ -134,10 +137,61 @@ const invoiceSel = {
 } as const;
 const chargeInclude = { member: memberSel, paymentMethod: { select: { brand: true, last4: true } }, invoice: invoiceSel } as const;
 
+/** What is needed to tell what a payment was for. */
+type ChargeToSort = {
+  id: string;
+  amountCents: number;
+  createdAt: Date;
+  invoice: {
+    id: string; description: string | null; adminNotes: string | null;
+    subscription: { startDate: Date; plan: { name: string; productType: string } } | null;
+    lineItems: Array<{ description: string; totalCents: number }>;
+  } | null;
+};
+type SortContext = { guestInvoices: Set<string | null>; saleCharges: Set<string | null>; timeZone: string };
+
+/** Ids are looked up a few thousand at a time, so a long period never sends one oversized query. */
+const ID_BATCH = 5000;
+async function inBatches<T>(ids: string[], read: (batch: string[]) => Promise<T[]>): Promise<T[]> {
+  const out: T[] = [];
+  for (let i = 0; i < ids.length; i += ID_BATCH) out.push(...(await read(ids.slice(i, i + ID_BATCH))));
+  return out;
+}
+
+/** Which of these payments were a guest fee for a reservation, and which were a shop sale. */
+async function sortContext(charges: Array<{ id: string; invoiceId: string | null }>, timeZone: string): Promise<SortContext> {
+  const prisma = getPrisma();
+  const invoiceIds = [...new Set(charges.map((c) => c.invoiceId).filter((x): x is string => Boolean(x)))];
+  const [guestBookings, sales] = await Promise.all([
+    inBatches(invoiceIds, (ids) => prisma.booking.findMany({ where: { guestInvoiceId: { in: ids } }, select: { guestInvoiceId: true } })),
+    inBatches(charges.map((c) => c.id), (ids) => prisma.sale.findMany({ where: { chargeId: { in: ids } }, select: { chargeId: true } })),
+  ]);
+  return { guestInvoices: new Set(guestBookings.map((b) => b.guestInvoiceId)), saleCharges: new Set(sales.map((s) => s.chargeId)), timeZone };
+}
+
 /**
- * Payments taken and refunds sent back between two instants, for locations that share a clock.
- * Each payment is sorted by what it was for; a membership payment made the day the membership
- * started is a new membership, any other is a renewal. Used for one day and for a whole month.
+ * Sorts one payment by what it was for: a membership payment made the day the membership
+ * started is a new membership, any other is a renewal. One rule for every screen that breaks
+ * payments down (Today, Month and the overview), so they cannot disagree.
+ */
+function whatItWasFor(c: ChargeToSort, ctx: SortContext): { description: string; productType: string | undefined; category: DayCategory; parts: PaymentPart[] } {
+  const inv = c.invoice;
+  const description = inv?.description ?? inv?.subscription?.plan.name ?? "Payment";
+  const productType = inv?.subscription?.plan.productType;
+  const isGuestBooking = inv ? ctx.guestInvoices.has(inv.id) : false;
+  const started = inv?.subscription?.startDate;
+  const startedThatDay = started != null && ymdInTz(started, ctx.timeZone) === ymdInTz(c.createdAt, ctx.timeZone);
+  const category = categorizePayment({ description, productType, isGuestBooking, isSale: ctx.saleCharges.has(c.id), startedThatDay });
+  return { description, productType, category, parts: paymentParts({ amountCents: c.amountCents, category, productType, description, adminNotes: inv?.adminNotes, isGuestBooking, lines: inv?.lineItems }) };
+}
+
+/** A refund counts once it has gone back, and never when it was a test payment at a sandbox location. */
+const refundSettled = (r: { status: string; charge: { locationId: string | null; squarePaymentId: string | null } }, sandbox: string[]) =>
+  !(sandbox.includes(r.charge.locationId as string) && r.charge.squarePaymentId != null) && (SETTLED_REFUND_STATUSES as readonly string[]).includes(r.status);
+
+/**
+ * Payments taken and refunds sent back between two instants, for locations that share a clock,
+ * each payment sorted by what it was for (`whatItWasFor`). Used for one day and for a whole month.
  */
 export async function loadMoney(locationIds: string[], window: { start: Date; end: Date }, sandbox: string[], timeZone: string) {
   const prisma = getPrisma();
@@ -151,22 +205,12 @@ export async function loadMoney(locationIds: string[], window: { start: Date; en
     }),
   ]);
 
-  const invoiceIds = [...new Set(charges.map((c) => c.invoiceId).filter((x): x is string => Boolean(x)))];
-  const [guestBookings, sales] = await Promise.all([
-    invoiceIds.length ? prisma.booking.findMany({ where: { guestInvoiceId: { in: invoiceIds } }, select: { guestInvoiceId: true } }) : Promise.resolve([]),
-    charges.length ? prisma.sale.findMany({ where: { chargeId: { in: charges.map((c) => c.id) } }, select: { chargeId: true } }) : Promise.resolve([]),
-  ]);
-  const guestInvoices = new Set(guestBookings.map((b) => b.guestInvoiceId));
-  const saleCharges = new Set(sales.map((s) => s.chargeId));
-  const sameDay = (a: Date | null | undefined, b: Date) => a != null && ymdInTz(a, timeZone) === ymdInTz(b, timeZone);
+  const ctx = await sortContext(charges, timeZone);
 
   const payments: DayPayment[] = charges.map((c) => {
     const inv = c.invoice;
     const full = inv ? c.amountCents >= inv.totalCents : false;
-    const description = inv?.description ?? inv?.subscription?.plan.name ?? "Payment";
-    const productType = inv?.subscription?.plan.productType;
-    const isGuestBooking = inv ? guestInvoices.has(inv.id) : false;
-    const category = categorizePayment({ description, productType, isGuestBooking, isSale: saleCharges.has(c.id), startedThatDay: sameDay(inv?.subscription?.startDate, c.createdAt) });
+    const { description, category, parts } = whatItWasFor(c, ctx);
     return {
       id: c.id,
       locationId: c.locationId as string,
@@ -179,7 +223,7 @@ export async function loadMoney(locationIds: string[], window: { start: Date; en
       taxCents: inv && full ? inv.taxCents : 0,
       surchargeCents: inv && full ? inv.surchargeCents : 0,
       category,
-      parts: paymentParts({ amountCents: c.amountCents, category, productType, description, adminNotes: inv?.adminNotes, isGuestBooking, lines: inv?.lineItems }),
+      parts,
       invoiceId: inv?.id ?? null,
       invoiceNumber: inv?.number ?? null,
     };
@@ -187,7 +231,6 @@ export async function loadMoney(locationIds: string[], window: { start: Date; en
 
   const refunds: DayRefund[] = refundRows.map((r) => {
     const loc = r.charge.locationId as string;
-    const test = sandbox.includes(loc) && r.charge.squarePaymentId != null;
     return {
       id: r.id,
       locationId: loc,
@@ -196,7 +239,7 @@ export async function loadMoney(locationIds: string[], window: { start: Date; en
       memberName: fullName(r.charge.member),
       description: [r.reason, r.invoice?.description].filter(Boolean).join(" · ") || "Refund",
       amountCents: r.amountCents,
-      settled: !test && (SETTLED_REFUND_STATUSES as readonly string[]).includes(r.status),
+      settled: refundSettled(r, sandbox),
       status: r.status,
       invoiceId: r.invoice?.id ?? null,
       invoiceNumber: r.invoice?.number ?? null,
@@ -211,6 +254,76 @@ export async function loadMoney(locationIds: string[], window: { start: Date; en
   }
 
   return { payments, refunds, paidBySubscription };
+}
+
+export type Taking = { locationId: string; at: Date; amountCents: number; category: DayCategory; parts: PaymentPart[] };
+export type TakingRefund = { locationId: string; at: Date; amountCents: number; settled: boolean };
+
+/**
+ * The same payments and refunds as `loadMoney`, sorted the same way, without the names, cards
+ * and invoice numbers a list of payments needs. For totals over a long period (the year so far
+ * on the overview), where only what each payment was for and how much it came to matter.
+ */
+export async function loadTakings(locationIds: string[], window: { start: Date; end: Date }, sandbox: string[], timeZone: string): Promise<{ payments: Taking[]; refunds: TakingRefund[] }> {
+  if (locationIds.length === 0) return { payments: [], refunds: [] };
+  const prisma = getPrisma();
+  const between = { gte: window.start, lt: window.end };
+  const inLocations = { in: locationIds };
+  const [charges, refundRows] = await Promise.all([
+    prisma.charge.findMany({
+      where: { locationId: inLocations, createdAt: between, ...collectedChargeWhere(sandbox) },
+      select: {
+        id: true, locationId: true, createdAt: true, amountCents: true, invoiceId: true,
+        invoice: {
+          select: {
+            id: true, description: true, adminNotes: true,
+            subscription: { select: { startDate: true, plan: { select: { name: true, productType: true } } } },
+            lineItems: { select: { description: true, totalCents: true } },
+          },
+        },
+      },
+    }),
+    prisma.refund.findMany({
+      where: { createdAt: between, charge: { locationId: inLocations } },
+      select: { createdAt: true, amountCents: true, status: true, charge: { select: { locationId: true, squarePaymentId: true } } },
+    }),
+  ]);
+  const ctx = await sortContext(charges, timeZone);
+  return {
+    payments: charges.map((c) => {
+      const { category, parts } = whatItWasFor(c, ctx);
+      return { locationId: c.locationId as string, at: c.createdAt, amountCents: c.amountCents, category, parts };
+    }),
+    refunds: refundRows.map((r) => ({ locationId: r.charge.locationId as string, at: r.createdAt, amountCents: r.amountCents, settled: refundSettled(r, sandbox) })),
+  };
+}
+
+/**
+ * The overview's "What came in": payments by what they were for, this month so far beside the
+ * year so far, across the given locations. Each location's month and year are its own calendar's,
+ * so the month column is the locations' Billing → Month pages added up.
+ */
+export async function getTakingsByType(locations: Array<{ id: string; timezone: string }>, now: Date = new Date()): Promise<TakingsByType> {
+  if (locations.length === 0) return NO_TAKINGS_BY_TYPE;
+  const sandbox = await sandboxLocationIds();
+  const zones = new Map<string, string[]>();
+  for (const l of locations) {
+    const tz = safeTz(l.timezone);
+    zones.set(tz, [...(zones.get(tz) ?? []), l.id]);
+  }
+  const perZone = await Promise.all(
+    [...zones].map(async ([tz, ids]) => {
+      const month = ymdInTz(now, tz).slice(0, 7);
+      const thisMonth = monthWindow(month, tz);
+      const taken = await loadTakings(ids, { start: fromZonedTime(`${month.slice(0, 4)}-01-01T00:00:00`, tz), end: thisMonth.end }, sandbox, tz);
+      const inMonth = (at: Date) => at >= thisMonth.start;
+      return {
+        payments: taken.payments.map((p) => ({ amountCents: p.amountCents, category: p.category, parts: p.parts, inMonth: inMonth(p.at) })),
+        refunds: taken.refunds.map((r) => ({ amountCents: r.amountCents, settled: r.settled, inMonth: inMonth(r.at) })),
+      };
+    }),
+  );
+  return takingsByType({ payments: perZone.flatMap((z) => z.payments), refunds: perZone.flatMap((z) => z.refunds) });
 }
 
 async function loadZone(locationIds: string[], window: { start: Date; end: Date }, sandbox: string[], timeZone: string) {
