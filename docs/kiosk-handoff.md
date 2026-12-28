@@ -594,7 +594,7 @@ The owner, the evening before the season started: "The league cards are still re
 
 **Still to do, needs a kiosk release (1.5.11), not started:** make `Read-CardRows` take a name line that starts left of the label column and a row whose name was not read, so the players' rows get the second read that Hole and Par already get; send the league screenshot as a JPEG; the wording above. The screenshots now kept are the first real pictures of the card: `LeagueScorecardImage.data` of any waiting card can go straight into `bay-app/bench/card-rows/cards/`.
 
-### Sign Out asks first and says the reservation is cancelled (kiosk 1.5.11, 27 Dec 2026, owner's request — built as a pre-release; **not run on Windows, not on any bay**)
+### Sign Out asks first and says the reservation is cancelled (kiosk 1.5.11, 27 Dec 2026, owner's request — **promoted to the bays the same evening at 10:07 PM ET on the owner's instruction, without a test-PC run; not yet seen on a bay**)
 
 The owner asked for three things to be checked and built where missing: the offer of more time with five minutes left, a walk-in choosing how long to play, and a confirmation on Sign Out that says the reservation is cancelled.
 
@@ -611,6 +611,8 @@ The owner asked for three things to be checked and built where missing: the offe
 - 1.5.11 also carries the league wording that was waiting in the source since 27 Dec (no card is refused for gimmes or mulligans). `git diff kiosk-v1.5.10 kiosk-v1.5.11 -- bay-app` is those two things and the version number. The league row-reader fix is **not** in it.
 
 **Tested:** the kiosk typecheck and a renderer build; 1182 tests, including 6 new ones for the rule and one for what the server sends; the modal drawn in a browser at 1920×1080 from the real overlay code with a stand-in for the kiosk's main process, in seven situations (holder, walk-in, from the home screen, staff on someone's reservation, staff on a free bay, playing on after the reservation ended, the sign-in summary): the words and buttons are right in each and "Yes" calls `signOut`.
+
+**Release, 27 Dec.** Built as a pre-release at 9:52 PM ET. The owner was told it had not been run on Windows, that the test PC (Clarksville bay 8) has been offline since 24 Dec, and that a bay Windows refuses stays on 1.5.10, and chose "release to every bay now, then check one bay" over the test PC. `gh release edit kiosk-v1.5.11 --prerelease=false --latest` at 10:07 PM ET. At that moment 24 kiosks were registered, all on 1.5.10, 21 of them online (Clarksville bays 5 and 12 had stopped reporting at 8:32 PM and 7:43 PM, before any of this; bay 8 is the test PC), none reporting a blocked update. The bays take it at their next check (start-up, every 6 hours, idle close) or when someone presses New Update Available. Which bays are on it: `BayAppRegistration.appVersion`; a refused one shows in `updateBlockedVersion`. To go back: `gh release edit kiosk-v1.5.10 --latest`; a bay already on 1.5.11 does not go down a version by itself.
 
 **Not tested:** nothing was run on Windows or on a bay. The modal was not seen over GSPro, and the home-screen button was not pressed on a kiosk (it opens the same overlay window the home screen's Help and Schedule buttons do). What signing out does after "Yes" is unchanged code.
 
