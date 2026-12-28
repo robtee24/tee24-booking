@@ -508,6 +508,16 @@ describe("signOut", () => {
   it("is harmless when nobody is signed in", async () => {
     expect(await signOut({ deviceId: "dev11", reason: "SIGN_OUT" }, NOW)).toEqual({ ok: true, ended: 0, released: 0 });
   });
+
+  it("tells the kiosk whose reservation it is, so the sign-out confirmation can say what is cancelled", async () => {
+    const made = await play(ANNA, 60);
+    expect(made.session).toMatchObject({ bookingId: made.booking!.id, bookingRole: "CREATED" });
+    reservation({ id: "held", bayNumber: 12, memberId: "m-ben", firstName: "Ben", lastName: "Ortiz", phone: `+1${BEN}`, start: at(0), end: at(60) });
+    const held = await signIn({ deviceId: "dev12", phone: BEN }, NOW);
+    expect(held).toMatchObject({ step: "ready", session: { bookingId: "held", bookingRole: "HOLDER" } });
+    const staff = await signIn({ deviceId: "dev12", phone: STAFF }, later(1));
+    expect(staff).toMatchObject({ step: "ready", session: { bookingId: "held", bookingRole: "STAFF" } });
+  });
 });
 
 describe("addMember", () => {

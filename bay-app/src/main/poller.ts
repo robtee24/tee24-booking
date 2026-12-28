@@ -567,10 +567,12 @@ async function closeToHome(why: string): Promise<void> {
 }
 
 /**
- * The Sign Out button (in the game strip, or on the home screen while someone
- * is still signed in): sign the member out on the server, which frees them to
- * use another bay and ends the time they reserved here, and close everything
- * back to the home screen.
+ * "Yes, sign me out" on the confirmation that the Sign Out buttons open (the
+ * game strip, the home screen while someone is still signed in, and "Not you?"
+ * on the sign-in summary): sign the member out on the server, which frees them
+ * to use another bay and cancels what is left of the time they reserved here,
+ * and close everything back to the home screen, the same close the inactivity
+ * timeout does (closeSession: GSPro, the launch monitor, the GolfIn Launcher).
  */
 export async function signOut(): Promise<{ ok: true }> {
   if (signingOut) return { ok: true };

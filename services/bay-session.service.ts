@@ -92,6 +92,12 @@ export type SessionView = {
   lastInitial: string;
   unlimitedGuests: boolean;
   bookingId: string | null;
+  /**
+   * What the session is to that reservation. Signing out ends a running
+   * reservation for CREATED and HOLDER only; the kiosk (1.5.11+) uses this to
+   * say so before it signs anyone out.
+   */
+  bookingRole: BookingRole | null;
   startedAt: string;
 };
 
@@ -171,7 +177,7 @@ function publicBooking(b: BookingRow, checkedInAt: Date | null = b.checkedInAt):
 }
 
 function view(s: SessionRow): SessionView {
-  return { id: s.id, kind: s.kind as SessionKind, firstName: s.firstName, lastInitial: s.lastInitial, unlimitedGuests: s.unlimitedGuests, bookingId: s.bookingId, startedAt: s.startedAt.toISOString() };
+  return { id: s.id, kind: s.kind as SessionKind, firstName: s.firstName, lastInitial: s.lastInitial, unlimitedGuests: s.unlimitedGuests, bookingId: s.bookingId, bookingRole: (s.bookingRole as BookingRole | null) ?? null, startedAt: s.startedAt.toISOString() };
 }
 
 /** Is this session still in use? Its reservation is running, or the kiosk said GSPro was running a moment ago. */

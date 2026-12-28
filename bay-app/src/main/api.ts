@@ -102,6 +102,12 @@ export interface SessionInfo {
   unlimitedGuests: boolean;
   /** The reservation they are playing on (null: an admin on a free bay). */
   bookingId: string | null;
+  /**
+   * What they are to that reservation (server of 27 Dec 2026 or later; absent before). Signing out
+   * ends a running reservation for the person who made it at the kiosk (CREATED) or holds it (HOLDER),
+   * never for staff or a member who was added to someone else's bay.
+   */
+  bookingRole?: 'CREATED' | 'HOLDER' | 'COMPANION' | 'STAFF' | null;
   startedAt: string;
   /** Sent by the status poll when that reservation is not the one running now (they played past its end). */
   players?: BookingPlayers | null;

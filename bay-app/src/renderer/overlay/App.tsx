@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { kiosk, useKioskState, useServerNow, formatCountdown, formatTime, bookingName } from '../shared/bridge';
+import { reservationSignOutEnds, minutesLeft } from '../shared/signout';
+import { durationLabel } from '../shared/PhonePad';
 import type { Booking, KioskState } from '../shared/types';
 import { TroubleshootFlow } from '../shared/TroubleshootFlow';
 import { ScheduleView } from '../shared/ScheduleView';
@@ -45,7 +47,7 @@ export function App() {
         </Modal>
       )}
       {mode === 'league' && <LeagueOverlay onClose={() => kiosk.openOverlay('none')} />}
-      {mode === 'signout' && <SignOutConfirm name={state.session?.firstName ?? null} />}
+      {mode === 'signout' && <SignOutConfirm state={state} now={now} tz={tz} />}
       {mode === 'idle' && deadline && <IdleWarning deadline={deadline} minutes={state.settings.idleCloseMinutes} />}
       {mode === 'restart' && deadline && <RestartNotice deadline={deadline} />}
       {mode === 'players' && (state.players.alert || state.players.done) && (
@@ -90,23 +92,42 @@ function IdleWarning({ deadline, minutes }: { deadline: string; minutes: number 
   );
 }
 
-// ---------- Sign out: one confirmation, because it closes GSPro mid-round ----------
+// ---------- Sign out: one confirmation, because it cancels the time they have left and closes GSPro mid-round ----------
 
-function SignOutConfirm({ name }: { name: string | null }) {
+/**
+ * Up after Sign Out is pressed, in the game strip or on the home screen.
+ * Nothing happens until they answer. When they are on a reservation that is
+ * still running it says until when, and that signing out cancels the rest of
+ * it. "Yes" does what the inactivity close does: everyone is signed out, GSPro
+ * and the launch monitor close and the home screen comes back.
+ */
+function SignOutConfirm({ state, now, tz }: { state: KioskState; now: number; tz?: string }) {
   const [busy, setBusy] = useState(false);
+  const name = state.session?.firstName ?? null;
+  const playing = state.launcher.running;
+  const ends = reservationSignOutEnds(state.session, state.status?.currentBooking, now);
+  const minsLeft = ends ? minutesLeft(ends, now) : 0;
+  const closes = playing ? 'GSPro and the launch monitor close and the bay goes back to the home screen. A round in progress is not saved.' : '';
   return (
-    <div className="modal" style={{ textAlign: 'center' }}>
+    <div className="modal modal-signout" style={{ textAlign: 'center' }}>
       <div className="modal-head" style={{ textAlign: 'center' }}>
-        <div className="eyebrow">Sign out</div>
-        <h1>Finished playing?</h1>
-        <p>
-          Signing out {name ? `signs ${name} out of this bay, ` : ''}closes GSPro and the launch monitor and returns the bay to the home screen for the next member. A round in
-          progress is not saved.
-        </p>
+        <div className="eyebrow">Sign out{state.settings.bayNumber ? ` · Bay ${state.settings.bayNumber}` : ''}</div>
+        <h1>{ends ? 'Signing out cancels your reservation' : 'Sign out?'}</h1>
+        {ends ? (
+          <p>
+            Your reservation runs until <b>{formatTime(ends.end, tz)}</b>. If you sign out now, the <b>{durationLabel(minsLeft)}</b> you have left {minsLeft === 1 ? 'is' : 'are'} cancelled and the
+            bay is opened for the next member. {closes}
+          </p>
+        ) : (
+          <p>
+            {name ? `This signs ${name} out of this bay. ` : ''}
+            {closes || 'The bay is then free for the next member.'}
+          </p>
+        )}
       </div>
-      <div className="modal-foot" style={{ justifyContent: 'center', borderTop: 'none', paddingTop: 28 }}>
+      <div className="modal-foot signout-foot">
         <button className="btn btn-lg" disabled={busy} onClick={() => kiosk.openOverlay('none')}>
-          Keep playing
+          {playing ? 'No, keep playing' : 'No, stay signed in'}
         </button>
         <button
           className="btn btn-primary btn-lg"
@@ -116,7 +137,7 @@ function SignOutConfirm({ name }: { name: string | null }) {
             void kiosk.signOut();
           }}
         >
-          {busy ? <span className="spinner" /> : null} Sign out
+          {busy ? <span className="spinner" /> : null} {ends ? 'Yes, sign me out and cancel my remaining time' : 'Yes, sign me out'}
         </button>
       </div>
     </div>

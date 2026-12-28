@@ -115,7 +115,7 @@ export function Home({ state, update, onSetupHelp, onSettings }: { state: KioskS
               <span>
                 Signed in as <b>{session.firstName}{session.lastInitial ? ` ${session.lastInitial}.` : ''}</b>. Press Play to start.
               </span>
-              <button className="btn" style={{ minHeight: 40, padding: '6px 16px', fontSize: 16 }} onClick={() => kiosk.signOut()}>
+              <button className="btn" style={{ minHeight: 40, padding: '6px 16px', fontSize: 16 }} onClick={() => kiosk.openOverlay('signout')}>
                 Sign out
               </button>
             </div>

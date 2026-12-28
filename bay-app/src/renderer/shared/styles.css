@@ -1187,6 +1187,20 @@ a {
   justify-content: flex-end;
   border-top: 1px solid var(--border);
 }
+/* Sign-out confirmation: wide enough for its two answers side by side; on a narrow screen the long one wraps rather than running off the modal. */
+.modal-signout {
+  width: min(1000px, calc(100vw - 48px));
+}
+.signout-foot {
+  justify-content: center;
+  flex-wrap: wrap;
+  border-top: none;
+  padding-top: 28px;
+}
+.signout-foot .btn {
+  white-space: normal;
+  line-height: 1.2;
+}
 /* Too-many-players modal */
 .players-summary {
   display: grid;
