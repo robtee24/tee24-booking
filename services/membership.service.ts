@@ -22,6 +22,7 @@ import { settleAfterSubscriptionEnded } from "@/services/member-standing.service
 import { getSquareCreds, squareCancelSubscription } from "@/lib/square";
 import type { MembershipSubscription, MembershipPlan } from "@prisma/client";
 import { earlyCancelFeeDue, guestCentsFor, isRecurringMembership, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
+import { billsOnUnfreeze, unfreezeBillingDay } from "@/lib/unfreeze-billing";
 
 export type CreatePlanInput = {
   organizationId?: string | null;
@@ -493,23 +494,65 @@ export async function freezeSubscription(input: FreezeInput, actorId?: string) {
   return updated;
 }
 
+/** What unfreezing a membership billed. */
+export type UnfreezeBilling = {
+  /** The day the new billing period starts, and the membership's renewal day from here on. */
+  billingDate: Date;
+  invoice: { id: string; number: number; totalCents: number } | null;
+  /**
+   * paid: the card was charged (or nothing was owed).
+   * failed: the card was declined. The invoice is past due and will be retried like any failed renewal.
+   * open: there is no card to charge. The invoice is open.
+   * none: nothing was billed. `note` says why.
+   */
+  outcome: "paid" | "failed" | "open" | "none";
+  chargedCents: number;
+  /** Why the card was not charged, or why nothing was billed. */
+  note: string | null;
+};
+
+/**
+ * Take a membership off its freeze now (or call off a freeze that has not started).
+ *
+ * A frozen membership that renews is billed today for a full period at its usual
+ * rate, on the card on file, and today becomes its renewal date (see
+ * lib/unfreeze-billing.ts). What was billed is returned as `billing`. It is the
+ * invoice a renewal would be, so a declined card is handled like a declined
+ * renewal: door access stays off, the member is told, and the card is retried.
+ *
+ * A freeze that was only scheduled never stopped the billing, so calling it off
+ * bills nothing and leaves the renewal date alone: `billing` is null.
+ */
 export async function unfreezeSubscription(subscriptionId: string, actorId?: string) {
   const prisma = getPrisma();
   const sub = await prisma.membershipSubscription.findUnique({
     where: { id: subscriptionId },
-    include: { member: true },
+    include: { member: true, plan: { select: { productType: true } }, location: { select: { timezone: true } } },
   });
   if (!sub) throw new Error("Subscription not found");
+  if (sub.status !== "FROZEN" && sub.status !== "FREEZE_SCHEDULED") throw new Error("This membership is not frozen");
 
-  const updated = await prisma.membershipSubscription.update({
-    where: { id: subscriptionId },
+  const now = new Date();
+  const billingDate = sub.status === "FROZEN" && billsOnUnfreeze(sub) ? unfreezeBillingDay(now, sub.location.timezone) : null;
+
+  // Only the request that finds it frozen takes it off the freeze, so two clicks can never bill it twice.
+  const claimed = await prisma.membershipSubscription.updateMany({
+    where: { id: subscriptionId, status: sub.status },
     data: {
       status: "ACTIVE",
       freezeStartDate: null,
       freezeResumeDate: null,
       freezeReason: null,
+      // A membership that is running again renews again, from today.
+      ...(billingDate ? { nextInvoiceDate: billingDate, autoRenew: true } : {}),
     },
   });
+  if (claimed.count === 0) throw new Error("This membership is not frozen");
+
+  // Before the door is looked at: a declined card must not open it.
+  const billing = billingDate ? await billUnfrozenMembership(subscriptionId, billingDate, now, actorId) : null;
+
+  const updated = await prisma.membershipSubscription.findUniqueOrThrow({ where: { id: subscriptionId } });
 
   void audit({
     organizationId: sub.member.organizationId,
@@ -517,14 +560,51 @@ export async function unfreezeSubscription(subscriptionId: string, actorId?: str
     action: "membership.unfreeze",
     entityType: "MembershipSubscription",
     entityId: subscriptionId,
-    before: { status: sub.status },
-    after: { status: "ACTIVE" },
+    before: { status: sub.status, nextInvoiceDate: sub.nextInvoiceDate, paidThroughDate: sub.paidThroughDate, autoRenew: sub.autoRenew },
+    after: { status: updated.status, nextInvoiceDate: updated.nextInvoiceDate, paidThroughDate: updated.paidThroughDate, autoRenew: updated.autoRenew },
+    metadata: billing
+      ? { billedOnUnfreeze: { billingDate: billing.billingDate.toISOString().slice(0, 10), outcome: billing.outcome, invoiceId: billing.invoice?.id ?? null, chargedCents: billing.chargedCents, note: billing.note } }
+      : undefined,
   });
 
   const desired = await computeDesiredAccessState(sub.memberId);
   void applyAccessState(sub.memberId, desired);
 
-  return updated;
+  return Object.assign(updated, { billing });
+}
+
+/**
+ * Bill the period that starts on `billingDate` for a membership that has just come
+ * off a freeze, through the renewal run (`generateDueInvoices`), so it is the same
+ * invoice and the same charge a renewal would be. Paying it moves "paid through"
+ * and the next invoice one period on from `billingDate`.
+ *
+ * Never throws: the membership is already running again. If the run could not be
+ * made at all, the membership is due today and the next daily run bills it.
+ */
+async function billUnfrozenMembership(subscriptionId: string, billingDate: Date, now: Date, actorId?: string): Promise<UnfreezeBilling> {
+  const prisma = getPrisma();
+  const nothing = (note: string): UnfreezeBilling => ({ billingDate, invoice: null, outcome: "none", chargedCents: 0, note });
+  try {
+    const { generateDueInvoices } = await import("./recurring-billing.service");
+    const run = await generateDueInvoices(now, { subscriptionId, actorId });
+    const invoiceId = run.created[0] ?? null;
+    if (!invoiceId) {
+      const skipped = run.skipped.find((s) => s.subscriptionId === subscriptionId)?.reason;
+      // A membership that costs nothing has nothing to charge: its dates moved on all the same.
+      return nothing(skipped === "zero price" ? "This membership has no charge." : skipped ? `Not billed: ${skipped}.` : "Nothing was due.");
+    }
+    const inv = await prisma.invoice.findUnique({ where: { id: invoiceId }, select: { id: true, number: true, totalCents: true, lastFailureReason: true } });
+    const invoice = inv ? { id: inv.id, number: inv.number, totalCents: inv.totalCents } : null;
+    if (run.charged.includes(invoiceId)) return { billingDate, invoice, outcome: "paid", chargedCents: inv?.totalCents ?? 0, note: null };
+    const failure = run.failed.find((f) => f.invoiceId === invoiceId);
+    // The invoice carries the reason in plain words ("GENERIC_DECLINE — …"); fall back to the error itself.
+    if (failure) return { billingDate, invoice, outcome: "failed", chargedCents: 0, note: inv?.lastFailureReason || failure.reason };
+    return { billingDate, invoice, outcome: "open", chargedCents: 0, note: "There is no card on file that can be charged." };
+  } catch (e) {
+    console.error("[membership.unfreeze] could not bill", subscriptionId, e);
+    return nothing(`Billing could not be run (${e instanceof Error ? e.message : String(e)}). It is due today, so the next daily billing run will bill it.`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -768,11 +848,22 @@ export async function applyScheduledFreezeTransitions(now = new Date()) {
 
   const resumeNow = await prisma.membershipSubscription.findMany({
     where: { status: "FROZEN", freezeResumeDate: { lte: now } },
+    include: { plan: { select: { productType: true } }, location: { select: { timezone: true } } },
   });
   for (const s of resumeNow) {
+    // The same rule as unfreezing by hand (lib/unfreeze-billing.ts): a full period is billed today and
+    // today becomes the renewal date. This runs just after midnight, so the card is not charged here:
+    // the membership is made due today and this morning's billing run charges it.
+    const billingDate = billsOnUnfreeze(s) ? unfreezeBillingDay(now, s.location.timezone) : null;
     await prisma.membershipSubscription.update({
       where: { id: s.id },
-      data: { status: "ACTIVE", freezeStartDate: null, freezeResumeDate: null, autoRenew: true, ...(s.nextInvoiceDate && s.nextInvoiceDate < now ? { nextInvoiceDate: now } : {}) },
+      data: {
+        status: "ACTIVE",
+        freezeStartDate: null,
+        freezeResumeDate: null,
+        autoRenew: true,
+        ...(billingDate ? { nextInvoiceDate: billingDate } : s.nextInvoiceDate && s.nextInvoiceDate < now ? { nextInvoiceDate: now } : {}),
+      },
     });
     await prisma.member.update({ where: { id: s.memberId, status: "FROZEN" }, data: { status: "ACTIVE" } }).catch(() => undefined);
     const desired = await computeDesiredAccessState(s.memberId);

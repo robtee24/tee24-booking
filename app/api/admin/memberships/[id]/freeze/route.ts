@@ -77,24 +77,35 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
   }
 }
 
-/** DELETE /api/admin/memberships/[id]/freeze — unfreeze now. Permission membership.freeze */
+/**
+ * DELETE /api/admin/memberships/[id]/freeze — unfreeze now. Permission membership.freeze
+ *
+ * A frozen membership is billed today for a full period at its usual rate, on the
+ * card on file, and today becomes its renewal date. `billing` in the response says
+ * what was charged (services/membership.service.ts → unfreezeSubscription). It is
+ * null when a freeze that had not started yet was called off: nothing is billed.
+ */
 export async function DELETE(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
   const g = await requireSubscriptionApi(id);
   if (!g.ok) return g.response;
   try {
     assertCan(g.actor, "membership.freeze", { locationId: g.sub.locationId });
-    const result = await unfreezeSubscription(id, g.admin.id);
+    const { billing, ...subscription } = await unfreezeSubscription(id, g.admin.id);
     await getPrisma().member.updateMany({ where: { id: g.sub.memberId, status: "FROZEN" }, data: { status: "ACTIVE" } }).catch(() => undefined);
-    void emitMemberEvent("membership.resumed", {
-      memberId: g.sub.memberId,
-      locationId: g.sub.locationId,
-      organizationId: g.sub.organizationId,
-      actorAdminId: g.admin.id,
-      refs: { subscriptionId: id },
-      vars: { planName: g.sub.planName },
-    });
-    return NextResponse.json({ ok: true, subscription: result });
+    // "Welcome back, door access is restored" is not sent when the card was declined:
+    // the door stays off, and the "payment failed" message says so.
+    if (billing?.outcome !== "failed") {
+      void emitMemberEvent("membership.resumed", {
+        memberId: g.sub.memberId,
+        locationId: g.sub.locationId,
+        organizationId: g.sub.organizationId,
+        actorAdminId: g.admin.id,
+        refs: { subscriptionId: id, invoiceId: billing?.invoice?.id },
+        vars: { planName: g.sub.planName },
+      });
+    }
+    return NextResponse.json({ ok: true, subscription, billing });
   } catch (e) {
     return apiError(e);
   }

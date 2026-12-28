@@ -6,6 +6,7 @@ import { BadgeCheck, CalendarPlus, ExternalLink, FileCheck, Pause, Pencil, Play,
 import { Badge, Button, Card, CardHeader, EmptyState, Input, Modal, Money, Select, StatusBadge, Textarea, useToast } from "@/components/ui";
 import { Checkbox, ErrorBanner, LoadingRows, api, errMsg, fmtDate, fmtDateTime, todayInput } from "./shared";
 import { earlyCancelFeeDue, guestCentsFor, maxGuestsFor, membershipDisplayName } from "@/lib/membership-pricing";
+import { billsOnUnfreeze } from "@/lib/unfreeze-billing";
 
 type Plan = {
   id: string; name: string; priceCents: number; signupFeeCents: number; billingCadence: string; productType: string; category: string | null; durationDays: number | null;
@@ -31,6 +32,8 @@ type Sub = {
   cancelScheduledFor: string | null; cancellationReason: string | null; cancellationNotes: string | null; cancelledAt: string | null;
   freezeStartDate: string | null; freezeResumeDate: string | null; freezeReason: string | null; freezeFeeCents: number | null; autoRenew: boolean;
   guestCount: number; guestCents: number; promoDiscountId: string | null; commitmentMonths: number | null; commitmentEndsAt: string | null; earlyCancelFeeCents: number | null;
+  /** A family member's membership: billed on the account holder's invoice. */
+  familyOfSubscriptionId: string | null; billedToMemberId: string | null;
   promo?: { id: string; code: string; name: string; label: string } | null;
   /** Ongoing discounts renewals are billed with, and the price after them. */
   standing?: { discounts: { id: string; code: string; name: string; label: string }[]; netPriceCents: number } | null;
@@ -58,7 +61,7 @@ const dayLabel = (day: string) => new Date(`${day}T12:00:00Z`).toLocaleDateStrin
 const lastDayOf = (v: Visits) => new Date(new Date(v.periodEnd).getTime() - 1).toLocaleDateString("en-US", { timeZone: v.timezone, month: "short", day: "numeric", year: "numeric" });
 const CANCEL_REASONS = ["Moving", "Too expensive", "Not using enough", "Injury / health", "Schedule change", "Dissatisfied", "Switching gyms", "Other"];
 
-type ModalKind = null | { kind: "add" } | { kind: "cancel" | "freeze" | "extend" | "change" | "edit" | "visits"; sub: Sub };
+type ModalKind = null | { kind: "add" } | { kind: "cancel" | "freeze" | "unfreeze" | "extend" | "change" | "edit" | "visits"; sub: Sub };
 
 export function MembershipsTab({ memberId }: { slug: string; memberId: string }) {
   const { toast } = useToast();
@@ -167,7 +170,18 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
                   <Button size="sm" variant="danger" iconLeft={<XCircle className="h-3.5 w-3.5" />} onClick={() => setModal({ kind: "cancel", sub: s })}>Cancel</Button>
                 )}
                 {s.status === "FROZEN" || s.status === "FREEZE_SCHEDULED" ? (
-                  <Button size="sm" variant="secondary" iconLeft={<Play className="h-3.5 w-3.5" />} loading={busy === "unfreeze"} onClick={() => void run("unfreeze", () => api(`/api/admin/memberships/${s.id}/freeze`, { method: "DELETE" }), "Membership resumed")}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    iconLeft={<Play className="h-3.5 w-3.5" />}
+                    loading={busy === "unfreeze"}
+                    onClick={() => {
+                      // Unfreezing a frozen membership charges the card, so it is confirmed first.
+                      // Calling off a freeze that has not started bills nothing.
+                      if (s.status === "FROZEN" && billsOnUnfreeze(s)) setModal({ kind: "unfreeze", sub: s });
+                      else void run("unfreeze", () => api(`/api/admin/memberships/${s.id}/freeze`, { method: "DELETE" }), unfrozenToast);
+                    }}
+                  >
                     Unfreeze
                   </Button>
                 ) : (
@@ -269,6 +283,7 @@ export function MembershipsTab({ memberId }: { slug: string; memberId: string })
         />
       )}
       {modal?.kind === "freeze" && <FreezeModal sub={modal.sub} busy={busy === "freeze"} onClose={() => setModal(null)} onSubmit={(body) => run("freeze", () => api(`/api/admin/memberships/${modal.sub.id}/freeze`, { method: "POST", json: body }), "Freeze scheduled")} />}
+      {modal?.kind === "unfreeze" && <UnfreezeModal sub={modal.sub} card={data.card ?? null} busy={busy === "unfreeze"} onClose={() => setModal(null)} onSubmit={() => run("unfreeze", () => api(`/api/admin/memberships/${modal.sub.id}/freeze`, { method: "DELETE" }), unfrozenToast)} />}
       {modal?.kind === "extend" && <ExtendModal sub={modal.sub} busy={busy === "extend"} onClose={() => setModal(null)} onSubmit={(body) => run("extend", () => api(`/api/admin/memberships/${modal.sub.id}/extend`, { method: "POST", json: body }), "Membership extended")} />}
       {modal?.kind === "visits" && modal.sub.visits && (
         <AddVisitsModal
@@ -546,6 +561,51 @@ function FreezeModal({ sub, busy, onClose, onSubmit }: { sub: Sub; busy: boolean
         </div>
         <Input label="Freeze fee ($)" type="number" min={0} step="0.01" value={fee} onChange={(e) => setFee(e.target.value)} hint="Optional one-off invoice" />
         <Input label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Travel, injury…" />
+      </div>
+    </Modal>
+  );
+}
+
+/* ---------------- Unfreeze ---------------- */
+type UnfreezeBilling = {
+  billingDate: string;
+  invoice: { id: string; number: number; totalCents: number } | null;
+  outcome: "paid" | "failed" | "open" | "none";
+  chargedCents: number;
+  note: string | null;
+};
+/** "month" for MONTHLY, as in "a full month". */
+const PERIOD_WORDS: Record<string, string> = { WEEKLY: "week", QUARTERLY: "quarter", YEARLY: "year", ANNUAL: "year", ANNUALLY: "year" };
+const periodWord = (cadence: string) => PERIOD_WORDS[cadence.toUpperCase()] ?? "month";
+
+/** What to tell the team member once a membership is off its freeze: what was charged, or why nothing was. */
+function unfrozenToast(r: unknown): { title: string; description?: string; tone?: "success" | "error" | "info" } {
+  const res = r as { billing?: UnfreezeBilling | null; subscription?: { nextInvoiceDate?: string | null } };
+  const b = res.billing;
+  if (!b) return { title: "Membership resumed" };
+  const inv = b.invoice;
+  const renews = res.subscription?.nextInvoiceDate ? ` Renews ${fmtDate(res.subscription.nextInvoiceDate)}.` : "";
+  if (b.outcome === "paid" && inv) return { title: "Membership resumed", description: `${b.chargedCents > 0 ? `${usd(b.chargedCents)} charged to the card on file` : "Nothing to pay today"} (invoice #${inv.number}).${renews}` };
+  if (b.outcome === "failed" && inv) return { tone: "error", title: "Resumed — payment failed", description: `${b.note ?? "The card was declined"}. Invoice #${inv.number} for ${usd(inv.totalCents)} is past due: door access stays off until it is paid, and the card will be retried.` };
+  if (b.outcome === "open" && inv) return { tone: "error", title: "Resumed — not charged", description: `${b.note ?? "There is no card on file."} Invoice #${inv.number} for ${usd(inv.totalCents)} is open on the Payments tab.` };
+  return { tone: "info", title: "Membership resumed", description: b.note ?? undefined };
+}
+
+function UnfreezeModal({ sub, card, busy, onClose, onSubmit }: { sub: Sub; card: CardOnFile | null; busy: boolean; onClose: () => void; onSubmit: () => void }) {
+  const period = periodWord(sub.billingCadence);
+  const rateCents = sub.standing?.netPriceCents ?? sub.priceCents;
+  const rate = rateCents > 0 ? `${usd(rateCents)} plus tax${sub.standing && sub.standing.netPriceCents !== sub.priceCents ? ", after their ongoing discounts" : ""}` : null;
+  return (
+    <Modal open onClose={onClose} title={`Unfreeze ${subName(sub)}`} description="The membership starts again today." footer={<Footer onClose={onClose} busy={busy} label={rate && card ? "Unfreeze and charge" : "Unfreeze"} onSubmit={onSubmit} />}>
+      <div className="space-y-2 text-apple-sm text-apple-text-secondary">
+        {!rate ? (
+          <p>This membership has no charge, so nothing is billed.</p>
+        ) : card ? (
+          <p>Their card on file ({cardName(card)}) is charged today for a full {period} at their usual rate: <span className="font-medium text-apple-text">{rate}</span>.</p>
+        ) : (
+          <p>There is no card on file that can be charged, so an invoice for a full {period} at their usual rate (<span className="font-medium text-apple-text">{rate}</span>) is left open for them to pay. Door access goes off if it is not paid.</p>
+        )}
+        <p>Today becomes their renewal date: the next payment is a {period} from today.</p>
       </div>
     </Modal>
   );
