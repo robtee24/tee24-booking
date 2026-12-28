@@ -87,6 +87,47 @@ export function ScoresPanel({ detail, busy, run }: { detail: Detail; busy: strin
 
   return (
     <div className="space-y-4">
+      {detail.pendingCards.length ? (
+        <Card className="border border-apple-orange/40">
+          <div className="text-apple-base font-semibold">
+            {detail.pendingCards.length} scorecard{detail.pendingCards.length === 1 ? "" : "s"} waiting to be entered
+          </div>
+          <p className="mt-1 text-apple-sm text-apple-text-secondary">
+            The bay could not read these scores, so it saved the screenshot instead of turning the card away. Enter each score from its screenshot. Nothing has been charged; the buy-in is charged when you save. A week with a scorecard waiting here does not close.
+          </p>
+          <div className="mt-3 divide-y divide-apple-divider">
+            {detail.pendingCards.map((c) => (
+              <div key={c.id} className="flex flex-wrap items-center gap-x-4 gap-y-2 py-2.5 text-apple-sm">
+                <div className="min-w-[220px] flex-1">
+                  <div className="font-medium">
+                    {c.name}
+                    {c.cardName && c.cardName.toLowerCase() !== c.name.toLowerCase() ? <span className="font-normal text-apple-text-secondary"> · on the card as “{c.cardName}”</span> : null}
+                  </div>
+                  <div className="text-apple-xs text-apple-text-tertiary">
+                    Week {c.weekNumber}{c.courseName ? ` · ${c.courseName}` : ""} · submitted {fmt(c.submittedAt, detail.league.location.timezone)}
+                    {c.reason ? ` · ${c.reason}` : ""}
+                  </div>
+                </div>
+                <Badge size="sm" tone={c.isMinor || c.play === "FREE" ? "info" : "success"}>{c.isMinor ? "Under 18" : c.play === "FREE" ? "Chose free" : "Chose money"}</Badge>
+                <div className="flex items-center gap-2">
+                  {c.imageId ? <Button size="sm" variant="ghost" onClick={() => setImageId(c.imageId)}>Screenshot</Button> : null}
+                  <Button size="sm" disabled={c.weekFinal} onClick={() => setModal({ mode: "enter", weekId: c.weekId, playerId: c.playerId, play: c.play, imageId: c.imageId })}>Enter score</Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    loading={busy === `dismiss-${c.id}`}
+                    onClick={() => {
+                      if (confirm(`Dismiss ${c.name}'s week ${c.weekNumber} scorecard without a score?\n\nNothing was charged. They will have no score for the week unless they submit again or you enter one.`)) void run(`dismiss-${c.id}`, { action: "dismiss-pending", cardId: c.id }, "Scorecard dismissed");
+                    }}
+                  >
+                    Dismiss
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      ) : null}
       <div className="flex flex-wrap items-end gap-2">
         <div className="w-56">
           <Select label="Week" value={weekFilter} onChange={(e) => setWeekFilter(e.target.value)}>

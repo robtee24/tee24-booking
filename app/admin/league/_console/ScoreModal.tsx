@@ -7,8 +7,12 @@ import type { Run } from "./shared";
 export type ScoreModalState =
   /** Correct the holes of a score that is already in. */
   | { mode: "edit"; scoreId: string; playerName: string; weekNumber: number; holes: number[]; par?: number[] | null; final: boolean }
-  /** Enter a score for a player who has none that week. */
-  | { mode: "enter"; weekId: string | null; playerId: string | null };
+  /**
+   * Enter a score for a player who has none that week. `imageId`: the
+   * screenshot of a kiosk scorecard the bay could not read, shown to type the
+   * score from; `play` is what the player chose at the kiosk.
+   */
+  | { mode: "enter"; weekId: string | null; playerId: string | null; play?: "MONEY" | "FREE"; imageId?: string | null };
 
 type WeekOpt = { id: string; weekNumber: number; courseName: string | null; status: string };
 type PlayerOpt = { id: string; name: string; isMinor: boolean; active: boolean };
@@ -30,7 +34,8 @@ function ScoreModalOpen({ state, onClose, league, weeks, players, taken, run, bu
   const [holes, setHoles] = useState<string[]>(() => (state.mode === "edit" ? state.holes.map(String) : Array(18).fill("")));
   const [weekId, setWeekId] = useState(() => (state.mode === "enter" ? (openWeeks.find((w) => w.id === state.weekId) ?? openWeeks.find((w) => w.status === "OPEN") ?? openWeeks[0])?.id ?? "" : ""));
   const [playerId, setPlayerId] = useState(() => (state.mode === "enter" ? state.playerId ?? "" : ""));
-  const [play, setPlay] = useState<"MONEY" | "FREE">("MONEY");
+  const [play, setPlay] = useState<"MONEY" | "FREE">(state.mode === "enter" && state.play === "FREE" ? "FREE" : "MONEY");
+  const fromCard = state.mode === "enter" && state.imageId ? state.imageId : null;
   const boxes = useRef<(HTMLInputElement | null)[]>([]);
 
   const enter = state.mode === "enter";
@@ -92,8 +97,9 @@ function ScoreModalOpen({ state, onClose, league, weeks, players, taken, run, bu
     <Modal
       open
       onClose={onClose}
-      title={state.mode === "edit" ? `Correct score · ${state.playerName} · week ${state.weekNumber}` : "Enter a score"}
-      description={state.mode === "edit" ? (state.final ? "This week is closed. Saving recomputes its ranks, points, team matches and winnings." : undefined) : "For a round staff are entering by hand. The player needs no kiosk submission."}
+      wide={!!fromCard}
+      title={state.mode === "edit" ? `Correct score · ${state.playerName} · week ${state.weekNumber}` : fromCard ? "Enter the score from the screenshot" : "Enter a score"}
+      description={state.mode === "edit" ? (state.final ? "This week is closed. Saving recomputes its ranks, points, team matches and winnings." : undefined) : fromCard ? "The bay could not read this score. Type it in from the player's row in the screenshot; the screenshot stays attached to the score." : "For a round staff are entering by hand. The player needs no kiosk submission."}
       footer={
         <div className="flex items-center justify-between gap-2">
           <div className="text-apple-sm text-apple-text-secondary">Total <b className="text-apple-text">{out + inn}</b></div>
@@ -105,6 +111,13 @@ function ScoreModalOpen({ state, onClose, league, weeks, players, taken, run, bu
       }
     >
       <div className="space-y-3">
+        {fromCard ? (
+          <a href={`/api/admin/league/image?id=${fromCard}`} target="_blank" rel="noreferrer" title="Open the screenshot full size in a new tab">
+            {/* eslint-disable-next-line @next/next/no-img-element -- served from the admin API, not a static asset */}
+            <img src={`/api/admin/league/image?id=${fromCard}`} alt="The scorecard as the bay showed it" className="w-full rounded-apple-sm border border-apple-border" />
+            <span className="mt-1 block text-apple-xs text-apple-blue">Open the screenshot full size</span>
+          </a>
+        ) : null}
         {enter ? (
           <div className="grid gap-3 sm:grid-cols-2">
             <Select label="Week" value={weekId} onChange={(e) => setWeekId(e.target.value)}>

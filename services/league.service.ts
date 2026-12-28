@@ -539,13 +539,11 @@ async function saveScore(core: SubmitCore) {
 
   const front9 = sum(core.holes.slice(0, 9));
   const back9 = sum(core.holes.slice(9));
+  // A screenshot the kiosk kept for staff for this player and week (the score could not be read off it).
+  const waiting = await prisma.leaguePendingCard.findFirst({ where: { weekId: core.week.id, playerId: core.player.id, status: "OPEN" }, orderBy: { createdAt: "desc" }, select: { id: true, imageId: true } });
   let imageId: string | null = existing?.imageId ?? null;
-  if (core.image) {
-    const b = core.image.buffer;
-    const data = new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer);
-    const img = await prisma.leagueScorecardImage.create({ data: { mimeType: core.image.mimeType, sizeBytes: b.length, data } });
-    imageId = img.id;
-  }
+  if (core.image) imageId = await storeScorecardImage(core.image);
+  else if (!imageId && waiting?.imageId) imageId = waiting.imageId; // the score staff typed in keeps the picture it was typed from
   const data = {
     holes: core.holes as Prisma.InputJsonValue,
     front9,
@@ -566,8 +564,19 @@ async function saveScore(core: SubmitCore) {
   const score = existing
     ? await prisma.leagueScore.update({ where: { id: existing.id }, data })
     : await prisma.leagueScore.create({ data: { leagueId: core.league.id, weekId: core.week.id, playerId: core.player.id, ...data } });
-  void audit({ organizationId: core.league.organizationId, actorId: core.actorId, action: "league.score-submit", entityType: "LeagueScore", entityId: score.id, after: score, metadata: { source: core.source, entry: entry.status } });
+  if (waiting) {
+    await prisma.leaguePendingCard.updateMany({ where: { weekId: core.week.id, playerId: core.player.id, status: "OPEN" }, data: { status: "ENTERED", scoreId: score.id, resolvedAt: new Date(), resolvedById: core.actorId ?? null } });
+  }
+  void audit({ organizationId: core.league.organizationId, actorId: core.actorId, action: "league.score-submit", entityType: "LeagueScore", entityId: score.id, after: score, metadata: { source: core.source, entry: entry.status, fromPendingCard: waiting?.id ?? null } });
   return { score, entry };
+}
+
+/** Save a scorecard picture; returns its id. */
+async function storeScorecardImage(image: { mimeType: string; buffer: Buffer }): Promise<string> {
+  const b = image.buffer;
+  const data = new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer);
+  const img = await getPrisma().leagueScorecardImage.create({ data: { mimeType: image.mimeType, sizeBytes: b.length, data }, select: { id: true } });
+  return img.id;
 }
 
 function parseDataUrl(dataUrl: string): { mimeType: string; buffer: Buffer } {
@@ -655,10 +664,11 @@ export function leaguePreseasonDefaults() {
 /**
  * The mulligan rule in words. `mulligans: true` = allowed, for a misread only
  * (the simulator read the shot wrong); `false` = the round is played with
- * mulligans off and a card showing them on is rejected.
+ * mulligans off. A card showing them on is not turned away (owner's rule,
+ * 27 Dec 2026): it is saved with a note for staff.
  */
 export function mulliganRule(league: { mulligans: boolean }): { allowed: boolean; value: string; note: string; full: string } {
-  if (!league.mulligans) return { allowed: false, value: "OFF", note: "Card is rejected if mulligans show on", full: "Mulligans must be off. A scorecard showing mulligans on is rejected." };
+  if (!league.mulligans) return { allowed: false, value: "OFF", note: "A card showing mulligans on is flagged for staff", full: "Mulligans must be off. A scorecard showing mulligans on is still saved, and is flagged for staff to review." };
   return {
     allowed: true,
     value: "Misread only",
@@ -680,7 +690,7 @@ export function kioskTutorialSteps(league: { gimmeDistanceFt: number; mulligans:
       title: "Set up the round",
       body: league.mulligans
         ? `Before you tee off, set Gimmes to ${league.gimmeDistanceFt} ft and Greens to ${league.greenSpeed}, and ${playTee}. Mulligans are for a misread only (the simulator read your shot wrong). A mulligan on any other shot forfeits all of your winnings.`
-        : `Before you tee off, set Gimmes to ${league.gimmeDistanceFt} ft, Mulligans OFF and Greens to ${league.greenSpeed}. Open League Settings on this screen to double-check. A card showing mulligans on is rejected.`,
+        : `Before you tee off, set Gimmes to ${league.gimmeDistanceFt} ft, Mulligans OFF and Greens to ${league.greenSpeed}. Open League Settings on this screen to double-check. A card showing other settings is still saved, and is flagged for staff to review.`,
     },
     { title: "Play all 18 on the week's course", body: `Every week has its own course and ${opts.groupTees ? "tees" : "tee"}, and you can play any week ahead of time — just finish before that week's Sunday deadline. Scores can't be turned in after a week closes. Everyone on the bay can play in the same round. Each player's name on the GSPro scorecard is what we match to your membership.` },
     { title: "Finish and open the scorecard", body: "After the 18th hole leave the GSPro scorecard on screen. Don't start a new round yet." },
@@ -688,7 +698,7 @@ export function kioskTutorialSteps(league: { gimmeDistanceFt: number; mulligans:
     opts.legacyKiosk
       ? { title: "Confirm", body: `Each player is charged ${fee} to the card on file (under 18 play free). All money collected is paid out to the winners — weekly prizes plus the season championship pot. To play for free instead (no charge, no winnings), ask staff to enter your score.` }
       : { title: "Play for money or for free", body: `Each player picks one: play for money (${fee} buy-in, charged to the card on file) or play for free (no charge, but no winnings that week). All money collected is paid out to the winners — weekly prizes plus the season championship pot — and winners are decided among the players who bought in.${opts.bayNote ? ` ${opts.bayNote}` : ""}` },
-    { title: "We read the card", body: "The kiosk takes a screenshot of GSPro, reads every score and settings line, and saves one score per player. You'll see each player's gross so you can confirm it read correctly." },
+    { title: "We read the card", body: "The kiosk takes a screenshot of GSPro, reads every score and settings line, and saves one score per player. You'll see each player's gross so you can confirm it read correctly. If the kiosk can't read a score, the screenshot is saved and staff enter the score from it; nothing is charged until they do." },
     { title: "Scores reveal Sunday 11:59 PM", body: "Until then everyone shows as Submitted. Teams for next week are drawn right after the reveal. No make-up rounds — the deadline is hard." },
   ];
 }
@@ -862,6 +872,35 @@ export type KioskCheckResult = {
   warnings: string[];
 };
 
+/**
+ * What a bay is told when the card is up but a score on it could not be read.
+ * The card is not turned away: the screenshot goes to staff.
+ */
+const KEPT_FOR_STAFF_NOTE = "The kiosk couldn't read every score on this card. Submit anyway: the screenshot is saved and staff enter the score from it. Nothing is charged until they do.";
+const KEPT_FOR_STAFF_MESSAGE = "Scorecard saved. We couldn't read your score off the card, so staff will enter it from the screenshot. Nothing is charged until then.";
+
+/**
+ * Who is on the card, as far as it could be read.
+ *  - `up`: the card's table is on screen (a score was read, or the table was found).
+ *  - `names`: what the kiosk shows as the names on the card: the rows that were
+ *    read, then the rows that were not. A row whose name was not read either is
+ *    "?" (so is a card whose rows could not be counted at all); the kiosk
+ *    matches any typed name to it and does not warn that the name is missing.
+ *  - `forStaff`: some score on the card could not be read.
+ */
+function cardView(parsed: ReturnType<typeof parseScorecard>) {
+  const unread = (parsed.rows ?? []).filter((r) => !r.read);
+  const up = parsed.players.length > 0 || parsed.table;
+  const nothingRead = up && parsed.players.length === 0 && unread.length === 0;
+  return {
+    up,
+    names: [...parsed.players.map((p) => p.name), ...unread.map((r) => r.label || "?"), ...(nothingRead ? ["?"] : [])],
+    unreadRows: unread.length,
+    readRows: parsed.players.length,
+    forStaff: up && (unread.length > 0 || nothingRead),
+  };
+}
+
 /** Hard-failure reasons for the chosen week: closed, course not announced, or a different course on screen. */
 function courseProblems(week: { weekNumber: number; courseName: string | null; teeName: string | null; opensAt: Date; deadlineAt: Date; finalizedAt: Date | null }, lines: OcrLine[] | string[], usesWeekTees: boolean, now = new Date()) {
   const hard: string[] = [];
@@ -879,21 +918,28 @@ function courseProblems(week: { weekNumber: number; courseName: string | null; t
 }
 
 /**
- * A card the kiosk was told it cannot submit: write what the kiosk read to the
- * server log. Nothing else keeps it (a rejected card is not saved), and the
- * reader can only be corrected against what a real screen actually gave it.
+ * A card the kiosk was told it cannot submit, or one whose scores could not be
+ * read (`kept`: it goes to staff with its screenshot): write what the kiosk
+ * read to the server log. The reader can only be corrected against what a real
+ * screen actually gave it.
  */
-function logUnreadCard(step: "check" | "submit", weekNumber: number, reasons: string[], lines: unknown) {
+function logUnreadCard(step: "check" | "submit", weekNumber: number, reasons: string[], lines: unknown, kept = false) {
   const chunks = describeOcrLines(lines);
   const id = Math.random().toString(36).slice(2, 8);
-  console.warn(`[league] ${step} turned a card away (week ${weekNumber}, read ${id}, ${Array.isArray(lines) ? lines.length : 0} lines): ${reasons.join(" | ")}`);
+  console.warn(`[league] ${step} ${kept ? "could not read a card, kept for staff" : "turned a card away"} (week ${weekNumber}, read ${id}, ${Array.isArray(lines) ? lines.length : 0} lines): ${reasons.join(" | ")}`);
   chunks.forEach((c, i) => console.warn(`[league] read ${id} ${i + 1}/${chunks.length}: ${c}`));
 }
 
 /**
  * Pre-flight: read the current screen (OCR lines only, no image) and tell
- * the kiosk whether a scorecard is up, which names are on it and whether the
- * visible settings pass. Nothing is saved or charged.
+ * the kiosk whether a scorecard is up and which names are on it. Nothing is
+ * saved or charged.
+ *
+ * The only things that stop a card are the week (closed, or its course not
+ * announced) and a card for a different course. Gimmes and mulligans never do:
+ * a setting that differs from the league's comes back as a note (`soft`). A
+ * card whose scores could not be read is not stopped either; the kiosk is told
+ * the screenshot will go to staff.
  */
 export async function kioskCheck(locationId: string, leagueId: string, lines: OcrLine[], weekId?: string | null): Promise<KioskCheckResult> {
   const league = await loadLeague(leagueId);
@@ -904,19 +950,69 @@ export async function kioskCheck(locationId: string, leagueId: string, lines: Oc
   const parsed = parseScorecard(lines ?? []);
   const check = checkSettings(parsed.settings, { mulligans: league.mulligans, gimmeDistanceFt: league.gimmeDistanceFt, greenSpeed: null });
   const course = courseProblems(week, lines ?? [], weeks.some((w) => !!w.teeName?.trim()));
-  const isScorecard = parsed.isScorecard && parsed.players.length > 0;
-  const hard = [...course.hard, ...check.hard];
-  if (!isScorecard || hard.length) logUnreadCard("check", week.weekNumber, isScorecard ? hard : ["No player row could be read.", ...hard], lines);
+  const view = cardView(parsed);
+  const isScorecard = view.up;
+  const hard = course.hard;
+  if (!isScorecard || hard.length) logUnreadCard("check", week.weekNumber, isScorecard ? hard : ["No scorecard could be read on the screen.", ...hard], lines);
+  else if (view.forStaff) logUnreadCard("check", week.weekNumber, [unreadReason(view)], lines, true);
   return {
     isScorecard,
-    cardNames: parsed.players.map((p) => p.name),
+    cardNames: view.names,
     settings: { mulligans: parsed.settings.mulligans, gimmeFt: parsed.settings.gimmeFt, greens: parsed.settings.greens },
     course: { expected: isPlaceholderCourse(week.courseName) ? null : week.courseName, found: course.found },
     ok: isScorecard && hard.length === 0,
     hard,
-    soft: check.soft,
+    soft: [...(isScorecard && !hard.length && view.forStaff ? [KEPT_FOR_STAFF_NOTE] : []), ...check.soft],
     warnings: parsed.warnings,
   };
+}
+
+/** Why a card went to staff, for the log and for the staff who enter it. */
+function unreadReason(view: ReturnType<typeof cardView>): string {
+  if (view.unreadRows === 0) return view.readRows ? "This player's row was not among the rows that could be read." : "The card was on screen but no player's scores could be read.";
+  return `${view.unreadRows} player row${view.unreadRows === 1 ? "" : "s"} on the card could not be read.`;
+}
+
+/**
+ * Keep a player's submission for staff: the score could not be read off the
+ * card, so the screenshot is saved and staff enter the score from it. No score
+ * and no entry are written and nothing is charged. A second submission for the
+ * same player and week replaces the screenshot of the first.
+ */
+async function keepCardForStaff(input: { leagueId: string; weekId: string; playerId: string; name: string; phone: string; play: PlayChoice; image: { mimeType: string; buffer: Buffer }; reason: string; lines: unknown; settings: Record<string, unknown>; locationId: string }) {
+  const prisma = getPrisma();
+  const imageId = await storeScorecardImage(input.image);
+  const open = await prisma.leaguePendingCard.findFirst({ where: { weekId: input.weekId, playerId: input.playerId, status: "OPEN" }, select: { id: true, imageId: true } });
+  const lines = Array.isArray(input.lines) ? input.lines.slice(0, 400) : [];
+  const fields = {
+    name: input.name.slice(0, 80),
+    phone: input.phone.replace(/\D/g, "").slice(-10),
+    play: input.play,
+    imageId,
+    reason: input.reason.slice(0, 300),
+    ocrText: lines as Prisma.InputJsonValue,
+    ocrSettings: input.settings as Prisma.InputJsonValue,
+    locationId: input.locationId,
+  };
+  if (!open) return prisma.leaguePendingCard.create({ data: { leagueId: input.leagueId, weekId: input.weekId, playerId: input.playerId, ...fields } });
+  const card = await prisma.leaguePendingCard.update({ where: { id: open.id }, data: { ...fields, heldNoticeAt: null } });
+  if (open.imageId) await prisma.leagueScorecardImage.delete({ where: { id: open.imageId } }).catch(() => {});
+  return card;
+}
+
+/**
+ * Admin: close a card kept for staff without a score (it was a test, the wrong
+ * screen, a player who is not on the card). Nothing was charged for it. The
+ * screenshot is kept with the closed card.
+ */
+export async function dismissPendingCard(cardId: string, actorId: string) {
+  const prisma = getPrisma();
+  const before = await prisma.leaguePendingCard.findUnique({ where: { id: cardId }, include: { league: { select: { organizationId: true } } } });
+  if (!before) throw new LeagueError("Scorecard not found", 404, "PENDING_CARD_NOT_FOUND");
+  if (before.status !== "OPEN") throw new LeagueError("This scorecard has already been dealt with.", 409, "PENDING_CARD_CLOSED");
+  const after = await prisma.leaguePendingCard.update({ where: { id: cardId }, data: { status: "DISMISSED", resolvedAt: new Date(), resolvedById: actorId } });
+  void audit({ organizationId: before.league.organizationId, actorId, action: "league.pending-card-dismiss", entityType: "LeaguePendingCard", entityId: cardId, metadata: { weekId: before.weekId, playerId: before.playerId, name: before.name } });
+  return after;
 }
 
 export async function kioskJoin(leagueId: string, phoneDigits: string, displayName?: string | null) {
@@ -946,6 +1042,10 @@ export type KioskSubmitResult = {
   results: {
     phone: string;
     name: string;
+    /**
+     * ACCEPTED: a score was saved, or (code SAVED_FOR_STAFF, no `gross`) the
+     * screenshot was kept for staff to enter the score from.
+     */
     status: "ACCEPTED" | "FAILED";
     /** FAILED detail so the kiosk can show the right fix */
     code?: string;
@@ -961,11 +1061,17 @@ export type KioskSubmitResult = {
 };
 
 /**
- * Kiosk scorecard submission: parse the screenshot, verify settings, match
- * each entered name to a row on the card, settle the entry (charge the buy-in,
- * or nothing for a player who chose to play for free), then save.
+ * Kiosk scorecard submission: parse the screenshot, match each entered name to
+ * a row on the card, settle the entry (charge the buy-in, or nothing for a
+ * player who chose to play for free), then save the score with the screenshot.
  * A player whose buy-in can't be charged is rejected (nothing saved for them);
  * the other players on the card are unaffected.
+ *
+ * A card is turned away only when no scorecard is on screen, the week is
+ * closed, or the card is for a different course. Never for gimmes or
+ * mulligans: a setting that differs from the league's is a note saved with the
+ * score. And never because a score could not be read: that player's
+ * screenshot is kept for staff (keepCardForStaff), who enter the score.
  */
 export async function kioskSubmit(locationId: string, input: KioskSubmitInput): Promise<KioskSubmitResult> {
   const prisma = getPrisma();
@@ -981,12 +1087,12 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
   const parsed = parseScorecard(input.ocr?.lines ?? []);
   const warnings = [...parsed.warnings];
   const rejectReasons: string[] = [];
-  if (!parsed.isScorecard || parsed.players.length === 0) rejectReasons.push("We couldn't read a scorecard on the screen. Open the scorecard in GSPro (after the 18th hole) and try again.");
+  const view = cardView(parsed);
+  if (!view.up) rejectReasons.push("We couldn't read a scorecard on the screen. Open the scorecard in GSPro (after the 18th hole) and try again.");
   rejectReasons.push(...courseProblems(week, input.ocr?.lines ?? [], weeks.some((w) => !!w.teeName?.trim())).hard);
   const check = checkSettings(parsed.settings, { mulligans: league.mulligans, gimmeDistanceFt: league.gimmeDistanceFt, greenSpeed: null });
-  rejectReasons.push(...check.hard);
   warnings.push(...check.soft);
-  const cardNames = parsed.players.map((p) => p.name);
+  const cardNames = view.names;
 
   const image = parseDataUrl(input.imageBase64.startsWith("data:") ? input.imageBase64 : `data:${input.imageMime || "image/png"};base64,${input.imageBase64}`);
   const ocrSettings = { ...parsed.settings, check } as unknown as Record<string, unknown>;
@@ -999,6 +1105,7 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
   }
 
   const usedRows = new Set<ParsedPlayerRow>();
+  const kept: string[] = [];
   const seenPhones = new Set<string>();
   for (const e of input.entries) {
     const digits = (e.phone ?? "").replace(/\D/g, "").slice(-10);
@@ -1020,19 +1127,26 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
         bestNameMatch(typed, candidates, (p) => [p.name]) ??
         bestNameMatch(`${lookup.member.firstName} ${lookup.member.lastName}`, candidates, (p) => [p.name]) ??
         bestNameMatch(lookup.member.firstName, candidates, (p) => [p.name], 0.9);
-      if (!match) {
+      // No row for this player. When some row of the card could not be read
+      // (or the rows could not be counted and every row that was read belongs
+      // to someone else), that row may well be theirs: the screenshot goes to
+      // staff. Only when every row was read is the name simply not on the card.
+      const forStaff = !match && (view.forStaff || (parsed.rows == null && candidates.length === 0));
+      if (!match && !forStaff) {
         results.push({ phone: e.phone, name: e.name, status: "FAILED", code: "NAME_NOT_ON_CARD", message: `"${typed}" isn't on this scorecard. Names on the card: ${cardNames.join(", ") || "none"}.` });
         continue;
       }
-      const row = match.match;
+      const row = match?.match ?? null;
       const play: PlayChoice = e.play === "FREE" ? "FREE" : "MONEY";
       if (play === "MONEY" && !lookup.canPay) {
         // Fail fast before touching the roster: no card, nothing to charge.
-        results.push({ phone: e.phone, name: row.name, status: "FAILED", code: "PAYMENT_REQUIRED", message: `No card on file for the $${(league.weeklyFeeCents / 100).toFixed(0)} buy-in. ${ADD_CARD_HINT}${e.play ? " Or submit again and choose Play for free." : ""}` });
+        results.push({ phone: e.phone, name: row?.name ?? typed, status: "FAILED", code: "PAYMENT_REQUIRED", message: `No card on file for the $${(league.weeklyFeeCents / 100).toFixed(0)} buy-in. ${ADD_CARD_HINT}${e.play ? " Or submit again and choose Play for free." : ""}` });
         continue;
       }
-      usedRows.add(row);
-      if (!row.consistent) warnings.push(`${row.name}: the hole-by-hole numbers didn't add up to the totals on the card; please check the saved scorecard.`);
+      if (row) {
+        usedRows.add(row);
+        if (!row.consistent) warnings.push(`${row.name}: the hole-by-hole numbers didn't add up to the totals on the card; please check the saved scorecard.`);
+      }
 
       let joined = false;
       let playerId = lookup.player?.id ?? null;
@@ -1045,6 +1159,12 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
       } else if (lookup.player && !lookup.player.displayName && normName(typed) !== normName(`${lookup.member.firstName} ${lookup.member.lastName}`)) {
         // Remember the scorecard name for next time.
         await prisma.leaguePlayer.update({ where: { id: lookup.player.id }, data: { displayName: typed } }).catch(() => {});
+      }
+      if (!row) {
+        await keepCardForStaff({ leagueId: league.id, weekId: week.id, playerId: playerId!, name: typed, phone: e.phone, play, image, reason: unreadReason(view), lines: input.ocr?.lines, settings: ocrSettings, locationId });
+        kept.push(typed);
+        results.push({ phone: e.phone, name: typed, status: "ACCEPTED", code: "SAVED_FOR_STAFF", message: KEPT_FOR_STAFF_MESSAGE, joined, isMinor });
+        continue;
       }
       const { score, entry } = await saveScore({
         league,
@@ -1083,7 +1203,21 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
       results.push({ phone: e.phone, name: e.name, status: "FAILED", code: err instanceof LeagueError ? err.code : "ERROR", message: err instanceof Error ? err.message : "Could not submit" });
     }
   }
-  if (warnings.length || results.some((r) => r.status === "FAILED")) {
+  if (kept.length) {
+    logUnreadCard("submit", week.weekNumber, [unreadReason(view), `kept for ${kept.join(", ")}`], input.ocr?.lines, true);
+    void adminNotify({
+      organizationId: league.organizationId,
+      locationId: league.locationId,
+      kind: "league.scorecard-to-enter",
+      severity: "WARN",
+      title: `League scorecard to enter by hand — week ${week.weekNumber}: ${kept.join(", ")}`,
+      body: [
+        `The bay could not read ${kept.length === 1 ? "this player's score" : "these players' scores"} off the scorecard, so the screenshot was saved instead. Open League → Scores, look at the screenshot and enter the score. Nothing is charged until you do, and week ${week.weekNumber}'s results wait for it.`,
+        ...warnings,
+      ].join("\n").slice(0, 1500),
+      link: `/admin/league/${league.id}?tab=scores`,
+    });
+  } else if (warnings.length || results.some((r) => r.status === "FAILED")) {
     void adminNotify({
       organizationId: league.organizationId,
       locationId: league.locationId,
@@ -1099,20 +1233,53 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
 
 /* ───────────────────────────── finalize / compute ───────────────────────────── */
 
-/** Cron: finalize every week whose deadline has passed. */
+/**
+ * Cron: finalize every week whose deadline has passed.
+ *
+ * A week with a scorecard still waiting for staff to enter (LeaguePendingCard,
+ * OPEN) is held: a closed week cannot take a new score, so closing it would
+ * throw that player's round away. Staff are told once per card. The weeks
+ * after a held week wait too, so weeks always close in order. It closes on the
+ * next run after the card is entered or dismissed (the cron runs every 15 min).
+ */
 export async function runLeagueDeadlines(now = new Date()) {
   const prisma = getPrisma();
-  const due = await prisma.leagueWeek.findMany({ where: { deadlineAt: { lte: now }, finalizedAt: null, league: { status: { in: ["OPEN", "ACTIVE"] } } }, select: { id: true, leagueId: true, weekNumber: true }, orderBy: [{ leagueId: "asc" }, { weekNumber: "asc" }] });
+  const due = await prisma.leagueWeek.findMany({ where: { deadlineAt: { lte: now }, finalizedAt: null, league: { status: { in: ["OPEN", "ACTIVE"] } } }, select: { id: true, leagueId: true, weekNumber: true, league: { select: { organizationId: true, locationId: true, name: true } } }, orderBy: [{ leagueId: "asc" }, { weekNumber: "asc" }] });
   const done: string[] = [];
+  const held: string[] = [];
+  const heldLeagues = new Set<string>();
   for (const w of due) {
+    if (heldLeagues.has(w.leagueId)) {
+      held.push(w.id);
+      continue;
+    }
     try {
+      const waiting = await prisma.leaguePendingCard.findMany({ where: { weekId: w.id, status: "OPEN" }, select: { id: true, name: true, heldNoticeAt: true } });
+      if (waiting.length) {
+        held.push(w.id);
+        heldLeagues.add(w.leagueId);
+        const untold = waiting.filter((c) => !c.heldNoticeAt);
+        if (untold.length) {
+          await prisma.leaguePendingCard.updateMany({ where: { id: { in: untold.map((c) => c.id) } }, data: { heldNoticeAt: now } });
+          void adminNotify({
+            organizationId: w.league.organizationId,
+            locationId: w.league.locationId,
+            kind: "league.week-held",
+            severity: "ERROR",
+            title: `League week ${w.weekNumber} can't close: ${waiting.length} scorecard${waiting.length === 1 ? "" : "s"} waiting to be entered`,
+            body: `Week ${w.weekNumber}'s deadline has passed, but ${waiting.map((c) => c.name).join(", ")} submitted a scorecard the bay could not read. Open League → Scores and enter the score from the screenshot, or dismiss it. Results, winnings and next week's teams wait until then.`,
+            link: `/admin/league/${w.leagueId}?tab=scores`,
+          });
+        }
+        continue;
+      }
       await computeWeek(w.id, { recompute: false });
       done.push(w.id);
     } catch (e) {
       console.error(`[league] finalize week ${w.id} failed`, e);
     }
   }
-  return { finalized: done.length, weekIds: done };
+  return { finalized: done.length, weekIds: done, held: held.length, heldWeekIds: held };
 }
 
 /**
@@ -1124,6 +1291,11 @@ export async function computeWeek(weekId: string, opts: { recompute?: boolean; a
   const week = await prisma.leagueWeek.findUnique({ where: { id: weekId }, include: { league: { include: { location: { select: { id: true, name: true, slug: true, timezone: true, organizationId: true } } } } } });
   if (!week) throw new LeagueError("Week not found", 404, "WEEK_NOT_FOUND");
   if (week.finalizedAt && !opts.recompute) return { weekId, skipped: true, paidOutChanged: [] };
+  if (!week.finalizedAt) {
+    // A closed week cannot take a new score: closing now would throw these players' rounds away.
+    const waiting = await prisma.leaguePendingCard.count({ where: { weekId, status: "OPEN" } });
+    if (waiting) throw new LeagueError(`${waiting} scorecard${waiting === 1 ? " is" : "s are"} waiting to be entered for week ${week.weekNumber}. Enter ${waiting === 1 ? "it" : "them"} from the screenshot on the Scores tab (or dismiss ${waiting === 1 ? "it" : "them"}) before closing the week.`, 409, "PENDING_CARDS");
+  }
   const league = week.league;
   const hs = hcSettings(league);
   const ps = ptSettings(league);
@@ -1957,7 +2129,7 @@ export async function leagueHub(leagueId: string, viewerMemberId?: string | null
 export async function adminLeagueDetail(leagueId: string) {
   const prisma = getPrisma();
   const league = await loadLeague(leagueId);
-  const [hub, players, weeks, payouts] = await Promise.all([
+  const [hub, players, weeks, payouts, pendingCards] = await Promise.all([
     leagueHub(leagueId),
     prisma.leaguePlayer.findMany({ where: { leagueId }, include: { member: { select: { id: true, firstName: true, lastName: true, phone: true, email: true, dob: true } }, _count: { select: { scores: true } } }, orderBy: { joinedAt: "asc" } }),
     prisma.leagueWeek.findMany({
@@ -1971,6 +2143,7 @@ export async function adminLeagueDetail(leagueId: string) {
       },
     }),
     prisma.leaguePayout.findMany({ where: { leagueId }, include: { week: { select: { weekNumber: true } }, player: { include: { member: { select: { firstName: true, lastName: true } } } } }, orderBy: [{ createdAt: "asc" }] }),
+    prisma.leaguePendingCard.findMany({ where: { leagueId, status: "OPEN" }, include: { week: { select: { weekNumber: true, courseName: true, finalizedAt: true } }, player: { include: { member: { select: { firstName: true, lastName: true } } } } }, orderBy: { createdAt: "asc" } }),
   ]);
   // Season numbers per player. Staff see every round, including this week's hidden ones.
   const statsFor = (playerId: string, isMinor: boolean) => {
@@ -2005,6 +2178,12 @@ export async function adminLeagueDetail(leagueId: string) {
   return {
     ...hub,
     league: { ...hub.league, ...pickLeagueSettings(league) },
+    /** Kiosk scorecards the bay could not read: the screenshot is waiting for staff to enter the score from it. */
+    pendingCards: pendingCards.map((c) => ({
+      id: c.id, weekId: c.weekId, weekNumber: c.week.weekNumber, courseName: c.week.courseName, weekFinal: !!c.week.finalizedAt,
+      playerId: c.playerId, name: playerName(c.player), cardName: c.name, isMinor: c.player.isMinor,
+      play: c.play === "FREE" ? ("FREE" as const) : ("MONEY" as const), imageId: c.imageId, reason: c.reason, submittedAt: c.updatedAt.toISOString(),
+    })),
     /** Every payout, including forfeited ones (which the public pages leave out). */
     payouts: payouts.map((p) => ({ id: p.id, playerId: p.playerId, name: playerName(p.player), weekNumber: p.week?.weekNumber ?? null, kind: p.kind, amountCents: p.amountCents, note: p.note, paidAt: p.paidAt?.toISOString() ?? null, forfeitedAt: p.forfeitedAt?.toISOString() ?? null, forfeitReason: p.forfeitReason, clawbackInvoiceId: p.clawbackInvoiceId })),
     players: players.map((p) => {

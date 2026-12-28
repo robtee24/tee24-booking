@@ -79,11 +79,14 @@ describe("checkSettings", () => {
     expect(c.ok).toBe(true);
     expect(c.hard).toEqual([]);
   });
-  it("hard-fails on mulligans on or gimmes longer than the league's", () => {
-    expect(checkSettings({ mulligans: true, gimmeFt: 10, gimmeOff: false, greens: null, raw: [] }, required).hard).toEqual(["Mulligans must be turned OFF."]);
+  it("never fails a card: mulligans on or gimmes longer than the league's are a note for staff", () => {
+    const m = checkSettings({ mulligans: true, gimmeFt: 10, gimmeOff: false, greens: null, raw: [] }, required);
+    expect(m).toMatchObject({ ok: true, hard: [], soft: ["The card shows mulligans ON; the league plays with mulligans off."] });
     const g = checkSettings({ mulligans: false, gimmeFt: 12, gimmeOff: false, greens: null, raw: [] }, required);
-    expect(g.ok).toBe(false);
-    expect(g.hard).toEqual(["Gimmes must be 10 ft or less (card shows 12 ft)."]);
+    expect(g).toMatchObject({ ok: true, hard: [], soft: ["The card shows gimmes at 12 ft; the league plays 10 ft or less."] });
+    const both = checkSettings({ mulligans: true, gimmeFt: 30, gimmeOff: false, greens: "Fast", raw: [] }, { ...required, greenSpeed: "Normal" });
+    expect(both).toMatchObject({ ok: true, hard: [] });
+    expect(both.soft).toHaveLength(3);
   });
   it("passes any gimme distance up to the league's, and gimmes off", () => {
     for (const gimmeFt of [10, 9, 8, 5, 3, 2.5, 1]) {
@@ -92,7 +95,11 @@ describe("checkSettings", () => {
       expect(c.ok).toBe(true);
     }
     expect(checkSettings({ mulligans: false, gimmeFt: 0, gimmeOff: true, greens: null, raw: [] }, required).ok).toBe(true);
-    for (const gimmeFt of [10.5, 11, 15, 20]) expect(checkSettings({ mulligans: false, gimmeFt, gimmeOff: false, greens: null, raw: [] }, required).ok, `${gimmeFt} ft`).toBe(false);
+    for (const gimmeFt of [10.5, 11, 15, 20]) {
+      const c = checkSettings({ mulligans: false, gimmeFt, gimmeOff: false, greens: null, raw: [] }, required);
+      expect(c.ok, `${gimmeFt} ft`).toBe(true);
+      expect(c.soft, `${gimmeFt} ft`).toEqual([`The card shows gimmes at ${gimmeFt} ft; the league plays 10 ft or less.`]);
+    }
   });
   it("soft-warns when a setting is not visible", () => {
     const c = checkSettings({ mulligans: null, gimmeFt: null, gimmeOff: null, greens: null, raw: [] }, required);
@@ -145,8 +152,8 @@ describe("checkSettings when mulligans are allowed (misread only)", () => {
       expect(c.soft.some((x) => /mulligan/i.test(x))).toBe(false);
     }
   });
-  it("still rejects gimmes longer than the league's", () => {
-    expect(checkSettings({ mulligans: true, gimmeFt: 12, gimmeOff: false, greens: null, raw: [] }, required).ok).toBe(false);
+  it("notes gimmes longer than the league's, and does not reject them", () => {
+    expect(checkSettings({ mulligans: true, gimmeFt: 12, gimmeOff: false, greens: null, raw: [] }, required)).toMatchObject({ ok: true, hard: [], soft: ["The card shows gimmes at 12 ft; the league plays 10 ft or less."] });
   });
 });
 
@@ -217,9 +224,9 @@ describe("a card showing mulligans ON is accepted when the league allows them", 
       expect(v.check.ok).toBe(true);
     }
   });
-  it("gimmes longer than 10 ft are still rejected with mulligans on; shorter ones and off pass", () => {
-    expect(verdict(["Gimmes: 15 ft", "Mulligans: On"]).check.hard).toEqual(["Gimmes must be 10 ft or less (card shows 15 ft)."]);
-    expect(verdict(["Gimmes: 12", "Mulligans: On"]).check.hard).toEqual(["Gimmes must be 10 ft or less (card shows 12 ft)."]);
+  it("gimmes longer than 10 ft are noted, not rejected; shorter ones and off pass without a note", () => {
+    expect(verdict(["Gimmes: 15 ft", "Mulligans: On"]).check).toMatchObject({ ok: true, hard: [], soft: ["The card shows gimmes at 15 ft; the league plays 10 ft or less."] });
+    expect(verdict(["Gimmes: 12", "Mulligans: On"]).check).toMatchObject({ ok: true, hard: [], soft: ["The card shows gimmes at 12 ft; the league plays 10 ft or less."] });
     expect(verdict(["Gimmes: 6 ft", "Mulligans: On"]).check.ok).toBe(true);
     const off = verdict(["Gimmes: Off", "Mulligans: On"]);
     expect(off.settings.gimmeOff).toBe(true);
@@ -263,11 +270,11 @@ describe("the GSPro scorecard as the bays show it", () => {
     }
   });
 
-  it.each(["rows", "cells", "columns"] as Layout[])("10 ft and under pass, over 10 ft is rejected (footer by %s)", (footer) => {
+  it.each(["rows", "cells", "columns"] as Layout[])("10 ft and under pass without a note; over 10 ft passes with one (footer by %s)", (footer) => {
     const verdict = (gimmes: string) => checkSettings(parseScorecard(gustinCard({ footer, row1: footRow1(gimmes) })).settings, WINTER_LEAGUE);
-    for (const shown of ["Gimmes: 10", "Gimmes: 9", "Gimmes: 8", "Gimmes: 5", "Gimmes: 3", "Gimmes: 1", "Gimmes: Off"]) expect(verdict(shown).hard, shown).toEqual([]);
-    expect(verdict("Gimmes: 11").hard).toEqual(["Gimmes must be 10 ft or less (card shows 11 ft)."]);
-    expect(verdict("Gimmes: 15").hard).toEqual(["Gimmes must be 10 ft or less (card shows 15 ft)."]);
+    for (const shown of ["Gimmes: 10", "Gimmes: 9", "Gimmes: 8", "Gimmes: 5", "Gimmes: 3", "Gimmes: 1", "Gimmes: Off"]) expect(verdict(shown), shown).toMatchObject({ ok: true, hard: [], soft: [] });
+    expect(verdict("Gimmes: 11")).toMatchObject({ ok: true, hard: [], soft: ["The card shows gimmes at 11 ft; the league plays 10 ft or less."] });
+    expect(verdict("Gimmes: 15")).toMatchObject({ ok: true, hard: [], soft: ["The card shows gimmes at 15 ft; the league plays 10 ft or less."] });
   });
 
   it.each(["rows", "cells", "columns"] as Layout[])("a gimme value that was not read is 'not visible', never a neighbour's value (footer by %s)", (footer) => {

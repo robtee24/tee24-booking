@@ -2717,6 +2717,7 @@ model League {
   scores   LeagueScore[]
   payouts  LeaguePayout[]
   events   Event[]
+  pendingCards LeaguePendingCard[]
 
   @@index([locationId, status])
 }
@@ -2766,6 +2767,7 @@ model LeagueWeek {
   matches   LeagueMatch[]
   results   LeagueWeekResult[]
   payouts   LeaguePayout[]
+  pendingCards LeaguePendingCard[]
 
   @@unique([leagueId, weekNumber])
   @@index([deadlineAt])
@@ -2799,6 +2801,7 @@ model LeaguePlayer {
   payouts   LeaguePayout[]
   teamsAs1  LeagueTeam[]       @relation("LeagueTeamP1")
   teamsAs2  LeagueTeam[]       @relation("LeagueTeamP2")
+  pendingCards LeaguePendingCard[]
 
   @@unique([leagueId, memberId])
   @@index([memberId])
@@ -2878,7 +2881,53 @@ model LeagueScorecardImage {
   data      Bytes
   createdAt DateTime @default(now())
 
-  score LeagueScore?
+  score   LeagueScore?
+  pending LeaguePendingCard[]
+}
+
+/// A player's kiosk submission whose score could not be read off the card.
+/// The card is not turned away: the screenshot is kept and staff enter the
+/// score from it (Admin -> League -> Scores). Nothing is charged and no score
+/// exists until they do. One row per player and week; submitting again from
+/// the bay replaces the screenshot of a row that is still OPEN.
+model LeaguePendingCard {
+  id         String    @id @default(cuid())
+  leagueId   String
+  weekId     String
+  playerId   String
+  /// Name as typed at the kiosk (the name on the scorecard)
+  name       String
+  phone      String
+  /// MONEY | FREE: what the player chose at the kiosk
+  play       String    @default("MONEY")
+  /// The screenshot the kiosk took for this submission
+  imageId    String?
+  /// Why the score was not read, in words
+  reason     String?
+  /// What the kiosk's screen reader returned
+  ocrText    Json?
+  ocrSettings Json?
+  /// Location of the bay it was submitted from
+  locationId String?
+  /// OPEN | ENTERED | DISMISSED
+  status     String    @default("OPEN")
+  /// The score staff entered from it
+  scoreId    String?
+  resolvedAt DateTime?
+  resolvedById String?
+  /// When staff were told this card is holding its week's results back
+  heldNoticeAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  league League                @relation(fields: [leagueId], references: [id], onDelete: Cascade)
+  week   LeagueWeek            @relation(fields: [weekId], references: [id], onDelete: Cascade)
+  player LeaguePlayer          @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  image  LeagueScorecardImage? @relation(fields: [imageId], references: [id], onDelete: SetNull)
+
+  @@index([weekId, status])
+  @@index([leagueId, status])
+  @@index([playerId])
 }
 
 /// Handicap in force for a player in a given week (computed from all weeks before it).

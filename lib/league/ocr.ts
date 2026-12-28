@@ -37,9 +37,19 @@ export type ParsedSettings = {
   raw: string[];
 };
 
+/** A player row of the card's table, whether or not its scores could be read. */
+export type CardRow = { label: string; y: number; read: boolean };
+
 export type ParsedScorecard = {
   isScorecard: boolean;
   players: ParsedPlayerRow[];
+  /**
+   * Every player row the card shows under Hole / Par / Index / Distance, in
+   * order; null when those labels were not read (the rows cannot be counted).
+   */
+  rows: CardRow[] | null;
+  /** The card's table itself was found: the row of hole numbers, or the Hole / Par labels. */
+  table: boolean;
   settings: ParsedSettings;
   par: number[] | null;
   warnings: string[];
@@ -263,10 +273,63 @@ export function parseScorecard(lines: OcrLine[]): ParsedScorecard {
   }
 
   const settings = readSettings(lines);
-  const isScorecard = players.length > 0 || !!header || /scorecard|score\s*card/i.test(text.join(" "));
+  const playerRows = cardRows(lines, header, players);
+  const isScorecard = players.length > 0 || !!header || !!playerRows?.length || /scorecard|score\s*card/i.test(text.join(" "));
   if (!header) warnings.push("No hole header row found; holes read in order.");
   for (const p of players) if (!p.consistent) warnings.push(`${p.name}: hole totals do not match the OUT/IN/TOTAL cells on the card.`);
-  return { isScorecard, players, settings, par, warnings, text };
+  return { isScorecard, players, rows: playerRows, table: !!header || playerRows != null, settings, par, warnings, text };
+}
+
+const RE_TABLE_LABEL = /^(hole|par|index|distance)$/i;
+
+/**
+ * The player rows of the card's table, counted from where they sit and not
+ * from what could be read in them. Hole, Par, Index and Distance are one under
+ * the other at an even step; every row that follows at the same step and has
+ * anything in it (a name, or a total at the right) is a player.
+ *
+ * This is how the server knows a card shows two players when it could read the
+ * scores of one, or of neither.
+ */
+function cardRows(lines: OcrLine[], header: ReturnType<typeof findHeader>, players: ParsedPlayerRow[]): CardRow[] | null {
+  let labs = lines.filter((l) => RE_TABLE_LABEL.test(l.text.trim()) && l.h >= 5).sort((a, b) => a.y - b.y);
+  if (labs.length < 2) return null;
+  const lx = median(labs.map((l) => l.x));
+  const lh = median(labs.map((l) => l.h));
+  labs = labs.filter((l) => Math.abs(l.x - lx) <= 1.5 * lh);
+  if (labs.length < 2) return null;
+  const cy = (l: OcrLine) => l.y + l.h / 2;
+  const steps = labs.slice(1).map((l, i) => cy(l) - cy(labs[i]!));
+  const p0 = Math.min(...steps);
+  if (p0 < 1.3 * lh || p0 > 5 * lh) return null;
+  // A label that was not read leaves a gap of two rows; count it as two.
+  const pitch = sum(steps) / sum(steps.map((d) => Math.round(d / p0)));
+  const lastCy = cy(labs[labs.length - 1]!);
+  // The table ends a little past the last hole column (In and Total follow it).
+  const colW = header && header.holeX.length >= 2 ? Math.abs(header.holeX[1]! - header.holeX[0]!) : 0;
+  const right = header && colW ? Math.max(...header.holeX) + colW * 3 : Infinity;
+
+  const found = new Map<number, { y: number; words: string[] }>();
+  for (const l of lines) {
+    const k = (cy(l) - lastCy) / pitch;
+    const slot = Math.round(k);
+    if (k < 0.6 || k > 8.4 || Math.abs(k - slot) > 0.35) continue;
+    const text = l.text.trim();
+    // A name starts at the label column, or left of it when the icon beside it was read too.
+    const isName = /[A-Za-z]{2}/.test(text) && l.x >= lx - 6 * lh && l.x <= lx + 2 * lh;
+    const isNumber = /^\d{1,3}$/.test(text) && l.x > lx && l.x + l.w <= right;
+    if (!isName && !isNumber) continue;
+    const row = found.get(slot) ?? { y: lastCy + slot * pitch, words: [] };
+    if (isName) row.words.push(...text.split(/\s+/).filter((w) => /^[A-Za-z][A-Za-z.'-]+$/.test(w)));
+    found.set(slot, row);
+  }
+  const rows: CardRow[] = [];
+  for (let slot = 1; found.has(slot); slot++) {
+    const r = found.get(slot)!;
+    const read = players.find((p) => Math.abs(p.rowY - r.y) <= pitch * 0.45);
+    rows.push({ label: read?.name ?? r.words.join(" "), y: r.y, read: !!read });
+  }
+  return rows;
 }
 
 /** From a row's numeric tokens, pick 18 hole scores (+ OUT/IN/TOT cells). */
@@ -446,9 +509,11 @@ export function courseOnCard(expected: string, lines: OcrLine[] | string[]): boo
 export type SettingsCheck = { ok: boolean; hard: string[]; soft: string[] };
 
 /**
- * Compare what the card shows to the league's required settings.
- *  - A setting that is visible and wrong is a hard failure (rejected).
- *  - A setting that is not visible on this screen is a soft warning (accepted, flagged for review).
+ * Compare what the card shows to the league's settings. Nothing here turns a
+ * card away (owner's rule, 27 Dec 2026: no scorecard is refused for gimmes or
+ * mulligans). A setting that differs, or cannot be seen on this screen, is a
+ * note that is saved with the score for staff (`soft`); `hard` is always empty
+ * and is kept because saved scores and the kiosk read it.
  */
 export function checkSettings(s: ParsedSettings, required: { mulligans: boolean; gimmeDistanceFt: number; greenSpeed?: string | null }): SettingsCheck {
   const hard: string[] = [];
@@ -458,15 +523,15 @@ export function checkSettings(s: ParsedSettings, required: { mulligans: boolean;
   // the round must be played with mulligans off.
   if (!required.mulligans) {
     if (s.mulligans == null) soft.push("Mulligan setting not visible on this screen.");
-    else if (s.mulligans) hard.push("Mulligans must be turned OFF.");
+    else if (s.mulligans) soft.push("The card shows mulligans ON; the league plays with mulligans off.");
   }
-  // The league's gimme distance is the most a card may show. Shorter gimmes,
-  // or none, only make the round harder, so they pass.
+  // The league's gimme distance is the most a round should use. Shorter gimmes,
+  // or none, only make the round harder.
   if (s.gimmeFt == null) soft.push("Gimme distance not visible on this screen.");
-  else if (s.gimmeFt > required.gimmeDistanceFt) hard.push(`Gimmes must be ${required.gimmeDistanceFt} ft or less (card shows ${s.gimmeFt} ft).`);
+  else if (s.gimmeFt > required.gimmeDistanceFt) soft.push(`The card shows gimmes at ${s.gimmeFt} ft; the league plays ${required.gimmeDistanceFt} ft or less.`);
   if (required.greenSpeed) {
     if (s.greens == null) soft.push("Green speed not visible on this screen.");
-    else if (s.greens.toLowerCase() !== required.greenSpeed.toLowerCase()) hard.push(`Greens must be ${required.greenSpeed} (card shows ${s.greens}).`);
+    else if (s.greens.toLowerCase() !== required.greenSpeed.toLowerCase()) soft.push(`The card shows greens at ${s.greens}; the league plays ${required.greenSpeed}.`);
   }
   return { ok: hard.length === 0, hard, soft };
 }

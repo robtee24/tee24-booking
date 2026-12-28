@@ -42,7 +42,7 @@ export function teeRulesList(raw: unknown): { label: string; tee: string }[] {
 
 export function GameSettings({ s, mulligan, weekTees }: { s: RulesSettings; mulligan?: MulliganRule; weekTees?: boolean }) {
   const tees = teeRulesList(s.teeRules);
-  const m: MulliganRule = mulligan ?? { allowed: s.mulligans, value: s.mulligans ? "Misread only" : "OFF", note: s.mulligans ? "Any other mulligan forfeits your winnings" : "Card is rejected if mulligans show on", full: "" };
+  const m: MulliganRule = mulligan ?? { allowed: s.mulligans, value: s.mulligans ? "Misread only" : "OFF", note: s.mulligans ? "Any other mulligan forfeits your winnings" : "A card showing mulligans on is flagged for staff", full: "" };
   return (
     <Card>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">

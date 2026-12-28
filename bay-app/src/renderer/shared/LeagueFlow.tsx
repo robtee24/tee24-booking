@@ -78,7 +78,7 @@ export function LeagueSettings({ league, compact, week }: { league: LeagueInfo; 
       <div className="league-setting">
         <div className="league-setting-k">Mulligans</div>
         <div className={`league-setting-v ${s.mulligans ? '' : 'warn'} ${mull?.allowed ? 'league-setting-v-text' : ''}`}>{mull?.value ?? (s.mulligans ? 'ON' : 'OFF')}</div>
-        {!compact && <div className="league-setting-note">{mull?.note ?? (s.mulligans ? 'Allowed' : 'Card is rejected if ON')}</div>}
+        {!compact && <div className="league-setting-note">{mull?.note ?? (s.mulligans ? 'Allowed' : 'Flagged for staff if ON')}</div>}
       </div>
       <div className="league-setting">
         <div className="league-setting-k">Greens</div>
@@ -554,7 +554,7 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
           {check.hard.length > 0 && (
             <div className="error" style={{ marginTop: 12 }}>
               {check.hard.map((h, i) => <div key={i}>{h}</div>)}
-              <div className="muted" style={{ marginTop: 6, fontSize: 15 }}>The card will be rejected and no one charged. Fix it (pick the right week, or the setting in GSPro) and read the card again.</div>
+              <div className="muted" style={{ marginTop: 6, fontSize: 15 }}>The card can't be submitted for this week and no one is charged. Pick the week that matches the course you played and read the card again.</div>
             </div>
           )}
           {check.soft.length > 0 && (
@@ -564,7 +564,7 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
           )}
           {missing.length > 0 && !hardBlock && (
             <div className="hint" style={{ marginTop: 10 }}>
-              ⚠ {missing.map((e) => `“${e.name}”`).join(', ')} {missing.length === 1 ? "doesn't" : "don't"} match a name on the card. Go back and fix the name, or that player will be rejected.
+              ⚠ {missing.map((e) => `“${e.name}”`).join(', ')} {missing.length === 1 ? "doesn't" : "don't"} match a name on the card. Go back and fix the name, or that player's score won't be saved.
             </div>
           )}
         </div>
@@ -592,9 +592,9 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
             <li><b>One score per player per week.</b> Scores stay hidden until {week.deadlineLabel}. Nothing can be submitted after that, and there are no make-up rounds.</li>
             {tee && <li><b>{week.teeLabel ? `Tee: ${week.teeLabel}.` : 'Tees to be announced.'}</b> Everyone plays the same tee.</li>}
             {mullAllowed ? (
-              <li><b>Mulligans: misread only.</b> {mull?.full ?? 'A mulligan may be taken only when the simulator misreads your shot.'} <b>Gimmes {league.settings.gimmeDistanceFt}&apos; or less</b>: a card showing more is rejected and no one is charged.</li>
+              <li><b>Mulligans: misread only.</b> {mull?.full ?? 'A mulligan may be taken only when the simulator misreads your shot.'} <b>Gimmes {league.settings.gimmeDistanceFt}&apos; or less.</b> A card showing more is still saved, and is flagged for staff to review.</li>
             ) : (
-              <li><b>Mulligans OFF, gimmes {league.settings.gimmeDistanceFt}&apos; or less.</b> If the card shows otherwise it is rejected and no one is charged.</li>
+              <li><b>Mulligans OFF, gimmes {league.settings.gimmeDistanceFt}&apos; or less.</b> A card showing otherwise is still saved, and is flagged for staff to review.</li>
             )}
           </ul>
           <LeaguePayoutBreakdown league={league} />
@@ -657,7 +657,7 @@ export function LeagueSubmitFlow({ league, onClose, onOpenRules }: { league: Lea
       {league.mulliganRule?.allowed ?? league.settings.mulligans ? (
         <div className="hint league-warning">Finish all 18 holes and leave the GSPro scorecard on screen. <b>Mulligans are for a misread only.</b> Anyone who uses a mulligan on any other shot loses all of their winnings, including winnings already paid.</div>
       ) : (
-        <div className="hint league-warning">Finish all 18 holes and leave the GSPro scorecard on screen. <b>Mulligans must be OFF</b> — a card showing mulligans on is rejected and nobody is charged.</div>
+        <div className="hint league-warning">Finish all 18 holes and leave the GSPro scorecard on screen. <b>Mulligans must be OFF</b> — a card showing mulligans on is still saved, and is flagged for staff to review.</div>
       )}
 
       {freePlay && league.weeklyFeeCents > 0 && (

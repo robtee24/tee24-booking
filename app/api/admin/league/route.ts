@@ -8,7 +8,7 @@ import { requireAdminApi } from "@/lib/api-auth";
 import { canAccessLocation } from "@/lib/access";
 import { getPrisma } from "@/lib/db";
 import {
-  adminLeagueDetail, adminSetScore, awardChampionship, computeWeek, createLeague, forfeitWinnings, joinLeague, LeagueError, listLeagues,
+  adminLeagueDetail, adminSetScore, awardChampionship, computeWeek, createLeague, dismissPendingCard, forfeitWinnings, joinLeague, LeagueError, listLeagues,
   leagueScopeForLocations, markPayoutPaid, regenerateTeams, reviewScore, setEntryPlay, updateLeague, updatePlayer, updateWeek, waiveEntry,
 } from "@/services/league.service";
 
@@ -150,6 +150,14 @@ export async function POST(req: NextRequest) {
         await assertLeague(admin, id);
         const r = await adminSetScore({ leagueId: id, weekId: String(body.weekId ?? ""), playerId: String(body.playerId ?? ""), holes: body.holes, allowLate: body.allowLate !== false, play: body.play === "FREE" ? "FREE" : "MONEY", actorId: admin.id });
         return NextResponse.json({ ok: true, score: r.score, entry: r.entry });
+      }
+      case "dismiss-pending": {
+        // A kiosk scorecard the bay could not read, closed without a score (nothing was charged for it).
+        const c = await getPrisma().leaguePendingCard.findUnique({ where: { id: String(body.cardId ?? "") }, select: { leagueId: true } });
+        if (!c) throw new LeagueError("Scorecard not found", 404, "PENDING_CARD_NOT_FOUND");
+        await assertLeague(admin, c.leagueId);
+        await dismissPendingCard(String(body.cardId), admin.id);
+        return NextResponse.json({ ok: true });
       }
       case "review-score": {
         const s = await getPrisma().leagueScore.findUnique({ where: { id: String(body.scoreId ?? "") }, select: { leagueId: true } });

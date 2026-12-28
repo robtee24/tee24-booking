@@ -122,7 +122,7 @@ export function LeagueDetailClient({ detail, initialWeekId, initialTab, leagues,
         {TABS.map((t) => (
           <button key={t.id} onClick={() => setTab(t.id)} className={`px-3 py-2.5 text-apple-sm font-medium ${tab === t.id ? "border-b-2 border-apple-blue text-apple-text" : "text-apple-text-secondary hover:text-apple-text"}`}>
             {t.label}
-            {t.id === "scores" ? <span className="ml-1 text-apple-xs text-apple-text-tertiary">{allScores}</span> : t.id === "players" ? <span className="ml-1 text-apple-xs text-apple-text-tertiary">{activePlayers}</span> : t.id === "signups" ? <span className="ml-1 text-apple-xs text-apple-text-tertiary">{subscribers.length}</span> : null}
+            {t.id === "scores" ? <><span className="ml-1 text-apple-xs text-apple-text-tertiary">{allScores}</span>{detail.pendingCards.length ? <span className="ml-1.5 rounded-full bg-apple-orange px-1.5 py-0.5 text-[10px] font-semibold text-white" title="Scorecards waiting to be entered from their screenshot">{detail.pendingCards.length} to enter</span> : null}</> : t.id === "players" ? <span className="ml-1 text-apple-xs text-apple-text-tertiary">{activePlayers}</span> : t.id === "signups" ? <span className="ml-1 text-apple-xs text-apple-text-tertiary">{subscribers.length}</span> : null}
           </button>
         ))}
       </nav>
@@ -401,7 +401,7 @@ function SettingsPanel({ detail, busy, run }: { detail: Detail; busy: string | n
         <CardHeader title="Game settings" subtitle="Shown in the app and on the kiosk League screen. Tees are set per week on the Weeks tab (regular, senior, women). Leave the tees-by-age table below empty: anything in it replaces the regular / senior / women explanation players see." />
         <div className="mt-3 grid gap-3 sm:grid-cols-3">
           {I("Gimme distance (ft)", "gimme", "number")}
-          <Select label="Mulligans" value={f.mulligans ? "on" : "off"} onChange={(e) => setF({ ...f, mulligans: e.target.value === "on" })}><option value="off">Off — a card showing mulligans on is rejected</option><option value="on">Allowed for a misread only — any other mulligan forfeits winnings</option></Select>
+          <Select label="Mulligans" value={f.mulligans ? "on" : "off"} onChange={(e) => setF({ ...f, mulligans: e.target.value === "on" })}><option value="off">Off — a card showing mulligans on is still saved, with a note for staff</option><option value="on">Allowed for a misread only — any other mulligan forfeits winnings</option></Select>
           {I("Green speed", "greenSpeed")}
           <div className="sm:col-span-3"><Textarea label="Tee rules (JSON: [{label, maxAge|null, tee}])" rows={3} value={f.teeRules} onChange={(e) => setF({ ...f, teeRules: e.target.value })} /></div>
         </div>
