@@ -616,7 +616,7 @@ The owner asked for three things to be checked and built where missing: the offe
 
 **Not tested:** nothing was run on Windows or on a bay. The modal was not seen over GSPro, and the home-screen button was not pressed on a kiosk (it opens the same overlay window the home screen's Help and Schedule buttons do). What signing out does after "Yes" is unchanged code.
 
-### More time: every amount on screen, asked again after an extension; welcome modal as before (kiosk 1.5.12, 27 Dec 2026, owner's request — **not run on Windows, not on any bay**)
+### More time: every amount on screen, asked again after an extension; welcome modal as before (kiosk 1.5.12, 27 Dec 2026, owner's request — **promoted to the bays the same evening at 10:18 PM ET on the owner's instruction, without a test-PC run; not yet seen on a bay**)
 
 Minutes after 1.5.11 was promoted the owner asked to see the five-minutes-left modal (he wants it plain that more than a short extension can be added) and said the sign-out question at the bottom of the welcome modal is not needed.
 
@@ -625,6 +625,8 @@ Minutes after 1.5.11 was promoted the owner asked to see the five-minutes-left m
 - **The welcome modal is exactly 1.5.10's again** (`git diff kiosk-v1.5.10 kiosk-v1.5.12 -- bay-app/src/renderer/overlay/SignInFlow.tsx` is empty): "Not NAME? Sign out" signs out at once, with no question. The confirmation on the strip's Sign Out and the home screen's Sign out (1.5.11) stays.
 
 **Tested:** kiosk typecheck and renderer build; the modal drawn in a browser at 1920×1080 from the real overlay code with a stand-in for the main process, with nothing following (12 choices) and with a reservation 45 minutes later (3 choices): pressing "+ 1 hour" asks main for 60 minutes, "+ 45 minutes" for 45, "No thanks" dismisses.
+
+**Release, 27 Dec.** Built as a pre-release at 10:17 PM ET; the owner had chosen the new layout and "build it and release to every bay as soon as it is built". `gh release edit kiosk-v1.5.12 --prerelease=false --latest` at 10:18 PM ET. 1.5.11 had been the latest release for eleven minutes and **no bay had taken it**: all 24 kiosks were still on 1.5.10 (21 online, none reporting a blocked update), so the bays go from 1.5.10 straight to 1.5.12. To go back: `gh release edit kiosk-v1.5.10 --latest`; a bay already on 1.5.12 does not go down a version by itself.
 
 **Not tested:** nothing on Windows or on a bay. The repeat-offer fix is in `poller.ts`, which is not covered by tests (it needs Electron); it was found and fixed by reading the code, and the production numbers fit it. **To confirm on a bay:** after an extension, `main.log` should show the modal again five minutes before the new end, and `AuditLog` (`booking.extend`) should start to show the same `entityId` more than once.
 
