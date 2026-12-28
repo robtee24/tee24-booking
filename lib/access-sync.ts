@@ -8,7 +8,7 @@
  * State machine:
  *   Pending  → Enabled (payment success AND required docs signed)
  *   Pending  → Cancelled (payment failed at signup)
- *   Enabled  → Disabled_Failed (failed payment past grace)
+ *   Enabled  → Disabled_Failed (a payment failed; back on when it is paid)
  *   Enabled  → Disabled_Frozen (freeze starts)
  *   Enabled  → Disabled_DocExpired (doc past expiry+grace)
  *   Enabled  → Disabled_Cancelled (membership cancelled)
@@ -79,7 +79,8 @@ export type DesiredState = {
  *
  * `announce: false` leaves out the member's "door access is active / turned off"
  * email and text. A signup payment uses it: the welcome message it sends already
- * tells the new member the app is their door key.
+ * tells the new member the app is their door key. So does a failed payment: the
+ * one message about it already says door access has been removed.
  */
 export function applyAccessState(memberId: string, desiredInput: DesiredState, opts?: { announce?: boolean }): Promise<{ enabled: boolean; reason: string }> {
   return keepAlive(oneAtATime(memberId, () => applyAccessStateNow(memberId, desiredInput, opts)));
@@ -308,7 +309,7 @@ export function humanizeReason(reason: AccessReason): string {
     case "reactivation": return "Membership reactivated";
     case "doc_signed": return "Required document signed";
     case "manual_override": return "Manual override by admin";
-    case "payment_failed": return "Payment failed past grace";
+    case "payment_failed": return "Payment failed";
     case "freeze_start": return "Membership frozen";
     case "doc_expired": return "Required document expired";
     case "doc_unsigned": return "Waiting for a required document to be signed";
@@ -317,6 +318,25 @@ export function humanizeReason(reason: AccessReason): string {
     case "visit_quota": return "Visit limit reached for this period";
     case "quota_reset": return "Visit allowance renewed for the new period";
     default: return reason;
+  }
+}
+
+/**
+ * Bring the door into line for someone whose bill has just changed (a payment
+ * failed, an unpaid invoice was cancelled) and for everyone on their family
+ * plan, whose memberships are paid on the same invoice.
+ *
+ * `announce: false` is for the payer only, who has been told another way. Family
+ * members have not, so they always get the door message.
+ */
+export async function syncAccessForPayer(memberId: string, opts?: { announce?: boolean }): Promise<void> {
+  const family = await getPrisma().membershipSubscription.findMany({
+    where: { billedToMemberId: memberId, memberId: { not: memberId }, status: { in: ["ACTIVE", "CANCEL_SCHEDULED", "COMP"] } },
+    select: { memberId: true },
+  });
+  void applyAccessState(memberId, await computeDesiredAccessState(memberId), opts);
+  for (const id of new Set(family.map((f) => f.memberId))) {
+    void keepAlive(computeDesiredAccessState(id).then((d) => applyAccessState(id, d)).catch((e) => console.warn("[access-sync] family access sync failed", id, e)));
   }
 }
 
@@ -368,9 +388,14 @@ async function computeDesiredAccessStateNow(memberId: string): Promise<DesiredSt
     return { enabled: false, reason: requiredUnsigned.status === "EXPIRED" ? "doc_expired" : "doc_unsigned", desiredGroupIds: [] };
   }
 
-  // Disabled if there's an unresolved past-due invoice past grace (grace logic
-  // computed upstream in the dunning runner; here we simply respect the flag).
+  // Disabled from the moment a payment fails (or falls due with no card to charge)
+  // until it is paid. There is no grace period.
   if (member.invoices.length > 0) {
+    return { enabled: false, reason: "payment_failed", desiredGroupIds: [] };
+  }
+  // A renewal that was never paid and has been cancelled: nothing is owed, but the
+  // door stays off until the next renewal is paid (services/missed-payment.service.ts).
+  if (member.membershipSubscriptions.some((s) => s.missedRenewals > 0)) {
     return { enabled: false, reason: "payment_failed", desiredGroupIds: [] };
   }
   // Family add-on: the bill lives on the account holder. If the invoice that
@@ -387,6 +412,10 @@ async function computeDesiredAccessStateNow(memberId: string): Promise<DesiredSt
       },
     });
     if (overdue > 0) return { enabled: false, reason: "payment_failed", desiredGroupIds: [] };
+    const holderMissed = await prisma.membershipSubscription.count({
+      where: { id: { in: familySubs.map((s) => s.familyOfSubscriptionId!) }, missedRenewals: { gt: 0 } },
+    });
+    if (holderMissed > 0) return { enabled: false, reason: "payment_failed", desiredGroupIds: [] };
   }
 
   // Limited plans (e.g. 3 visits/month): once the last allowed day is over the

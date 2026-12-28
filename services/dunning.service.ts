@@ -2,11 +2,20 @@
  * Dunning — retries for failed payments, late fees, overdue + upcoming reminders,
  * card expiry notices.
  *
- * Retry schedule comes from `Location.dunningRetryDays` (default [1, 3, 7]):
+ * Retry schedule comes from `Location.dunningRetryDays` (default [3, 7, 10]):
  *   attempt 1 = the original charge; attempt k+1 happens `rules[k-1]` days after
- *   the previous failure. After the final retry fails we apply the late fee
- *   (once) and emit `payment.overdue`. Invoices with no card on file go
- *   PAST_DUE the day after their due date and also emit `payment.overdue`.
+ *   the previous failure, so 3 retries on days 3, 10 and 20. After the last one
+ *   fails the late fee is applied (once) and nothing more is tried. Invoices with
+ *   no card on file go PAST_DUE the day after their due date.
+ *
+ * The member is told once per invoice, when it first fails (or first falls due
+ * with no card): the `payment.failed` message, which says door access has been
+ * removed and the card will be retried. Retries are silent. After the last one the
+ * `payment.overdue` email goes (it has the pay link and any late fee), with no text.
+ *
+ * What happens to an invoice that is never paid is in missed-payment.service.ts:
+ * it is cancelled the day before the next renewal, and a second renewal missed in
+ * a row ends the membership.
  *
  * Cron jobs:
  *   retry-failed-payments        hourly (cards are not retried between midnight and the billing hour)
@@ -17,13 +26,16 @@ import { audit } from "@/lib/audit";
 import { emitMemberEvent } from "@/lib/events";
 import { isSquareConfigured } from "@/lib/square";
 import { beforeBillingHour } from "@/lib/billing-clock";
+import { syncAccessForPayer } from "@/lib/access-sync";
 import {
   addInvoiceLine,
   chargeInvoiceWithDefaultCard,
+  failedPaymentChannels,
   invoiceRemainingCents,
   parseDunningRetryDays,
   publicPayUrl,
 } from "./billing.service";
+import { cancelUnpaidPastDeadline } from "./missed-payment.service";
 import { RECURRING_MEMBERSHIP_WHERE, previewNextInvoiceCents } from "./recurring-billing.service";
 import type { Location } from "@prisma/client";
 import { ChargeInProgressError } from "./charge-attempt.service";
@@ -55,6 +67,9 @@ async function hasDefaultCard(memberId: string): Promise<boolean> {
  * Final-failure handling: late fee (once) + payment.overdue event. Idempotent —
  * checks for an existing late-fee line and uses `nextRetryAt = null` as the
  * "already finalised" marker.
+ *
+ * The member was texted when the payment first failed, and is texted once per
+ * invoice, so this sends the email only.
  */
 export async function finalizeOverdueInvoice(invoiceId: string, opts?: { reason?: string }) {
   const prisma = getPrisma();
@@ -88,8 +103,9 @@ export async function finalizeOverdueInvoice(invoiceId: string, opts?: { reason?
     locationId: inv.locationId,
     organizationId: inv.organizationId,
     refs: { invoiceId: inv.id, subscriptionId: inv.subscriptionId ?? undefined },
+    channels: { sms: false },
     vars: {
-      amount: (invoiceRemainingCents(updated) / 100).toFixed(2),
+      amount: `$${(invoiceRemainingCents(updated) / 100).toFixed(2)}`,
       invoiceNumber: inv.number,
       dueDate: inv.dueDate.toISOString().slice(0, 10),
       reason: opts?.reason ?? inv.lastFailureReason ?? null,
@@ -106,12 +122,25 @@ export type DunningResult = {
   stillFailing: number;
   finalized: number;
   markedOverdue: number;
+  /** Unpaid invoices cancelled because their time ran out (the day before the next renewal, or 30 days). */
+  cancelledUnpaid: number;
+  /** Memberships ended for a second missed renewal in a row. */
+  membershipsCancelled: number;
 };
 
-/** Hourly: retry due invoices, mark unpaid-past-due invoices overdue. */
+/** Hourly: give up on invoices whose time has run out, retry due invoices, mark unpaid-past-due invoices overdue. */
 export async function retryFailedPayments(now = new Date()): Promise<DunningResult> {
   const prisma = getPrisma();
-  const result: DunningResult = { retried: 0, recovered: 0, stillFailing: 0, finalized: 0, markedOverdue: 0 };
+  const result: DunningResult = { retried: 0, recovered: 0, stillFailing: 0, finalized: 0, markedOverdue: 0, cancelledUnpaid: 0, membershipsCancelled: 0 };
+
+  // 0) Out of time. Before the retries, so a payment is never retried on the day it is cancelled.
+  try {
+    const gaveUp = await cancelUnpaidPastDeadline(now);
+    result.cancelledUnpaid = gaveUp.voided.length;
+    result.membershipsCancelled = gaveUp.membershipsCancelled.length;
+  } catch (e) {
+    console.error("[dunning] could not cancel unpaid invoices past their deadline", e);
+  }
 
   // 1) Scheduled retries
   const due = await prisma.invoice.findMany({
@@ -151,6 +180,8 @@ export async function retryFailedPayments(now = new Date()): Promise<DunningResu
     take: 200,
   });
   for (const inv of unpaid) {
+    // Not in the night, for the same reason as the retries: this charges a card or tells the member.
+    if (beforeBillingHour(now, inv.location.timezone)) continue;
     if (await hasDefaultCard(inv.memberId)) {
       // A card was added after the invoice was generated — try it now.
       result.retried++;
@@ -164,6 +195,22 @@ export async function retryFailedPayments(now = new Date()): Promise<DunningResu
       }
     }
     await prisma.invoice.update({ where: { id: inv.id }, data: { status: "PAST_DUE", lastFailureReason: "No card on file", attemptCount: inv.attemptCount } });
+    // Unpaid is unpaid: the door comes off and the member is told, once, the same as for a declined card.
+    await syncAccessForPayer(inv.memberId, { announce: false });
+    await emitMemberEvent("payment.failed", {
+      memberId: inv.memberId,
+      locationId: inv.locationId,
+      organizationId: inv.organizationId,
+      refs: { invoiceId: inv.id, subscriptionId: inv.subscriptionId ?? undefined },
+      channels: await failedPaymentChannels(inv),
+      vars: {
+        amount: `$${(invoiceRemainingCents(inv) / 100).toFixed(2)}`,
+        invoiceNumber: inv.number,
+        reason: "No card on file",
+        attempt: inv.attemptCount,
+        payUrl: inv.payToken ? publicPayUrl(inv.payToken) : null,
+      },
+    });
     const rules = parseDunningRetryDays(inv.location.dunningRetryDays);
     const graceEnd = new Date(inv.dueDate.getTime() + rules[rules.length - 1] * 86_400_000);
     if (now >= graceEnd) {
@@ -171,19 +218,6 @@ export async function retryFailedPayments(now = new Date()): Promise<DunningResu
       result.finalized++;
     } else {
       await prisma.invoice.update({ where: { id: inv.id }, data: { nextRetryAt: graceEnd } });
-      await emitMemberEvent("payment.overdue", {
-        memberId: inv.memberId,
-        locationId: inv.locationId,
-        organizationId: inv.organizationId,
-        refs: { invoiceId: inv.id, subscriptionId: inv.subscriptionId ?? undefined },
-        vars: {
-          amount: (invoiceRemainingCents(inv) / 100).toFixed(2),
-          invoiceNumber: inv.number,
-          dueDate: inv.dueDate.toISOString().slice(0, 10),
-          reason: "No card on file",
-          payUrl: inv.payToken ? publicPayUrl(inv.payToken) : null,
-        },
-      });
     }
     result.markedOverdue++;
   }

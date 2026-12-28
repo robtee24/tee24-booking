@@ -19,12 +19,11 @@ import { getPrisma } from "@/lib/db";
 import { familyLineLabel, guestLineLabel, isRecurringMembership, membershipDisplayName } from "@/lib/membership-pricing";
 import { audit } from "@/lib/audit";
 import { isSquareConfigured } from "@/lib/square";
+import { isDuesInvoice } from "@/lib/dues-invoice";
 import {
   chargeInvoiceWithDefaultCard,
   computeInvoiceMath,
   createInvoice,
-  invoiceRemainingCents,
-  parseUnpaidRenewalAction,
 } from "./billing.service";
 import { computeDiscountCents, findRecurringDiscountsForMember, stackedDiscountCents } from "./discount.service";
 import { applyPendingChangeIfDue } from "./portal-membership.service";
@@ -126,62 +125,46 @@ export type GenerateResult = {
   charged: string[];
   failed: Array<{ invoiceId: string; reason: string }>;
   skipped: Array<{ subscriptionId: string; reason: string }>;
-  /** Memberships ended at renewal because the previous invoice was never paid. */
+  /** Memberships ended at renewal because a second renewal in a row was never paid. */
   cancelledForNonPayment: Array<{ subscriptionId: string; invoiceId: string }>;
 };
 
 /**
- * Renewal-time check for an unpaid previous period. With the location's
- * `unpaidRenewalAction = CANCEL` (default) we make one last attempt on the card
- * on file and, if that fails too, void the invoice and end the membership —
- * so a member never accumulates stacked unpaid invoices. Returns the invoice we
- * acted on, or null when there was nothing outstanding / the policy is KEEP_OPEN.
+ * Renewal-time check for an unpaid previous period. Each unpaid renewal is normally
+ * cancelled the day before this one by the hourly job (missed-payment.service.ts);
+ * this is the same step, run here in case that job did not get to it, so a member
+ * never has two renewals owing at once.
+ *
+ * The first renewal missed is cancelled and this one is billed as usual. A second
+ * missed in a row ends the membership, and this one is not billed. The card is not
+ * tried again on the old invoice: its retries are over.
  */
 export async function handleUnpaidAtRenewal(
-  sub: Pick<SubForBilling, "id" | "memberId" | "locationId" | "location">,
+  sub: Pick<SubForBilling, "id">,
   billingDate: Date,
   opts: { actorId?: string } = {},
-): Promise<{ invoiceId: string; outcome: "recovered" | "cancelled" } | null> {
+): Promise<{ invoiceId: string; outcome: "voided" | "cancelled" } | null> {
   const prisma = getPrisma();
-  if (parseUnpaidRenewalAction(sub.location.unpaidRenewalAction) !== "CANCEL") return null;
-  const outstanding = await prisma.invoice.findFirst({
-    where: { subscriptionId: sub.id, status: { in: ["SCHEDULED", "PAST_DUE", "FAILED"] }, totalCents: { gt: 0 }, dueDate: { lt: startOfUtcDay(billingDate) } },
-    orderBy: { dueDate: "asc" },
-    select: { id: true, number: true, attemptCount: true, dueDate: true, lastFailureReason: true, totalCents: true, refundedCents: true },
-  });
-  if (!outstanding) return null;
+  const outstanding = (
+    await prisma.invoice.findMany({
+      where: { subscriptionId: sub.id, status: { in: ["SCHEDULED", "PAST_DUE", "FAILED"] }, totalCents: { gt: 0 }, dueDate: { lt: startOfUtcDay(billingDate) } },
+      orderBy: { dueDate: "asc" },
+      select: { id: true, subscriptionId: true, scheduledFor: true, description: true },
+    })
+  ).filter(isDuesInvoice);
+  if (!outstanding.length) return null;
 
-  // Last chance: the member may have fixed their card after the retry schedule ran out.
-  const hasCard = (await isSquareConfigured(sub.locationId)) && Boolean(await prisma.paymentMethod.findFirst({ where: { memberId: sub.memberId, status: { not: "EXPIRED" }, squareCardId: { not: null } }, select: { id: true } }));
-  if (hasCard) {
-    try {
-      await chargeInvoiceWithDefaultCard(outstanding.id, opts.actorId);
-      return { invoiceId: outstanding.id, outcome: "recovered" };
-    } catch (e) {
-      // Someone else is paying this invoice right now (or just did): that is not a failed payment,
-      // and must never end the membership. Leave it; the next run looks again.
-      if (e instanceof ChargeInProgressError) throw e;
-      const now = await prisma.invoice.findUnique({ where: { id: outstanding.id }, select: { status: true } });
-      if (now && ["PAID", "PARTIALLY_REFUNDED", "REFUNDED"].includes(now.status)) return { invoiceId: outstanding.id, outcome: "recovered" };
-      /* otherwise fall through to cancellation */
-    }
+  const { settleUnpaidInvoice } = await import("./missed-payment.service");
+  let last: { invoiceId: string; outcome: "voided" | "cancelled" } | null = null;
+  for (const inv of outstanding) {
+    const outcome = await settleUnpaidInvoice(inv.id, { actorId: opts.actorId });
+    // Someone is paying this invoice right now (or just did): that is not a missed payment,
+    // and must never end the membership. Leave it; the next run looks again.
+    if (outcome === "busy") throw new ChargeInProgressError();
+    if (outcome === "membership-cancelled") return { invoiceId: inv.id, outcome: "cancelled" };
+    if (outcome !== "not-open") last = { invoiceId: inv.id, outcome: "voided" };
   }
-
-  const fresh = await prisma.invoice.findUnique({ where: { id: outstanding.id }, select: { attemptCount: true, lastFailureReason: true } });
-  const attempts = fresh?.attemptCount ?? outstanding.attemptCount;
-  const reason = fresh?.lastFailureReason ?? outstanding.lastFailureReason ?? "no card on file";
-  const { cancelNowAndRefund } = await import("./membership.service");
-  await cancelNowAndRefund(
-    {
-      subscriptionId: sub.id,
-      reason: "Non-payment",
-      notes: `Invoice #${outstanding.number} (due ${outstanding.dueDate.toISOString().slice(0, 10)}) was still unpaid at renewal after ${attempts} attempt${attempts === 1 ? "" : "s"} — ${reason}. Invoice voided automatically.`,
-      refundLastPayment: false,
-      nonPayment: { unpaidCents: invoiceRemainingCents(outstanding) },
-    },
-    opts.actorId,
-  );
-  return { invoiceId: outstanding.id, outcome: "cancelled" };
+  return last;
 }
 
 /**
@@ -311,7 +294,7 @@ export async function generateDueInvoices(now = new Date(), opts?: { subscriptio
     }
 
     try {
-      // Previous period still unpaid? Last try on the card, otherwise void it and end the membership.
+      // Previous period still unpaid? It is cancelled; a second one in a row ends the membership.
       const unpaid = await handleUnpaidAtRenewal(sub, billingDate, { actorId: opts?.actorId });
       if (unpaid?.outcome === "cancelled") {
         result.cancelledForNonPayment.push({ subscriptionId: sub.id, invoiceId: unpaid.invoiceId });

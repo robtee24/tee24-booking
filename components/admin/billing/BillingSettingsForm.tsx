@@ -4,6 +4,7 @@ import React from "react";
 import { useRouter } from "next/navigation";
 import { Input, Select, useToast } from "@/components/ui";
 import { Field, SettingsSection, Toggle } from "@/components/admin/location-settings/SettingsSection";
+import { MAX_RETRY_SPAN_DAYS } from "@/lib/retry-rules";
 
 export type BillingSettingsValues = {
   currency: string;
@@ -99,7 +100,7 @@ function retryScheduleSummary(raw: string): string {
   return `due date, then day ${offsets.join(", ")}`;
 }
 
-/** General (currency + card surcharge) and dunning (retry schedule, late fee, overdue block) sections. */
+/** General (currency + card surcharge) and dunning (retry schedule, late fee) sections. */
 export function BillingSettingsForm({ slug, settings, canEdit = true }: { slug: string; settings: BillingSettingsValues; canEdit?: boolean }) {
   const router = useRouter();
   const { toast } = useToast();
@@ -110,8 +111,6 @@ export function BillingSettingsForm({ slug, settings, canEdit = true }: { slug: 
     surcharge: (settings.cardSurchargeBps / 100).toFixed(2),
     retryDays: settings.dunningRetryDays.join(", "),
     lateFee: (settings.lateFeeCents / 100).toFixed(2),
-    blockDays: settings.overdueBlockDays != null ? String(settings.overdueBlockDays) : "",
-    unpaidRenewalAction: settings.unpaidRenewalAction,
   });
 
   function reset() {
@@ -120,8 +119,6 @@ export function BillingSettingsForm({ slug, settings, canEdit = true }: { slug: 
       surcharge: (settings.cardSurchargeBps / 100).toFixed(2),
       retryDays: settings.dunningRetryDays.join(", "),
       lateFee: (settings.lateFeeCents / 100).toFixed(2),
-      blockDays: settings.overdueBlockDays != null ? String(settings.overdueBlockDays) : "",
-      unpaidRenewalAction: settings.unpaidRenewalAction,
     });
     setEditing(null);
   }
@@ -136,12 +133,12 @@ export function BillingSettingsForm({ slug, settings, canEdit = true }: { slug: 
         patch = { currency: draft.currency, cardSurchargeBps: bps };
       } else if (section === "dunning") {
         const days = draft.retryDays.split(/[,\s]+/).map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0);
-        if (days.length === 0) throw new Error("Enter at least one retry day, e.g. 1, 3, 7");
+        if (days.length === 0) throw new Error("Enter at least one retry day, e.g. 3, 7, 10");
+        const span = days.reduce((sum, d) => sum + d, 0);
+        if (span > MAX_RETRY_SPAN_DAYS) throw new Error(`Retries have to finish within ${MAX_RETRY_SPAN_DAYS} days of the first decline, so they are over before the next renewal. These add up to ${span} days.`);
         const lateFeeCents = Math.round(Number(draft.lateFee) * 100);
         if (!Number.isFinite(lateFeeCents) || lateFeeCents < 0) throw new Error("Late fee must be zero or positive");
-        const blockDays = draft.blockDays.trim() === "" ? null : Math.round(Number(draft.blockDays));
-        if (blockDays != null && (!Number.isFinite(blockDays) || blockDays < 0)) throw new Error("Block days must be zero or positive");
-        patch = { dunningRetryDays: days, lateFeeCents, overdueBlockDays: blockDays, unpaidRenewalAction: draft.unpaidRenewalAction };
+        patch = { dunningRetryDays: days, lateFeeCents };
       }
       await patchSettings(slug, patch);
       toast({ tone: "success", title: "Billing settings saved" });
@@ -158,7 +155,7 @@ export function BillingSettingsForm({ slug, settings, canEdit = true }: { slug: 
     <>
       <SettingsSection
         title="Failed payments & retries"
-        description="What happens when a card is declined. The first attempt is on the due date; each retry is texted/emailed to the member and access is blocked while an invoice is past due. A new default card is charged immediately."
+        description="What happens when a card is declined. Door access comes off straight away and the member gets one text and one email: the payment failed, access has been removed, the card will be retried, and where to update the card or cancel. Retries are silent, and access comes back as soon as a payment goes through (a new default card is charged immediately). A payment still unpaid the day before the next renewal is cancelled; a second renewal missed in a row ends the membership. Nothing stays unpaid for more than 30 days."
         editing={editing === "dunning"}
         onEdit={() => setEditing("dunning")}
         onCancel={reset}
@@ -168,20 +165,15 @@ export function BillingSettingsForm({ slug, settings, canEdit = true }: { slug: 
       >
         {editing === "dunning" ? (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Input label="Retry after (days between attempts)" value={draft.retryDays} onChange={(e) => setDraft((d) => ({ ...d, retryDays: e.target.value }))} hint={`e.g. 3, 5, 7, 7 → ${retryScheduleSummary(draft.retryDays)}`} />
-            <Select label="Still unpaid at the next renewal" value={draft.unpaidRenewalAction} onChange={(e) => setDraft((d) => ({ ...d, unpaidRenewalAction: e.target.value as "CANCEL" | "KEEP_OPEN" }))} hint="One final charge is attempted first. Cancelling voids the unpaid invoice so members never stack up multiple open invoices.">
-              <option value="CANCEL">Void the invoice and cancel the membership</option>
-              <option value="KEEP_OPEN">Keep the invoice open and bill the next period too</option>
-            </Select>
-            <Input label="Late fee" type="number" min={0} step="0.01" prefix="$" value={draft.lateFee} onChange={(e) => setDraft((d) => ({ ...d, lateFee: e.target.value }))} hint="Added once, after the final retry fails. 0 = none." />
-            <Input label="Block access after (days)" type="number" min={0} value={draft.blockDays} onChange={(e) => setDraft((d) => ({ ...d, blockDays: e.target.value }))} placeholder="Immediately" hint="Grace period before door access is disabled for an overdue member." />
+            <Input label="Retry after (days between attempts)" value={draft.retryDays} onChange={(e) => setDraft((d) => ({ ...d, retryDays: e.target.value }))} hint={`e.g. 3, 7, 10 → ${retryScheduleSummary(draft.retryDays)}. All retries have to fall within ${MAX_RETRY_SPAN_DAYS} days.`} />
+            <Input label="Late fee" type="number" min={0} step="0.01" prefix="$" value={draft.lateFee} onChange={(e) => setDraft((d) => ({ ...d, lateFee: e.target.value }))} hint="Added once, after the last retry fails. 0 = none." />
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
             <Field label="Attempts" value={`${settings.dunningRetryDays.length + 1} total — ${retryScheduleSummary(settings.dunningRetryDays.join(","))}`} />
-            <Field label="Unpaid at renewal" value={settings.unpaidRenewalAction === "CANCEL" ? "Void invoice & cancel membership" : "Keep open, bill next period"} />
+            <Field label="Still unpaid the day before the next renewal" value="Payment cancelled. Second time in a row: membership ends" />
             <Field label="Late fee" value={settings.lateFeeCents > 0 ? `$${(settings.lateFeeCents / 100).toFixed(2)}` : "None"} />
-            <Field label="Access block" value={settings.overdueBlockDays == null || settings.overdueBlockDays === 0 ? "Immediately when overdue" : `${settings.overdueBlockDays} days after due`} />
+            <Field label="Door access" value="Off as soon as a payment fails, back on when it is paid" />
           </div>
         )}
       </SettingsSection>

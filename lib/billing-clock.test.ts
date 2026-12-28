@@ -57,9 +57,26 @@ describe("timeOfDayPhrase", () => {
 describe("the failed payment text", () => {
   const sms = systemTemplateFor("payment.failed")!.sms;
 
-  it("is a heads up with a way to fix it or leave, not a demand", () => {
+  it("says the payment failed, door access has been removed, the card will be retried, and where to fix it or cancel", () => {
     const text = renderSystemTemplate(sms.body, { ...SAMPLE_MEMBER_VARS, first_name: "Kirk", time_of_day: "this morning", portal_url: "https://clubhouse.tee24.golf/portal" });
-    expect(text).toBe("Hi Kirk, we wanted to give you a heads up that your Tee24 payment failed this morning. You can update your card or cancel your membership here: https://clubhouse.tee24.golf/portal");
+    expect(text).toBe(
+      "Hi Kirk, your Tee24 payment failed this morning and your door access has been removed. " +
+        "We will retry your card, and your access comes back as soon as a payment goes through. " +
+        "Update your card: https://clubhouse.tee24.golf/portal/billing Or cancel your membership: https://clubhouse.tee24.golf/portal/membership",
+    );
+  });
+
+  it("the email says the same, with both links", () => {
+    const email = systemTemplateFor("payment.failed")!.email;
+    const vars = { ...SAMPLE_MEMBER_VARS, first_name: "Kirk", amount: "$100.00", time_of_day: "this morning", portal_url: "https://clubhouse.tee24.golf/portal" };
+    expect(renderSystemTemplate(email.subject, vars)).toBe("Action needed: your payment of $100.00 failed");
+    const html = renderSystemTemplate(email.body, vars, { html: true });
+    expect(html).toContain("Your payment of <strong>$100.00</strong> didn't go through this morning, so your door access is off until it is paid.");
+    expect(html).toContain("We will retry your card");
+    expect(html).toContain('<a href="https://clubhouse.tee24.golf/portal/billing">');
+    expect(html).toContain('cancel your membership here: <a href="https://clubhouse.tee24.golf/portal/membership">');
+    // Nothing left over from the old wording that had no value to fill it (the card's last four digits).
+    expect(html).not.toContain("card ending");
   });
 
   it("is on by default and only uses merge fields the editor offers", () => {

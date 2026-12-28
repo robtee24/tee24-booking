@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { getCurrentMember, getMemberSession } from "@/lib/member-session";
 import { Eye, AlertOctagon, LogOut } from "lucide-react";
@@ -12,7 +13,10 @@ export default async function PortalLayout({ children }: { children: React.React
   const member = await getCurrentMember();
 
   if (!member) {
-    redirect("/portal/login");
+    // Back to the page they asked for once they have signed in (proxy.ts passes it along).
+    const asked = (await headers()).get("x-tee24-portal-path") ?? "";
+    const next = /^\/portal\/(?!login)[\w\-/?=&%.]*$/.test(asked) ? asked : "";
+    redirect(next ? `/portal/login?next=${encodeURIComponent(next)}` : "/portal/login");
   }
 
   // Added to a family with only a mobile number: they fill in their own details before anything else.

@@ -71,7 +71,7 @@ export default async function KisiSettingsPage({ params }: { params: Promise<{ s
         <CardHeader title="Auto-sync rules" subtitle="When a member's access changes." />
         <ul className="mt-3 list-disc space-y-1 pl-6 text-apple-sm text-apple-text-secondary">
           <li><strong>Enable:</strong> on signup success, payment recovery, unfreeze, reactivation, doc signed.</li>
-          <li><strong>Disable:</strong> on payment failed past grace, freeze start, doc expired, membership cancelled, chargeback.</li>
+          <li><strong>Disable:</strong> as soon as a payment fails (back on when it is paid), freeze start, doc expired, membership cancelled, chargeback.</li>
           <li>All transitions are audit-logged. Manual overrides require <code>kisi.override</code> permission.</li>
         </ul>
       </Card>

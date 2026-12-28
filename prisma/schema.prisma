@@ -142,7 +142,7 @@ model Location {
   currency            String @default("USD")
   taxRateBps          Int    @default(0) // basis points, 825 = 8.25%
   cardSurchargeBps    Int    @default(0)
-  dunningRetryDays    Json? // e.g. [3, 5, 7, 7] → 5 attempts inside a month
+  dunningRetryDays    Json? // e.g. [3, 7, 10] → the first charge and 3 retries, on days 0, 3, 10 and 20
   lateFeeCents        Int    @default(0)
   overdueBlockDays    Int? // null = never block access for overdue invoices
   // What happens when an invoice is still unpaid at the next renewal:
@@ -685,6 +685,10 @@ model MembershipSubscription {
   // Renewals skip the location's card surcharge (memberships carried over from
   // GymDesk keep the amount they were paying there).
   cardSurchargeExempt Boolean   @default(false)
+  // Renewals in a row that were never paid and were cancelled the day before the next one.
+  // Back to 0 when a renewal is paid; at 2 the membership ends (services/missed-payment.service.ts).
+  // Door access stays off while it is above 0.
+  missedRenewals      Int       @default(0)
   cancelRequestedAt   DateTime?
   cancelRequestReason String?
   // The stay-with-us offer shown when the member asked to cancel: when it was answered,
@@ -847,6 +851,9 @@ model Invoice {
   attemptCount      Int       @default(0)
   nextRetryAt       DateTime?
   lastFailureReason String?
+  // When the member was told this payment failed. They are told once per invoice:
+  // the retries that follow are silent.
+  failureNoticeAt   DateTime?
   payToken          String?   @unique @default(cuid())
 
   createdAt DateTime @default(now())

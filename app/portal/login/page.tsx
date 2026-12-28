@@ -60,7 +60,7 @@ function LoginInner() {
       const res = await fetch("/api/portal/auth/otp/verify", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ phone, code: c }) });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(json.error ?? "Invalid code");
-      router.replace(next.startsWith("/") ? next : "/portal");
+      router.replace(next.startsWith("/") && !next.startsWith("//") ? next : "/portal");
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Invalid code");

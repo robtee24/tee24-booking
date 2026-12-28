@@ -26,7 +26,7 @@
 import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
 import { adminNotify } from "@/lib/admin-notify";
-import { applyAccessState, computeDesiredAccessState } from "@/lib/access-sync";
+import { applyAccessState, computeDesiredAccessState, syncAccessForPayer } from "@/lib/access-sync";
 import { emitMemberEvent } from "@/lib/events";
 import { sendEmail } from "@/lib/notify";
 import { adminRoutes } from "@/lib/admin/routes";
@@ -60,6 +60,8 @@ import { settleAfterGuestPassStarted } from "@/services/member-standing.service"
 import { takenByGymDesk } from "@/lib/gymdesk-payment-match";
 import { LAST_CARD_MESSAGE, cardExpired, validCardWhere } from "@/lib/card-health";
 import { linkGymDeskCharge } from "@/services/gymdesk-payment-link.service";
+import { isDuesInvoice } from "@/lib/dues-invoice";
+import { MAX_RETRY_SPAN_DAYS } from "@/lib/retry-rules";
 
 // ---------------------------------------------------------------------------
 // Money helpers
@@ -358,6 +360,8 @@ export async function onInvoicePaid(
         renewed = true;
       }
       if (isRecurringMembership(sub.billingCadence, sub.plan.productType)) {
+        // A renewal that is paid clears a missed one: the door comes back on below.
+        if (sub.missedRenewals > 0 && isDuesInvoice(inv)) data.missedRenewals = 0;
         if (!sub.paidThroughDate || sub.paidThroughDate < paidThrough) data.paidThroughDate = paidThrough;
         if (!sub.nextInvoiceDate || sub.nextInvoiceDate <= periodStart) data.nextInvoiceDate = paidThrough;
       } else {
@@ -538,7 +542,14 @@ async function locationSlug(locationId: string): Promise<string> {
   return slug;
 }
 
-/** Record a failed attempt and schedule the next dunning retry. */
+/**
+ * Record a failed attempt and schedule the next retry.
+ *
+ * Door access comes off straight away, for the member and anyone on their family
+ * plan. The member is told once per invoice, by the first failure: that message
+ * says the payment failed, door access has been removed and the card will be
+ * retried. The retries that follow are silent.
+ */
 export async function onInvoiceChargeFailed(
   invoiceId: string,
   opts: { reason: string; chargeId?: string | null; actorId?: string | null },
@@ -571,8 +582,8 @@ export async function onInvoiceChargeFailed(
     data: { invoiceId: inv.id, attemptCount },
   });
 
-  const desired = await computeDesiredAccessState(inv.memberId);
-  void applyAccessState(inv.memberId, desired);
+  // No separate "door access is off" message for the payer: the one below says so.
+  await syncAccessForPayer(inv.memberId, { announce: false });
 
   await emitMemberEvent("payment.failed", {
     memberId: inv.memberId,
@@ -580,8 +591,9 @@ export async function onInvoiceChargeFailed(
     organizationId: inv.organizationId,
     refs: { invoiceId: inv.id, subscriptionId: inv.subscriptionId ?? undefined, chargeId: opts.chargeId ?? undefined },
     actorAdminId: opts.actorId ?? null,
+    channels: await failedPaymentChannels(inv),
     vars: {
-      amount: (invoiceRemainingCents(inv) / 100).toFixed(2),
+      amount: `$${(invoiceRemainingCents(inv) / 100).toFixed(2)}`,
       invoiceNumber: inv.number,
       reason: opts.reason,
       attempt: attemptCount,
@@ -590,6 +602,23 @@ export async function onInvoiceChargeFailed(
       firstName: inv.member.firstName,
     },
   });
+}
+
+const SILENT = { email: false, sms: false } as const;
+
+/**
+ * Which of the "payment failed" messages go out for this failure. Both, the first
+ * time this invoice fails; neither after that. Whoever asks first is the one that
+ * sends it, so a retry and a staff charge at the same moment still send one.
+ *
+ * Someone whose first payment is declined on the signup form is looking at the
+ * decline, and has no door access to lose or membership to cancel yet, so they get
+ * the email (which has the link to try another card) and not the text.
+ */
+export async function failedPaymentChannels(inv: { id: string; description?: string | null }): Promise<{ email?: boolean; sms?: boolean } | undefined> {
+  const first = (await getPrisma().invoice.updateMany({ where: { id: inv.id, failureNoticeAt: null }, data: { failureNoticeAt: new Date() } })).count > 0;
+  if (!first) return SILENT;
+  return isSignupInvoice(inv) ? { sms: false } : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -2130,8 +2159,8 @@ export type BillingSettings = {
   unpaidRenewalAction: UnpaidRenewalAction;
 };
 
-/** Attempt 1 on the due date, then +3, +5, +7, +7 days → 5 attempts, all inside a monthly cycle (days 0/3/8/15/22). */
-export const DEFAULT_DUNNING_RETRY_DAYS = [3, 5, 7, 7];
+/** The first charge on the due date, then 3 retries: 3, 7 and 10 days apart, so on days 3, 10 and 20. */
+export const DEFAULT_DUNNING_RETRY_DAYS = [3, 7, 10];
 
 export function parseUnpaidRenewalAction(v: unknown): UnpaidRenewalAction {
   return v === "KEEP_OPEN" ? "KEEP_OPEN" : "CANCEL";
@@ -2163,7 +2192,14 @@ export async function updateBillingSettings(locationId: string, patch: Partial<B
   if (patch.currency !== undefined) data.currency = String(patch.currency).toUpperCase().slice(0, 3) || "USD";
   if (patch.taxRateBps !== undefined) data.taxRateBps = clampInt(patch.taxRateBps, 0, 5000);
   if (patch.cardSurchargeBps !== undefined) data.cardSurchargeBps = clampInt(patch.cardSurchargeBps, 0, 1000);
-  if (patch.dunningRetryDays !== undefined) data.dunningRetryDays = parseDunningRetryDays(patch.dunningRetryDays);
+  if (patch.dunningRetryDays !== undefined) {
+    const days = parseDunningRetryDays(patch.dunningRetryDays);
+    const span = days.reduce((sum, d) => sum + d, 0);
+    if (span > MAX_RETRY_SPAN_DAYS) {
+      throw new Error(`Retries have to finish within ${MAX_RETRY_SPAN_DAYS} days of the first decline, so they are over before the next renewal. These add up to ${span} days.`);
+    }
+    data.dunningRetryDays = days;
+  }
   if (patch.lateFeeCents !== undefined) data.lateFeeCents = clampInt(patch.lateFeeCents, 0, 100_000);
   if (patch.overdueBlockDays !== undefined) data.overdueBlockDays = patch.overdueBlockDays == null ? null : clampInt(patch.overdueBlockDays, 0, 365);
   if (patch.unpaidRenewalAction !== undefined) data.unpaidRenewalAction = parseUnpaidRenewalAction(patch.unpaidRenewalAction);

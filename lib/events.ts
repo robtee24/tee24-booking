@@ -20,7 +20,7 @@ export type MemberEventKind =
   | "membership.renewed"
   | "membership.cancel-scheduled"
   | "membership.cancelled"
-  | "membership.cancelled-nonpayment" // ended automatically: previous invoice unpaid at renewal
+  | "membership.cancelled-nonpayment" // ended automatically: a second renewal in a row went unpaid
   | "membership.frozen"
   | "membership.resumed"
   | "membership.freeze-scheduled"

@@ -130,8 +130,11 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ id: string
           }
         } catch (e) {
           chargeError = e instanceof Error ? e.message : "Charge failed";
+          // The declined charge has already told the member (onInvoiceChargeFailed), once. This
+          // records what staff were charging for; it must not send them a second message.
           void emitMemberEvent("payment.failed", {
             memberId: id, locationId: g.member.locationId, organizationId: g.member.organizationId, actorAdminId: g.admin.id,
+            channels: { email: false, sms: false },
             refs: { invoiceId: invoice.id }, vars: { amountCents: invoice.totalCents, description, error: chargeError },
           });
         }

@@ -21,6 +21,9 @@ const PUBLIC_ADMIN_PATHS = new Set([
 // address bar, cookies and shared links all agree. API routes are untouched.
 const MEMBER_PATHS = /^\/(signup|signup-staging|daypass|pay|sign|portal|gift|redeem)(\/.*)?$/;
 
+/** Request header carrying the portal page that was asked for (see app/portal/(app)/layout.tsx). */
+const PORTAL_PATH_HEADER = "x-tee24-portal-path";
+
 function memberHostRedirect(request: NextRequest): NextResponse | null {
   const target = (process.env.MEMBER_BASE_URL || "").trim().replace(/\/+$/, "");
   if (!target) return null;
@@ -50,6 +53,14 @@ export async function proxy(request: NextRequest) {
 
   const isApi = ADMIN_API_PATHS.test(pathname);
   if (!isApi && !ADMIN_PAGE_PATHS.test(pathname)) {
+    // The portal is told which page was asked for, so a member who has to sign in first
+    // (a link in a text, say) lands on that page afterwards and not on the home page.
+    // Always set here, so it is never whatever the browser sent.
+    if (pathname.startsWith("/portal/")) {
+      const headers = new Headers(request.headers);
+      headers.set(PORTAL_PATH_HEADER, `${pathname}${request.nextUrl.search}`);
+      return NextResponse.next({ request: { headers } });
+    }
     return NextResponse.next();
   }
 
