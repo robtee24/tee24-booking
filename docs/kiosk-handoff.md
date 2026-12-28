@@ -630,7 +630,7 @@ Minutes after 1.5.11 was promoted the owner asked to see the five-minutes-left m
 
 **Not tested:** nothing on Windows or on a bay. The repeat-offer fix is in `poller.ts`, which is not covered by tests (it needs Electron); it was found and fixed by reading the code, and the production numbers fit it. **To confirm on a bay:** after an extension, `main.log` should show the modal again five minutes before the new end, and `AuditLog` (`booking.extend`) should start to show the same `entityId` more than once.
 
-### League: the bay reads players' rows whatever is beside or around them; a row with no name can still be scored (kiosk 1.5.13 and server, 27 Dec 2026, owner's request — **RELEASE_LINE**)
+### League: the bay reads players' rows whatever is beside or around them; a row with no name can still be scored (kiosk 1.5.13 and server, 27 Dec 2026, owner's request — **promoted to the bays the same evening at 11:08 PM ET on the owner's instruction ("fix the reader, build it and deploy"), without a test-PC run; not yet seen to read a real GSPro card**)
 
 The owner asked for the reader to be fixed, built and deployed. Why the real card of 27 Dec gave no scores: the second read (1.5.10) went over Hole and Par and over **neither player's row**. It took a row for a player's only when a name started at the label column; on the real screen one name came back with what is drawn left of it ("{2B ROGER", 40 px left of the labels) and the other did not come back at all.
 
@@ -656,7 +656,9 @@ The owner asked for the reader to be fixed, built and deployed. Why the real car
 - Nothing was run on a bay or on the test PC (offline since 24 Dec). The JPEG step is Electron code (`nativeImage`), the same call the alert screenshot has used since 1.5.6, but this path was not run.
 - Nine-hole cards (the column rule allows for them; no picture of one exists).
 
-RELEASE_PARA
+**Release, 27 Dec.** Server part live with commit `e7d3aed` (Vercel deploy succeeded about 11:06 PM ET; no runtime errors in the half hour around it). Kiosk built from tag `kiosk-v1.5.13` as a pre-release at 11:08 PM ET and promoted straight away: `gh release edit kiosk-v1.5.13 --prerelease=false --latest`. At that moment 24 kiosks were registered: 23 on 1.5.10 (20 online) and 1 on 1.5.12, none reporting a blocked update; so most bays go from 1.5.10 straight to 1.5.13 and get the sign-out question and the new More-time modal with it. The bays take it at their next check (start-up, every 6 hours, idle close) or when someone presses New Update Available. To go back: `gh release edit kiosk-v1.5.12 --latest`; a bay already on 1.5.13 does not go down a version by itself.
+
+**To confirm on a bay** (the league's first week opened 28 Dec): `main.log` of a bay that submits should show `[league] captured scorecard … rows HOLE 20/20 in 2, PAR 21/21 in 2, <name or ?> 21/21 in …` with one entry per player on the card, then `[league] screenshot to send: JPEG … KB`. Server side: a saved `LeagueScore` with its `imageId` (mime `image/jpeg`), or a `LeaguePendingCard` whose `reason` says what was missing; the Vercel log line `[league] submit could not read a card, kept for staff` is followed by the whole read.
 
 ### Remote-support server (deployed 27 Oct 2026)
 
