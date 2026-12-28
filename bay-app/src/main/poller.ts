@@ -568,8 +568,9 @@ async function closeToHome(why: string): Promise<void> {
 
 /**
  * "Yes, sign me out" on the confirmation that the Sign Out buttons open (the
- * game strip, the home screen while someone is still signed in, and "Not you?"
- * on the sign-in summary): sign the member out on the server, which frees them
+ * game strip, and the home screen while someone is still signed in), and
+ * "Not you? Sign out" on the welcome modal right after signing in, which does
+ * not ask (owner, 27 Dec 2026): sign the member out on the server, which frees them
  * to use another bay and cancels what is left of the time they reserved here,
  * and close everything back to the home screen, the same close the inactivity
  * timeout does (closeSession: GSPro, the launch monitor, the GolfIn Launcher).
@@ -762,9 +763,17 @@ export async function extendReservation(minutes: number) {
   }
 }
 
-/** "No thanks", or closing the "you're extended" note. */
+/**
+ * "No thanks", or closing the "you're extended" note.
+ *
+ * Only "No thanks" declines anything. The note carries the reservation's NEW
+ * end, and up to 1.5.11 closing it ("Back to the game") marked that end as
+ * declined too, so nobody who pressed it was asked again five minutes before
+ * their added time ran out (27 Dec 2026: 188 extensions in 14 days, not one
+ * reservation extended twice).
+ */
 export function extendDismiss(): { ok: true } {
-  if (state.extend) declinedExtension.add(extensionKey(state.extend));
+  if (state.extend && !state.extend.extendedTo) declinedExtension.add(extensionKey(state.extend));
   extended = null;
   evaluate();
   publish();

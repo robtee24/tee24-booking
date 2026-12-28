@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { kiosk, isErr, formatCountdown, formatTime, bookingName } from '../shared/bridge';
-import { reservationSignOutEnds } from '../shared/signout';
 import type { Booking, KioskState, SignInPrompt, SignInDuration, SignInReady, SessionPlayers } from '../shared/types';
 import { PhonePad, durationLabel, dollars } from '../shared/PhonePad';
 import { Qr } from '../shared/Qr';
@@ -212,7 +211,6 @@ function Summary({ result, tz, state }: { result: SignInReady; tz?: string; stat
   const [err, setErr] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [confirmGuest, setConfirmGuest] = useState(false);
-  const [confirmOut, setConfirmOut] = useState(false);
   const { session, booking, players, created } = result;
   const zone = result.timezone || tz;
   const bay = `Bay ${state.settings.bayNumber ?? ''}`.trim();
@@ -224,15 +222,7 @@ function Summary({ result, tz, state }: { result: SignInReady; tz?: string; stat
     setErr(null);
     setNote(null);
     setConfirmGuest(false);
-    setConfirmOut(false);
   }, [session.id]);
-
-  /** "Not you? Sign out": asks first when it would cancel time on a reservation (the same rule as the Sign Out button). */
-  function signOut() {
-    const ends = reservationSignOutEnds(session, booking, Date.now() + state.serverOffsetMs);
-    if (ends && !confirmOut) return setConfirmOut(true);
-    void kiosk.signOut();
-  }
 
   async function addMember() {
     const digits = phone.replace(/\D/g, '');
@@ -340,31 +330,14 @@ function Summary({ result, tz, state }: { result: SignInReady; tz?: string; stat
           </>
         )}
       </div>
-      {confirmOut && booking ? (
-        <>
-          <div style={{ margin: '0 32px 4px', textAlign: 'center', fontSize: 20, color: 'var(--text)' }}>
-            Signing out cancels {created ? 'the reservation that was just made for you' : 'the rest of your reservation'} (until <b>{formatTime(booking.end, zone)}</b>) and opens the bay for the
-            next member.
-          </div>
-          <div className="modal-foot signout-foot">
-            <button className="btn btn-lg" onClick={() => setConfirmOut(false)}>
-              No, stay signed in
-            </button>
-            <button className="btn btn-primary btn-lg" onClick={signOut}>
-              Yes, sign me out and cancel my remaining time
-            </button>
-          </div>
-        </>
-      ) : (
-        <div className="modal-foot" style={{ justifyContent: 'space-between' }}>
-          <button className="btn btn-ghost" disabled={busy} onClick={signOut}>
-            Not {session.firstName}? Sign out
-          </button>
-          <button className="btn btn-primary btn-lg" disabled={busy} onClick={() => kiosk.sessionDone(true)}>
-            <PlayIcon size={22} /> Start playing
-          </button>
-        </div>
-      )}
+      <div className="modal-foot" style={{ justifyContent: 'space-between' }}>
+        <button className="btn btn-ghost" disabled={busy} onClick={() => kiosk.signOut()}>
+          Not {session.firstName}? Sign out
+        </button>
+        <button className="btn btn-primary btn-lg" disabled={busy} onClick={() => kiosk.sessionDone(true)}>
+          <PlayIcon size={22} /> Start playing
+        </button>
+      </div>
     </div>
   );
 }

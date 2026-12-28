@@ -5,27 +5,30 @@ import { durationLabel } from '../shared/PhonePad';
 import { CheckIcon } from '../shared/Icons';
 
 /**
- * "You have 5 minutes left on your reservation. Would you like to extend?"
+ * "Your reservation ends in 5 minutes. Would you like to extend?"
  *
  * Shown by main with five minutes left on the reservation being played, when
  * there is room after it. The server sends what can be added: 15 minute steps,
- * up to three hours more or up to the next reservation on the bay. The time is
- * chosen with the − and + buttons, and the new end time is always on screen.
+ * up to three hours more or up to the next reservation on the bay.
+ *
+ * Every choice is on screen at once, each with the time it runs to, and one
+ * press adds it (the same layout as "How long would you like to play?" at
+ * sign-in). Up to 1.5.11 this was a − / + stepper that started at 30 minutes:
+ * four extensions in five were exactly that, and the owner asked for it to be
+ * plain that more can be added (27 Dec 2026).
  *
  * "No thanks" changes nothing. Once time is added the modal says until when,
  * and closes by itself.
  */
 export function ExtendFlow({ prompt, now, tz, bayNumber }: { prompt: ExtendPrompt; now: number; tz?: string; bayNumber: number | null }) {
   const { options } = prompt;
-  const [minutes, setMinutes] = useState<number | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<number | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   // A new question (the reservation has a new end) starts from the top.
   useEffect(() => {
-    setMinutes(null);
     setErr(null);
-    setBusy(false);
+    setBusy(null);
   }, [prompt.bookingId, prompt.end]);
 
   if (prompt.extendedTo) {
@@ -44,52 +47,44 @@ export function ExtendFlow({ prompt, now, tz, bayNumber }: { prompt: ExtendPromp
   }
   if (!options.length) return null;
 
-  // Half an hour to start with, when there is room for it. What can be added may shrink while the
-  // modal is up (someone reserves the bay): the choice then drops to the most that is left.
-  const fallback = (options.find((o) => o.minutes === 30) ?? options[0]).minutes;
-  const wanted = minutes ?? fallback;
-  const index = Math.max(0, options.reduce((best, o, i) => (o.minutes <= wanted ? i : best), 0));
-  const choice = options[index];
   const most = options[options.length - 1];
   const left = new Date(prompt.end).getTime() - now;
   const minsLeft = Math.max(1, Math.ceil(left / 60_000));
 
-  async function extend() {
+  async function extend(minutes: number) {
     if (busy) return;
-    setBusy(true);
+    setBusy(minutes);
     setErr(null);
     // On success main swaps this for the "you're extended" note above.
-    const r = await kiosk.extendReservation(choice.minutes);
-    setBusy(false);
+    const r = await kiosk.extendReservation(minutes);
+    setBusy(null);
     if (isErr(r)) setErr(r.error);
   }
 
   return (
-    <div className="modal">
+    <div className="modal modal-extend">
       <div className="modal-head" style={{ textAlign: 'center' }}>
         <div className="eyebrow">{bayNumber ? `Bay ${bayNumber} · ` : ''}Your reservation ends at {formatTime(prompt.end, tz)}</div>
-        <h1>You have {minsLeft} {minsLeft === 1 ? 'minute' : 'minutes'} left on your reservation</h1>
+        <h1>Your reservation ends in {minsLeft} {minsLeft === 1 ? 'minute' : 'minutes'}</h1>
         <p>
-          Would you like to extend?{' '}
+          Would you like to extend? Choose how much time to add.{' '}
           {prompt.next
             ? `${bookingName(prompt.next)} has this bay at ${formatTime(prompt.next.start, tz)}, so you can add up to ${durationLabel(most.minutes)}.`
-            : `You can add up to ${durationLabel(most.minutes)}.`}
+            : options.length > 1
+              ? `You can add up to ${durationLabel(most.minutes)}.`
+              : ''}
         </p>
       </div>
       <div className="modal-body" style={{ textAlign: 'center' }}>
-        <div className="stepper">
-          <button className="stepper-btn" aria-label="15 minutes less" disabled={busy || index === 0} onClick={() => { setErr(null); setMinutes(options[index - 1].minutes); }}>
-            −
-          </button>
-          <div className="stepper-value">
-            <strong>{durationLabel(choice.minutes)}</strong>
-            <span>
-              play until <b>{formatTime(choice.end, tz)}</b>
-            </span>
-          </div>
-          <button className="stepper-btn" aria-label="15 minutes more" disabled={busy || index === options.length - 1} onClick={() => { setErr(null); setMinutes(options[index + 1].minutes); }}>
-            +
-          </button>
+        <div className={`dur-grid${options.length > 6 ? ' dur-grid-4' : ''}`}>
+          {options.map((o) => (
+            <button key={o.minutes} className="dur" disabled={busy !== null} onClick={() => extend(o.minutes)}>
+              <strong>{busy === o.minutes ? <span className="spinner" /> : `+ ${durationLabel(o.minutes)}`}</strong>
+              <span>
+                play until <b>{formatTime(o.end, tz)}</b>
+              </span>
+            </button>
+          ))}
         </div>
         <div className="tiny" style={{ marginTop: 14 }}>
           {formatCountdown(left)} left on your reservation
@@ -97,11 +92,8 @@ export function ExtendFlow({ prompt, now, tz, bayNumber }: { prompt: ExtendPromp
         {err && <div className="error modal-error">{err}</div>}
       </div>
       <div className="modal-foot" style={{ justifyContent: 'center' }}>
-        <button className="btn btn-lg" disabled={busy} onClick={() => kiosk.extendDismiss()}>
+        <button className="btn btn-lg" disabled={busy !== null} onClick={() => kiosk.extendDismiss()}>
           No thanks
-        </button>
-        <button className="btn btn-primary btn-lg" disabled={busy} onClick={extend}>
-          {busy ? <span className="spinner" /> : null} Add {durationLabel(choice.minutes)}
         </button>
       </div>
     </div>
