@@ -209,7 +209,7 @@ async function dispatchSquareEvent(event: SquareEvent): Promise<void> {
           memberId: pm.memberId,
           locationId: pm.member.locationId,
           organizationId: pm.member.organizationId,
-          vars: { brand: card.card_brand ?? pm.brand ?? "Card", last4: card.last_4 ?? pm.last4 ?? "", reason: disabled ? "disabled" : "expired" },
+          vars: { brand: card.card_brand ?? pm.brand ?? "Card", last4: card.last_4 ?? pm.last4 ?? "", cardLast4: card.last_4 ?? pm.last4 ?? "", reason: disabled ? "disabled" : "expired" },
         });
       }
       break;

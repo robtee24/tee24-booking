@@ -24,7 +24,8 @@
 import { getPrisma } from "@/lib/db";
 import { audit } from "@/lib/audit";
 import { emitMemberEvent } from "@/lib/events";
-import { isSquareConfigured } from "@/lib/square";
+import { getSquareCredsForAccount, isSquareConfigured, squareGetCard } from "@/lib/square";
+import { laterExpiryAtSquare, noChargeableCardReason } from "@/lib/card-health";
 import { beforeBillingHour } from "@/lib/billing-clock";
 import { syncAccessForPayer } from "@/lib/access-sync";
 import {
@@ -61,6 +62,15 @@ async function hasDefaultCard(memberId: string): Promise<boolean> {
   const pm = await getPrisma().paymentMethod.findFirst({ where: { memberId, status: { not: "EXPIRED" }, squareCardId: { not: null } }, select: { id: true, member: { select: { locationId: true } } } });
   if (!pm) return false;
   return isSquareConfigured(pm.member.locationId);
+}
+
+/** Why this member's payment cannot be tried: the card expired, was never stored with Square, or there is none. */
+async function whyNoCard(memberId: string, now: Date): Promise<string> {
+  const cards = await getPrisma().paymentMethod.findMany({
+    where: { memberId },
+    select: { status: true, squareCardId: true, expMonth: true, expYear: true, brand: true, last4: true, isDefault: true },
+  });
+  return noChargeableCardReason(cards, now);
 }
 
 /**
@@ -153,7 +163,7 @@ export async function retryFailedPayments(now = new Date()): Promise<DunningResu
     // the night, it waits for the billing hour: nobody is charged or texted while they sleep.
     if (beforeBillingHour(now, inv.location.timezone)) continue;
     if (!(await hasDefaultCard(inv.memberId))) {
-      await finalizeOverdueInvoice(inv.id, { reason: inv.lastFailureReason ?? "No card on file" });
+      await finalizeOverdueInvoice(inv.id, { reason: inv.lastFailureReason ?? (await whyNoCard(inv.memberId, now)) });
       result.finalized++;
       continue;
     }
@@ -194,7 +204,9 @@ export async function retryFailedPayments(now = new Date()): Promise<DunningResu
         continue; // onInvoiceChargeFailed scheduled the retry
       }
     }
-    await prisma.invoice.update({ where: { id: inv.id }, data: { status: "PAST_DUE", lastFailureReason: "No card on file", attemptCount: inv.attemptCount } });
+    // Say what is wrong with the card when there is one: "Card expired (VISA •••• 7368, 11/2026)", not "No card on file".
+    const noCard = await whyNoCard(inv.memberId, now);
+    await prisma.invoice.update({ where: { id: inv.id }, data: { status: "PAST_DUE", lastFailureReason: noCard, attemptCount: inv.attemptCount } });
     // Unpaid is unpaid: the door comes off and the member is told, once, the same as for a declined card.
     await syncAccessForPayer(inv.memberId, { announce: false });
     await emitMemberEvent("payment.failed", {
@@ -206,7 +218,7 @@ export async function retryFailedPayments(now = new Date()): Promise<DunningResu
       vars: {
         amount: `$${(invoiceRemainingCents(inv) / 100).toFixed(2)}`,
         invoiceNumber: inv.number,
-        reason: "No card on file",
+        reason: noCard,
         attempt: inv.attemptCount,
         payUrl: inv.payToken ? publicPayUrl(inv.payToken) : null,
       },
@@ -214,7 +226,7 @@ export async function retryFailedPayments(now = new Date()): Promise<DunningResu
     const rules = parseDunningRetryDays(inv.location.dunningRetryDays);
     const graceEnd = new Date(inv.dueDate.getTime() + rules[rules.length - 1] * 86_400_000);
     if (now >= graceEnd) {
-      await finalizeOverdueInvoice(inv.id, { reason: "No card on file" });
+      await finalizeOverdueInvoice(inv.id, { reason: noCard });
       result.finalized++;
     } else {
       await prisma.invoice.update({ where: { id: inv.id }, data: { nextRetryAt: graceEnd } });
@@ -301,6 +313,10 @@ const BILLED_STATUSES = ["ACTIVE", "CANCEL_SCHEDULED", "FROZEN", "FREEZE_SCHEDUL
  * month we emit `card.expiring`; on the 1st of the following month we flip the
  * row to EXPIRED and emit `card.expired`. Running daily is idempotent because
  * both checks key off "today is the 1st".
+ *
+ * Our copy of the date can be behind: the bank reissues the card and Square takes
+ * the new date. So for a card Square holds, Square is asked first, and a card that
+ * is still good there has its date corrected instead of being expired.
  */
 export async function checkCardExpiry(now = new Date(), opts?: { force?: boolean }) {
   const prisma = getPrisma();
@@ -308,6 +324,26 @@ export async function checkCardExpiry(now = new Date(), opts?: { force?: boolean
   const m = now.getUTCMonth() + 1; // 1-12
   let expiring = 0;
   let expired = 0;
+  let refreshed = 0;
+
+  /** True when Square has a later date for this card: our row is corrected and the card is left alone. */
+  const stillGoodAtSquare = async (pm: { id: string; squareCardId: string | null; squareMerchantId: string | null; expMonth: number | null; expYear: number | null; member: { locationId: string | null } }) => {
+    if (!pm.squareCardId || !pm.member.locationId) return false;
+    try {
+      const route = await getSquareCredsForAccount(pm.member.locationId, pm.squareMerchantId);
+      if (!route.ok) return false;
+      const later = laterExpiryAtSquare(pm, await squareGetCard(route.creds, pm.squareCardId));
+      if (!later) return false;
+      await prisma.paymentMethod.update({ where: { id: pm.id }, data: later });
+      await audit({ action: "billing.payment-method-expiry", entityType: "PaymentMethod", entityId: pm.id, before: { expMonth: pm.expMonth, expYear: pm.expYear }, after: later, metadata: { source: "Square card record" } });
+      refreshed++;
+      return true;
+    } catch (e) {
+      // Square could not be asked: go by the date we have, as before.
+      console.error("[dunning] could not read a card's expiry from Square", pm.id, e);
+      return false;
+    }
+  };
 
   // Expired: any ACTIVE/FAILING card whose expiry month is before this month
   const expiredCards = await prisma.paymentMethod.findMany({
@@ -323,13 +359,14 @@ export async function checkCardExpiry(now = new Date(), opts?: { force?: boolean
       : [],
   );
   for (const pm of expiredCards) {
+    if (await stillGoodAtSquare(pm)) continue;
     await prisma.paymentMethod.update({ where: { id: pm.id }, data: { status: "EXPIRED" } });
     if (!billed.has(pm.memberId)) continue;
     await emitMemberEvent("card.expired", {
       memberId: pm.memberId,
       locationId: pm.member.locationId,
       organizationId: pm.member.organizationId,
-      vars: { card: `${pm.brand} •••• ${pm.last4}`, expMonth: pm.expMonth, expYear: pm.expYear, firstName: pm.member.firstName },
+      vars: { card: `${pm.brand} •••• ${pm.last4}`, cardLast4: pm.last4, expMonth: pm.expMonth, expYear: pm.expYear, firstName: pm.member.firstName },
     });
     expired++;
   }
@@ -340,15 +377,16 @@ export async function checkCardExpiry(now = new Date(), opts?: { force?: boolean
       include: { member: { select: { id: true, locationId: true, organizationId: true, firstName: true } } },
     });
     for (const pm of expiringCards) {
+      if (await stillGoodAtSquare(pm)) continue;
       await emitMemberEvent("card.expiring", {
         memberId: pm.memberId,
         locationId: pm.member.locationId,
         organizationId: pm.member.organizationId,
-        vars: { card: `${pm.brand} •••• ${pm.last4}`, expMonth: pm.expMonth, expYear: pm.expYear, firstName: pm.member.firstName },
+        vars: { card: `${pm.brand} •••• ${pm.last4}`, cardLast4: pm.last4, expMonth: pm.expMonth, expYear: pm.expYear, firstName: pm.member.firstName },
       });
       expiring++;
     }
   }
 
-  return { expiring, expired };
+  return { expiring, expired, refreshed };
 }

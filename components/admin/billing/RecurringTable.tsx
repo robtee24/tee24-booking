@@ -20,6 +20,8 @@ export type RecurringRow = {
   adHoc: boolean;
   nextAmountCents: number;
   hasCard: boolean;
+  /** Why there is no card to charge: "Card expired (VISA •••• 7368, 11/2026)", "No card on file". */
+  cardProblem: string;
 };
 
 export function RecurringTable({ slug, rows, currency, squareConfigured, emptyTitle, emptyDescription }: { slug: string; rows: RecurringRow[]; currency: string; squareConfigured: boolean; emptyTitle: string; emptyDescription?: string }) {
@@ -64,7 +66,7 @@ export function RecurringTable({ slug, rows, currency, squareConfigured, emptyTi
         <div className="flex flex-col gap-1">
           <StatusBadge status={r.status} size="sm" />
           {r.cancelScheduledFor && <span className="text-[10px] text-apple-text-tertiary">ends {new Date(r.cancelScheduledFor).toLocaleDateString()}</span>}
-          {!r.hasCard && squareConfigured && live(r.status) && <span className="text-[10px] text-apple-orange">no card on file</span>}
+          {!r.hasCard && squareConfigured && live(r.status) && <span className="text-[10px] text-apple-orange">{r.cardProblem}</span>}
         </div>
       ),
     },

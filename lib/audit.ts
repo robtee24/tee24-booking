@@ -27,6 +27,7 @@ export type AuditAction =
   | "billing.invoice-edit" | "billing.invoice-cancel"
   | "billing.payment-method-add" | "billing.payment-method-remove" | "billing.payment-method-default"
   | "billing.payment-method-link"
+  | "billing.payment-method-expiry" // expiry date corrected to the one Square holds
   | "billing.credit-add" | "billing.credit-spend"
   | "billing.discount-apply"
   | "billing.square-connect" | "billing.square-disconnect"

@@ -74,6 +74,51 @@ export const CARD_HEALTH_LABEL: Record<CardHealth, string> = {
   NONE: "No card on file",
 };
 
+/** A card as it is named to staff: "VISA •••• 7368". */
+export type NamedCard = CardLike & { brand: string | null; last4: string | null; isDefault?: boolean };
+
+function cardName(card: NamedCard): string {
+  return `${card.brand || "Card"} •••• ${card.last4 || "????"}`;
+}
+
+/**
+ * Why a payment could not even be tried, for someone with no card that can be
+ * charged. "No card on file" is said only when there is none: a card that has
+ * expired, or one that is listed but not stored with Square, is named, so staff
+ * (and the member) are not told a card is missing when they can see one.
+ */
+export function noChargeableCardReason(cards: NamedCard[], now = new Date()): string {
+  const health = cardHealth(cards, now);
+  // The member's own choice of card first, then the one that lasts (or lasted) longest.
+  const order = (a: NamedCard, b: NamedCard) =>
+    Number(!!b.isDefault) - Number(!!a.isDefault) || (b.expYear ?? 0) * 12 + (b.expMonth ?? 0) - ((a.expYear ?? 0) * 12 + (a.expMonth ?? 0));
+  if (health === "EXPIRED") {
+    const c = [...cards].sort(order)[0];
+    const when = c.expMonth && c.expYear ? `, ${c.expMonth}/${c.expYear}` : "";
+    return `${CARD_HEALTH_LABEL.EXPIRED} (${cardName(c)}${when})`;
+  }
+  if (health === "NOT_LINKED") {
+    const c = cards.filter((x) => !cardExpired(x, now)).sort(order)[0];
+    return `${CARD_HEALTH_LABEL.NOT_LINKED} (${cardName(c)})`;
+  }
+  return CARD_HEALTH_LABEL.NONE;
+}
+
+/**
+ * Banks reissue a card with a new expiry date and Square picks that up; our copy
+ * of the date can be behind. Before a card Square holds is treated as expiring or
+ * expired, Square's date is read. Returns Square's date when it is later than ours
+ * (and the card is still enabled there), otherwise null.
+ */
+export function laterExpiryAtSquare(
+  ours: Pick<CardLike, "expMonth" | "expYear">,
+  square: { expMonth: number; expYear: number; enabled: boolean } | null,
+): { expMonth: number; expYear: number } | null {
+  if (!square || !square.enabled || !square.expMonth || !square.expYear) return null;
+  const mine = (ours.expYear ?? 0) * 12 + (ours.expMonth ?? 0);
+  return square.expYear * 12 + square.expMonth > mine ? { expMonth: square.expMonth, expYear: square.expYear } : null;
+}
+
 /** Longer wording for tooltips and the member profile. */
 export const CARD_HEALTH_HELP: Record<CardHealth, string> = {
   OK: "This member has a card that can be charged.",

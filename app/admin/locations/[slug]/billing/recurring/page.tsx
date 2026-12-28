@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import { getPrisma } from "@/lib/db";
 import { PageHeader } from "@/components/ui";
+import { cardHealth, hasValidCard, noChargeableCardReason } from "@/lib/card-health";
 import { KpiCard } from "@/components/ui/charts";
 import { AD_HOC_PLAN_DESCRIPTION, RECURRING_MEMBERSHIP_WHERE, cadenceLabel, previewNextInvoiceCents } from "@/services/recurring-billing.service";
 import { findRecurringDiscountsForMembers, stackedDiscountCents } from "@/services/discount.service";
@@ -39,7 +40,7 @@ export default async function RecurringPage({ params, searchParams }: { params: 
       orderBy: tab === "ACTIVE" ? [{ nextInvoiceDate: "asc" }, { startDate: "desc" }] : [{ updatedAt: "desc" }],
       take: 300,
       include: {
-        member: { select: { id: true, firstName: true, lastName: true, paymentMethods: { where: { isDefault: true, status: { not: "EXPIRED" } }, select: { id: true }, take: 1 } } },
+        member: { select: { id: true, firstName: true, lastName: true, paymentMethods: { select: { status: true, squareCardId: true, expMonth: true, expYear: true, brand: true, last4: true, isDefault: true } } } },
         plan: { select: { id: true, name: true, description: true } },
       },
     }),
@@ -64,7 +65,9 @@ export default async function RecurringPage({ params, searchParams }: { params: 
         member: { id: s.member.id, firstName: s.member.firstName, lastName: s.member.lastName },
         planName: s.plan.name,
         adHoc: s.plan.description === AD_HOC_PLAN_DESCRIPTION,
-        hasCard: s.member.paymentMethods.length > 0,
+        // The same rule as everywhere else: a card counts when it can be charged.
+        hasCard: hasValidCard(cardHealth(s.member.paymentMethods)),
+        cardProblem: noChargeableCardReason(s.member.paymentMethods),
         nextAmountCents: live ? await previewNextInvoiceCents({ id: s.id, memberId: s.memberId, planId: s.planId, priceCents: s.priceCents, locationTaxRateBps: location.taxRateBps }).catch(() => s.priceCents) : s.priceCents,
       };
     }),

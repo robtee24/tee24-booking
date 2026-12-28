@@ -14,6 +14,7 @@ import {
   type CancellationKind, type DayCategory, type DaySummary, type PaymentPart,
 } from "@/lib/billing-day";
 import { monthWindow } from "@/lib/billing-month";
+import { CARD_HEALTH_LABEL, noChargeableCardReason } from "@/lib/card-health";
 import { ymdInTz } from "@/lib/booking-time";
 import { NO_TAKINGS_BY_TYPE, takingsByType, type TakingsByType } from "@/lib/takings-by-type";
 import { membershipDisplayName } from "@/lib/membership-pricing";
@@ -382,6 +383,18 @@ async function loadZone(locationIds: string[], window: { start: Date; end: Date 
     }),
   ]);
 
+  // A renewal that could not be tried says why: the card expired, or was never stored with
+  // Square, or there is none. ("No card on file" for someone with a card listed sends staff looking.)
+  const untriedMemberIds = [...new Set(unbilled.map((i) => i.member.id))];
+  const untriedCards = untriedMemberIds.length
+    ? await prisma.paymentMethod.findMany({
+        where: { memberId: { in: untriedMemberIds } },
+        select: { memberId: true, status: true, squareCardId: true, expMonth: true, expYear: true, brand: true, last4: true, isDefault: true },
+      })
+    : [];
+  const whyUntried = (memberId: string, recorded: string | null) =>
+    recorded && recorded !== CARD_HEALTH_LABEL.NONE ? recorded : noChargeableCardReason(untriedCards.filter((c) => c.memberId === memberId));
+
   // ── Payments that did not go through ──
   const outcomeOf = (status: string | undefined): DayFailure["outcome"] =>
     status && (PAID_STATUSES as readonly string[]).includes(status) ? "paid" : status === "CANCELLED" ? "written-off" : "unpaid";
@@ -415,7 +428,7 @@ async function loadZone(locationIds: string[], window: { start: Date; end: Date 
       description: i.description ?? "Renewal",
       method: "—",
       amountCents: i.totalCents - i.refundedCents,
-      reason: i.lastFailureReason ?? "No card on file",
+      reason: whyUntried(i.member.id, i.lastFailureReason),
       attempt: null,
       outcome: "unpaid",
       recovered: false,

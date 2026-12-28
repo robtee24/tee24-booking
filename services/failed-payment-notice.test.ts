@@ -8,7 +8,8 @@ type InvoiceRow = {
   attemptCount: number; lastFailureReason: string | null; nextRetryAt: Date | null; failureNoticeAt: Date | null; payToken: string | null; adminNotes: string | null;
 };
 
-const db = { invoices: [] as InvoiceRow[], location: { id: "loc1", organizationId: "org1", slug: "louisville", timezone: "America/New_York", dunningRetryDays: null as unknown, lateFeeCents: 0 } };
+type CardRow = { memberId: string; status: string; squareCardId: string | null; expMonth: number | null; expYear: number | null; brand: string | null; last4: string | null; isDefault: boolean };
+const db = { invoices: [] as InvoiceRow[], cards: [] as CardRow[], location: { id: "loc1", organizationId: "org1", slug: "louisville", timezone: "America/New_York", dunningRetryDays: null as unknown, lateFeeCents: 0 } };
 const events: { kind: string; channels: { email?: boolean; sms?: boolean } | undefined; vars: Record<string, unknown> }[] = [];
 const doorSyncs: { memberId: string; announce: boolean | undefined }[] = [];
 
@@ -54,7 +55,11 @@ const prisma = {
     },
   },
   charge: { count: async () => 0 },
-  paymentMethod: { findFirst: async () => null },
+  // No card in these tests can be charged; what is on file only decides how the reason is worded.
+  paymentMethod: {
+    findFirst: async () => null,
+    findMany: async ({ where }: { where: { memberId: string } }) => db.cards.filter((c) => c.memberId === where.memberId),
+  },
   location: {
     findUnique: async () => db.location,
     update: async ({ data }: { data: Record<string, unknown> }) => Object.assign(db.location, data),
@@ -95,6 +100,7 @@ const sent = (channel: "email" | "sms", kind = "payment.failed") => events.filte
 
 beforeEach(() => {
   db.invoices = [];
+  db.cards = [];
   db.location.dunningRetryDays = null;
   db.location.lateFeeCents = 0;
   events.length = 0;
@@ -208,6 +214,22 @@ describe("a payment that falls due with no card to charge", () => {
     await retryFailedPayments(new Date("2027-01-17T12:00:00Z"));
     await retryFailedPayments(new Date("2027-01-18T11:00:00Z"));
     expect(sent("sms")).toHaveLength(1);
+  });
+
+  it("says the card expired when the member has one on file that ran out", async () => {
+    // The only card, carried over from the old system, expired the month before the renewal.
+    db.cards = [{ memberId: "m1", status: "EXPIRED", squareCardId: null, expMonth: 11, expYear: 2026, brand: "VISA", last4: "7368", isDefault: true }];
+    db.invoices = [invoice("jan")];
+    await retryFailedPayments(sixAm);
+    expect(row("jan")).toMatchObject({ status: "PAST_DUE", lastFailureReason: "Card expired (VISA •••• 7368, 11/2026)" });
+    expect(events[0].vars).toMatchObject({ reason: "Card expired (VISA •••• 7368, 11/2026)" });
+  });
+
+  it("says the card must be entered again when it is listed but Square does not hold it", async () => {
+    db.cards = [{ memberId: "m1", status: "ACTIVE", squareCardId: null, expMonth: 7, expYear: 2028, brand: "VISA", last4: "5217", isDefault: true }];
+    db.invoices = [invoice("jan")];
+    await retryFailedPayments(sixAm);
+    expect(row("jan").lastFailureReason).toBe("Card must be re-entered (VISA •••• 5217)");
   });
 });
 
