@@ -83,13 +83,15 @@ interface ScanResult {
 /**
  * The worker's second read of GSPro's scorecard table (screen-ocr.ps1, "Scorecard rows").
  * `plain` is how many lines the ordinary full-screen read gave; `rows` has one entry per
- * table row it went over again (how many numbers the row shows, how many it settled, and
- * in how many tries); `skipped` says why it did not run.
+ * table row it went over again (how many numbers the row shows, how many it settled, in
+ * how many tries, and `cells`: how many scores it had to read again from the middle of
+ * their cell, which is where a score with a circle or a box round it is); a row whose name
+ * was not read is "?"; `skipped` says why it did not run.
  */
 export interface CardRows {
   plain?: number;
   skipped?: string;
-  rows?: { row: string; numbers: number; read: number; tries: number }[];
+  rows?: { row: string; numbers: number; read: number; tries: number; cells?: number }[];
 }
 
 const SCAN_INTERVAL_MS = 2500;
@@ -565,17 +567,27 @@ export function getEvidence(roundId: number): ScreenEvidence | null {
 }
 
 /** PNG (base64) to a smaller JPEG. Null when Electron cannot read the PNG. */
-function shrinkToJpeg(pngBase64: string): string | null {
+function shrinkToJpeg(pngBase64: string, width = EVIDENCE_WIDTH, quality = EVIDENCE_JPEG_QUALITY): string | null {
   try {
     let img = nativeImage.createFromBuffer(Buffer.from(pngBase64, 'base64'));
     if (img.isEmpty()) return null;
-    if (img.getSize().width > EVIDENCE_WIDTH) img = img.resize({ width: EVIDENCE_WIDTH, quality: 'good' });
-    const jpeg = img.toJPEG(EVIDENCE_JPEG_QUALITY);
+    if (img.getSize().width > width) img = img.resize({ width, quality: 'good' });
+    const jpeg = img.toJPEG(quality);
     return jpeg.length > 0 ? jpeg.toString('base64') : null;
   } catch (e) {
-    log.warn('[screen] could not shrink the alert screenshot', (e as Error).message);
+    log.warn('[screen] could not make a JPEG of the screenshot', (e as Error).message);
     return null;
   }
+}
+
+/**
+ * The league scorecard screenshot as a JPEG, at the size the worker took it (up to 1600 px
+ * wide) and a quality that keeps the numbers sharp: staff read scores off this picture. A PNG
+ * of a GSPro screen can be several MB and the server refuses a request over 4.5 MB; the JPEG
+ * is a fraction of that. Null when it cannot be made (the caller then sends the PNG).
+ */
+export function scorecardJpeg(pngBase64: string): string | null {
+  return shrinkToJpeg(pngBase64, 1600, 88);
 }
 
 /**

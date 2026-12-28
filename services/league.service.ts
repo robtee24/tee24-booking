@@ -883,9 +883,10 @@ const KEPT_FOR_STAFF_MESSAGE = "Scorecard saved. We couldn't read your score off
  * Who is on the card, as far as it could be read.
  *  - `up`: the card's table is on screen (a score was read, or the table was found).
  *  - `names`: what the kiosk shows as the names on the card: the rows that were
- *    read, then the rows that were not. A row whose name was not read either is
- *    "?" (so is a card whose rows could not be counted at all); the kiosk
- *    matches any typed name to it and does not warn that the name is missing.
+ *    read, then the rows that were not. A row whose name was not read is "?",
+ *    whether or not its scores were (so is a card whose rows could not be
+ *    counted at all); the kiosk matches any typed name to it and does not
+ *    warn that the name is missing.
  *  - `forStaff`: some score on the card could not be read.
  */
 function cardView(parsed: ReturnType<typeof parseScorecard>) {
@@ -894,7 +895,7 @@ function cardView(parsed: ReturnType<typeof parseScorecard>) {
   const nothingRead = up && parsed.players.length === 0 && unread.length === 0;
   return {
     up,
-    names: [...parsed.players.map((p) => p.name), ...unread.map((r) => r.label || "?"), ...(nothingRead ? ["?"] : [])],
+    names: [...parsed.players.map((p) => p.name || "?"), ...unread.map((r) => r.label || "?"), ...(nothingRead ? ["?"] : [])],
     unreadRows: unread.length,
     readRows: parsed.players.length,
     forStaff: up && (unread.length > 0 || nothingRead),
@@ -965,6 +966,29 @@ export async function kioskCheck(locationId: string, leagueId: string, lines: Oc
     soft: [...(isScorecard && !hard.length && view.forStaff ? [KEPT_FOR_STAFF_NOTE] : []), ...check.soft],
     warnings: parsed.warnings,
   };
+}
+
+/** Why a card went to staff when its scores were read and a name was not. */
+const NAMELESS_ROW_REASON = "A row's scores were read but not its name, and the names typed in did not settle whose row it is.";
+
+/**
+ * A row whose scores were read and whose name was not can still be given to a
+ * player, by elimination: it is the only such row, every row of the card was
+ * read, every row that has a name is claimed by another player of this
+ * submission, and this player is the only one left without a row. The row's
+ * own arithmetic must hold too (its holes add up to the Out and In cells), as
+ * nothing else vouches for it. Anything less goes to staff.
+ */
+function rowByElimination(parsed: ReturnType<typeof parseScorecard>, view: ReturnType<typeof cardView>, claims: (ParsedPlayerRow | null)[], index: number, usedRows: Set<ParsedPlayerRow>): ParsedPlayerRow | null {
+  const nameless = parsed.players.filter((p) => !p.name);
+  const row = nameless[0];
+  if (nameless.length !== 1 || !row || usedRows.has(row)) return null;
+  if (parsed.rows == null || view.unreadRows > 0) return null;
+  if (!row.consistent || row.outCell == null || row.inCell == null) return null;
+  if (claims[index] != null || claims.filter((c) => c == null).length !== 1) return null;
+  const named = parsed.players.filter((p) => p.name);
+  if (!named.every((r) => claims.filter((c) => c === r).length === 1)) return null;
+  return row;
 }
 
 /** Why a card went to staff, for the log and for the staff who enter it. */
@@ -1106,8 +1130,13 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
 
   const usedRows = new Set<ParsedPlayerRow>();
   const kept: string[] = [];
+  const keptWhy = new Set<string>();
   const seenPhones = new Set<string>();
-  for (const e of input.entries) {
+  // Which named row each typed name points at, before anyone is matched: a row
+  // with no name can only be given out once the others are spoken for.
+  const namedRows = parsed.players.filter((p) => p.name);
+  const claims = input.entries.map((e) => (e.name?.trim() ? (bestNameMatch(e.name.trim(), namedRows, (p) => [p.name])?.match ?? null) : null));
+  for (const [index, e] of input.entries.entries()) {
     const digits = (e.phone ?? "").replace(/\D/g, "").slice(-10);
     if (seenPhones.has(digits)) {
       results.push({ phone: e.phone, name: e.name, status: "FAILED", code: "DUPLICATE_PHONE", message: "That phone number is already on this submission." });
@@ -1121,7 +1150,7 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
         continue;
       }
       // Match the typed name (or the member's name) to a card row.
-      const candidates = parsed.players.filter((p) => !usedRows.has(p));
+      const candidates = namedRows.filter((p) => !usedRows.has(p));
       const typed = e.name?.trim() || `${lookup.member.firstName} ${lookup.member.lastName}`;
       const match =
         bestNameMatch(typed, candidates, (p) => [p.name]) ??
@@ -1131,21 +1160,27 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
       // (or the rows could not be counted and every row that was read belongs
       // to someone else), that row may well be theirs: the screenshot goes to
       // staff. Only when every row was read is the name simply not on the card.
-      const forStaff = !match && (view.forStaff || (parsed.rows == null && candidates.length === 0));
-      if (!match && !forStaff) {
+      // A row read without its name is given to the one player it can belong
+      // to (rowByElimination); when that cannot be told, it goes to staff too.
+      const unnamed = match ? null : rowByElimination(parsed, view, claims, index, usedRows);
+      const spareUnnamed = parsed.players.some((p) => !p.name && !usedRows.has(p));
+      const forStaff = !match && !unnamed && (view.forStaff || spareUnnamed || (parsed.rows == null && candidates.length === 0));
+      if (!match && !unnamed && !forStaff) {
         results.push({ phone: e.phone, name: e.name, status: "FAILED", code: "NAME_NOT_ON_CARD", message: `"${typed}" isn't on this scorecard. Names on the card: ${cardNames.join(", ") || "none"}.` });
         continue;
       }
-      const row = match?.match ?? null;
+      const row = match?.match ?? unnamed;
+      const rowName = row?.name || typed;
       const play: PlayChoice = e.play === "FREE" ? "FREE" : "MONEY";
       if (play === "MONEY" && !lookup.canPay) {
         // Fail fast before touching the roster: no card, nothing to charge.
-        results.push({ phone: e.phone, name: row?.name ?? typed, status: "FAILED", code: "PAYMENT_REQUIRED", message: `No card on file for the $${(league.weeklyFeeCents / 100).toFixed(0)} buy-in. ${ADD_CARD_HINT}${e.play ? " Or submit again and choose Play for free." : ""}` });
+        results.push({ phone: e.phone, name: rowName, status: "FAILED", code: "PAYMENT_REQUIRED", message: `No card on file for the $${(league.weeklyFeeCents / 100).toFixed(0)} buy-in. ${ADD_CARD_HINT}${e.play ? " Or submit again and choose Play for free." : ""}` });
         continue;
       }
       if (row) {
         usedRows.add(row);
-        if (!row.consistent) warnings.push(`${row.name}: the hole-by-hole numbers didn't add up to the totals on the card; please check the saved scorecard.`);
+        if (!row.consistent) warnings.push(`${rowName}: the hole-by-hole numbers didn't add up to the totals on the card; please check the saved scorecard.`);
+        if (unnamed) warnings.push(`${typed}: the name on this row of the card could not be read. The score was taken from the one row the other players did not claim; please check it against the saved scorecard.`);
       }
 
       let joined = false;
@@ -1161,8 +1196,10 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
         await prisma.leaguePlayer.update({ where: { id: lookup.player.id }, data: { displayName: typed } }).catch(() => {});
       }
       if (!row) {
-        await keepCardForStaff({ leagueId: league.id, weekId: week.id, playerId: playerId!, name: typed, phone: e.phone, play, image, reason: unreadReason(view), lines: input.ocr?.lines, settings: ocrSettings, locationId });
+        const reason = !view.forStaff && spareUnnamed ? NAMELESS_ROW_REASON : unreadReason(view);
+        await keepCardForStaff({ leagueId: league.id, weekId: week.id, playerId: playerId!, name: typed, phone: e.phone, play, image, reason, lines: input.ocr?.lines, settings: ocrSettings, locationId });
         kept.push(typed);
+        keptWhy.add(reason);
         results.push({ phone: e.phone, name: typed, status: "ACCEPTED", code: "SAVED_FOR_STAFF", message: KEPT_FOR_STAFF_MESSAGE, joined, isMinor });
         continue;
       }
@@ -1181,7 +1218,7 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
       });
       results.push({
         phone: e.phone,
-        name: row.name,
+        name: rowName,
         status: "ACCEPTED",
         message:
           entry.status === "PAID"
@@ -1204,7 +1241,7 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
     }
   }
   if (kept.length) {
-    logUnreadCard("submit", week.weekNumber, [unreadReason(view), `kept for ${kept.join(", ")}`], input.ocr?.lines, true);
+    logUnreadCard("submit", week.weekNumber, [...keptWhy, `kept for ${kept.join(", ")}`], input.ocr?.lines, true);
     void adminNotify({
       organizationId: league.organizationId,
       locationId: league.locationId,
@@ -1213,6 +1250,7 @@ export async function kioskSubmit(locationId: string, input: KioskSubmitInput): 
       title: `League scorecard to enter by hand — week ${week.weekNumber}: ${kept.join(", ")}`,
       body: [
         `The bay could not read ${kept.length === 1 ? "this player's score" : "these players' scores"} off the scorecard, so the screenshot was saved instead. Open League → Scores, look at the screenshot and enter the score. Nothing is charged until you do, and week ${week.weekNumber}'s results wait for it.`,
+        ...keptWhy,
         ...warnings,
       ].join("\n").slice(0, 1500),
       link: `/admin/league/${league.id}?tab=scores`,

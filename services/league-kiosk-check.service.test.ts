@@ -26,6 +26,7 @@ import { join } from "node:path";
 import { kioskCheck, kioskSubmit } from "./league.service";
 import { footRow1, GUSTIN, gustinCard, type Cell } from "@/lib/league/gspro-card.fixture";
 import { BAY_READ_2026_12_27 } from "@/lib/league/bay-read-2026-12-27.fixture";
+import { bayReadWithRows } from "@/lib/league/bay-read-rows.fixture";
 
 /** The Winter League and its first week as they stand in production (23 Dec 2026). */
 const LEAGUE = { id: "league_season_2026", locationId: "clarksville", organizationId: null, status: "ACTIVE", name: "Tee24 Winter League", weeklyFeeCents: 1000, minorAge: 18, gimmeDistanceFt: 10, mulligans: true, greenSpeed: "Normal", location: { id: "clarksville", name: "Clarksville", slug: "clarksville", timezone: "America/Chicago", organizationId: null } };
@@ -252,6 +253,81 @@ describe("kioskSubmit", () => {
     expect(r.results).toMatchObject([{ name: "Sam", status: "FAILED", code: "NAME_NOT_ON_CARD" }]);
     expect(db.leaguePendingCard.create).not.toHaveBeenCalled();
     expect(db.leagueScore.create).not.toHaveBeenCalled();
+  });
+
+  describe("the bay's screen as kiosk 1.5.13 reads it (bench pictures drawn from the real read)", () => {
+    const bench = (f: string) => JSON.parse(readFileSync(join(process.cwd(), "bay-app/bench/card-rows/read", f), "utf8").replace(/^\uFEFF/, "")).lines;
+    const BOTH = bench("bay-ring-avenir-1920.json"); // both names read ("O SAM", "O ROGER": the badge before each)
+    const NO_NAME = bench("bay-disc-helvetica-1920.json"); // Sam's scores read, his name not
+    const ROGER = { phone: "5025550101", name: "Roger", play: "FREE" as const };
+    const SAM = { phone: "5025550102", name: "Sam", play: "FREE" as const };
+    const outcome = (r: Awaited<ReturnType<typeof submit>>) => r.results.map((x) => [x.name, x.status, x.code, x.gross]);
+
+    it("both names read: both scores are saved", async () => {
+      const r = await submit(BOTH, [ROGER, SAM]);
+      expect(r.cardNames).toEqual(["SAM", "ROGER"]);
+      expect(outcome(r)).toEqual([["ROGER", "ACCEPTED", undefined, 93], ["SAM", "ACCEPTED", undefined, 75]]);
+      expect(r.warnings).toEqual([]);
+      expect(db.leaguePendingCard.create).not.toHaveBeenCalled();
+      expect(db.leagueScore.create.mock.calls.map((c) => [c[0].data.gross, c[0].data.front9, c[0].data.back9])).toEqual([[93, 49, 44], [75, 38, 37]]);
+      noMoneyMoved();
+    });
+
+    it("the check tells the kiosk a row has no name, and that nothing needs staff", async () => {
+      const r = await check(NO_NAME);
+      expect(r).toMatchObject({ ok: true, isScorecard: true, hard: [], soft: [], cardNames: ["?", "ROGER"] });
+      expect(logged()).toEqual([]);
+    });
+
+    it("one name not read, both players submitting: the row without a name goes to the player Roger's row is not", async () => {
+      for (const entries of [[ROGER, SAM], [SAM, ROGER]]) {
+        vi.clearAllMocks();
+        const r = await submit(NO_NAME, entries);
+        expect(outcome(r).sort()).toEqual([["ROGER", "ACCEPTED", undefined, 93], ["Sam", "ACCEPTED", undefined, 75]]);
+        expect(r.warnings).toEqual(["Sam: the name on this row of the card could not be read. The score was taken from the one row the other players did not claim; please check it against the saved scorecard."]);
+        expect(db.leaguePendingCard.create).not.toHaveBeenCalled();
+        expect(db.leagueScore.create).toHaveBeenCalledTimes(2);
+        // Staff see the note.
+        expect(db.adminNotification.create.mock.calls.map((c) => c[0].data).find((d) => d.kind === "league.kiosk-submission")?.body).toContain("Sam: the name on this row");
+      }
+    });
+
+    it("one name not read, Roger alone: his own row", async () => {
+      const r = await submit(NO_NAME, [ROGER]);
+      expect(outcome(r)).toEqual([["ROGER", "ACCEPTED", undefined, 93]]);
+      expect(db.leaguePendingCard.create).not.toHaveBeenCalled();
+    });
+
+    it("one name not read, Sam alone: nobody has claimed Roger's row, so whose the other is cannot be told; staff get the screenshot", async () => {
+      const r = await submit(NO_NAME, [SAM]);
+      expect(outcome(r)).toEqual([["Sam", "ACCEPTED", "SAVED_FOR_STAFF", undefined]]);
+      expect(db.leagueScore.create).not.toHaveBeenCalled();
+      expect(db.leaguePendingCard.create.mock.calls[0]![0].data).toMatchObject({ playerId: "p_m_sam", name: "Sam", imageId: "img_1", reason: "A row's scores were read but not its name, and the names typed in did not settle whose row it is." });
+      noMoneyMoved();
+    });
+
+    it("one name not read, two players neither of whom is Roger: both go to staff, neither is told the name is not on the card", async () => {
+      const r = await submit(NO_NAME, [SAM, { phone: "5025550100", name: "Colin", play: "FREE" }]);
+      expect(outcome(r)).toEqual([["Sam", "ACCEPTED", "SAVED_FOR_STAFF", undefined], ["Colin", "ACCEPTED", "SAVED_FOR_STAFF", undefined]]);
+      expect(db.leagueScore.create).not.toHaveBeenCalled();
+    });
+
+    it("a row without a name whose holes do not add up to its Out and In is not given to anyone", async () => {
+      // Sam's third hole read as 5 for 4.
+      const sam = NO_NAME.filter((l: { y: number; h: number }) => Math.abs(l.y + l.h / 2 - 516) < 12).sort((a: { x: number }, b: { x: number }) => a.x - b.x);
+      const wrong = NO_NAME.map((l: { text: string }) => (l === sam[2] ? { ...l, text: "5" } : l));
+      const r = await submit(wrong, [ROGER, SAM]);
+      expect(outcome(r)).toEqual([["ROGER", "ACCEPTED", undefined, 93], ["Sam", "ACCEPTED", "SAVED_FOR_STAFF", undefined]]);
+      expect(db.leagueScore.create).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("the real bay read with its rows filled in as kiosk 1.5.13 is built to: Roger's 93 is saved, and the row with no name goes to the other player", async () => {
+    const r = await submit(bayReadWithRows(), [{ phone: "5025550101", name: "Roger", play: "FREE" }, { phone: "5025550102", name: "Sam", play: "FREE" }]);
+    expect(r.cardNames).toEqual(["?", "ROGER"]);
+    expect(r.results.map((x) => [x.name, x.status, x.code, x.gross, x.front9, x.back9])).toEqual([["ROGER", "ACCEPTED", undefined, 93, 49, 44], ["Sam", "ACCEPTED", undefined, 75, 38, 37]]);
+    expect(db.leaguePendingCard.create).not.toHaveBeenCalled();
+    noMoneyMoved();
   });
 
   it("nothing on screen is still turned away", async () => {

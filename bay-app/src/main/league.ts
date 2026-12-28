@@ -27,13 +27,18 @@ export function invalidate() {
   cachedLeagues = null;
 }
 
-/** The worker's second read of the scorecard rows, for the log: "Hole 20/20 in 2, COLIN 22/22 in 3". */
+/**
+ * The worker's second read of the scorecard rows, for the log:
+ * "HOLE 20/20 in 2, PAR 21/21 in 2, ? 21/21 in 4 (2 cells again), {2B ROGER 21/21 in 2".
+ * Numbers settled / numbers seen, in how many drawings; "?" is a row whose name was not read;
+ * "cells again" is how many scores were read from the middle of their cell.
+ */
 function describeRows(rows: screenWatch.CardRows | null): string {
   if (!rows) return 'not read again';
   if (rows.skipped) return `not read again (${rows.skipped})`;
   const list = Array.isArray(rows.rows) ? rows.rows : [];
   if (!list.length) return 'none found';
-  return list.map((r) => `${r.row} ${r.read}/${r.numbers} in ${r.tries}`).join(', ');
+  return list.map((r) => `${r.row} ${r.read}/${r.numbers} in ${r.tries}${r.cells ? ` (${r.cells} cell${r.cells === 1 ? '' : 's'} again)` : ''}`).join(', ');
 }
 
 export type CaptureResult = { ok: true; w: number; h: number; lines: screenWatch.OcrLine[]; png: string; ms: number } | { ok: false; error: string };
@@ -90,11 +95,14 @@ export async function submit(input: { leagueId: string; weekId: string | null; e
       results: input.entries.map((e) => ({ phone: e.phone, name: e.name, status: 'FAILED' as const, message: 'Screen capture failed' })),
     };
   }
+  // The screenshot goes as a JPEG: a PNG of a GSPro screen can be too large for the server to take.
+  const jpeg = screenWatch.scorecardJpeg(cap.png);
+  log.info(`[league] screenshot to send: ${jpeg ? `JPEG ${Math.round(jpeg.length / 1024)} KB` : 'PNG (no JPEG could be made)'}, PNG was ${Math.round(cap.png.length / 1024)} KB`);
   const r = await api.leagueSubmit({
     leagueId: input.leagueId,
     weekId: input.weekId,
-    imageBase64: cap.png,
-    imageMime: 'image/png',
+    imageBase64: jpeg ?? cap.png,
+    imageMime: jpeg ? 'image/jpeg' : 'image/png',
     ocr: { w: cap.w, h: cap.h, lines: cap.lines },
     entries: input.entries,
   });

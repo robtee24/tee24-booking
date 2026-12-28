@@ -14,6 +14,11 @@
 
 export type OcrLine = { text: string; x: number; y: number; w: number; h: number };
 
+/**
+ * A row of scores on the card. `name` is "" when the scores were read and the
+ * name was not: such a row is only taken for a player when it sits where a
+ * player's row does, straight under Hole / Par / Index / Distance.
+ */
 export type ParsedPlayerRow = {
   name: string;
   holes: number[]; // 18
@@ -234,7 +239,8 @@ export function parseScorecard(lines: OcrLine[]): ParsedScorecard {
   const tokens = tokenize(lines);
   const rows = groupRows(tokens);
   const header = findHeader(rows);
-  const players: ParsedPlayerRow[] = [];
+  const column = labelColumn(lines);
+  let players: ParsedPlayerRow[] = [];
   let par: number[] | null = null;
 
   for (let r = 0; r < rows.length; r++) {
@@ -243,8 +249,11 @@ export function parseScorecard(lines: OcrLine[]): ParsedScorecard {
     const nums = row.filter((t) => t.num != null);
     if (nums.length < 15) continue;
     const words = row.filter((t) => t.num == null && !RE_HOLE_HDR.test(t.text) && !RE_OUT.test(t.text) && !RE_IN.test(t.text) && !RE_TOT.test(t.text));
-    const label = words
-      .filter((t) => t.cx < (nums[0]?.cx ?? Infinity))
+    const before = words.filter((t) => t.cx < (nums[0]?.cx ?? Infinity));
+    // Whatever the screen draws left of a name (a badge, an icon) is read as part of its line
+    // ("{2B ROGER", "O SAM"). A name starts at the label column; what lies left of it is not the name.
+    const atColumn = column ? before.filter((t) => t.cx >= column.lx) : before;
+    const label = (atColumn.length ? atColumn : before)
       .map((t) => t.text)
       .join(" ")
       .trim();
@@ -256,7 +265,8 @@ export function parseScorecard(lines: OcrLine[]): ParsedScorecard {
       continue;
     }
     if (RE_SKIP_ROW.test(label.split(" ")[0] ?? "")) continue;
-    if (!label) continue; // a numbers-only row that isn't par (yardages, handicap index)
+    // A numbers-only row that isn't par: a player whose name was not read, or yardages or the
+    // handicap index whose label was not. Which of them is settled below, by where the row sits.
 
     // Yardage / handicap-index rows contain values a golfer never shoots on a hole.
     const playable = (p: ReturnType<typeof pickHoles>) => (p && p.holes.every((h) => h >= 1 && h <= 15) ? p : null);
@@ -273,10 +283,15 @@ export function parseScorecard(lines: OcrLine[]): ParsedScorecard {
   }
 
   const settings = readSettings(lines);
-  const playerRows = cardRows(lines, header, players);
+  const counted = cardRows(lines, column, header, players);
+  const playerRows = counted?.rows ?? null;
+  // A row without a name counts only where a player's row is; it takes the name found at that
+  // place when there is one (a name the row grouping left out of the row).
+  players = players.filter((p) => p.name || counted?.at.has(p));
+  for (const p of players) if (!p.name) p.name = counted?.at.get(p) ?? "";
   const isScorecard = players.length > 0 || !!header || !!playerRows?.length || /scorecard|score\s*card/i.test(text.join(" "));
   if (!header) warnings.push("No hole header row found; holes read in order.");
-  for (const p of players) if (!p.consistent) warnings.push(`${p.name}: hole totals do not match the OUT/IN/TOTAL cells on the card.`);
+  for (const p of players) if (!p.consistent) warnings.push(`${p.name || "A row whose name was not read"}: hole totals do not match the OUT/IN/TOTAL cells on the card.`);
   return { isScorecard, players, rows: playerRows, table: !!header || playerRows != null, settings, par, warnings, text };
 }
 
@@ -291,13 +306,14 @@ const RE_TABLE_LABEL = /^(hole|par|index|distance)$/i;
  * This is how the server knows a card shows two players when it could read the
  * scores of one, or of neither.
  */
-function cardRows(lines: OcrLine[], header: ReturnType<typeof findHeader>, players: ParsedPlayerRow[]): CardRow[] | null {
-  let labs = lines.filter((l) => RE_TABLE_LABEL.test(l.text.trim()) && l.h >= 5).sort((a, b) => a.y - b.y);
-  if (labs.length < 2) return null;
-  const lx = median(labs.map((l) => l.x));
-  const lh = median(labs.map((l) => l.h));
-  labs = labs.filter((l) => Math.abs(l.x - lx) <= 1.5 * lh);
-  if (labs.length < 2) return null;
+function cardRows(
+  lines: OcrLine[],
+  column: ReturnType<typeof labelColumn>,
+  header: ReturnType<typeof findHeader>,
+  players: ParsedPlayerRow[],
+): { rows: CardRow[]; at: Map<ParsedPlayerRow, string> } | null {
+  if (!column) return null;
+  const { lx, lh, labs } = column;
   const cy = (l: OcrLine) => l.y + l.h / 2;
   const steps = labs.slice(1).map((l, i) => cy(l) - cy(labs[i]!));
   const p0 = Math.min(...steps);
@@ -324,12 +340,25 @@ function cardRows(lines: OcrLine[], header: ReturnType<typeof findHeader>, playe
     found.set(slot, row);
   }
   const rows: CardRow[] = [];
+  const at = new Map<ParsedPlayerRow, string>();
   for (let slot = 1; found.has(slot); slot++) {
     const r = found.get(slot)!;
     const read = players.find((p) => Math.abs(p.rowY - r.y) <= pitch * 0.45);
-    rows.push({ label: read?.name ?? r.words.join(" "), y: r.y, read: !!read });
+    if (read) at.set(read, r.words.join(" "));
+    rows.push({ label: read?.name || r.words.join(" "), y: r.y, read: !!read });
   }
-  return rows;
+  return { rows, at };
+}
+
+/** The column the table's labels start in and their height, from Hole / Par / Index / Distance. */
+function labelColumn(lines: OcrLine[]): { lx: number; lh: number; labs: OcrLine[] } | null {
+  let labs = lines.filter((l) => RE_TABLE_LABEL.test(l.text.trim()) && l.h >= 5).sort((a, b) => a.y - b.y);
+  if (labs.length < 2) return null;
+  const lx = median(labs.map((l) => l.x));
+  const lh = median(labs.map((l) => l.h));
+  labs = labs.filter((l) => Math.abs(l.x - lx) <= 1.5 * lh);
+  if (labs.length < 2) return null;
+  return { lx, lh, labs };
 }
 
 /** From a row's numeric tokens, pick 18 hole scores (+ OUT/IN/TOT cells). */
